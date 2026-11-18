@@ -560,7 +560,17 @@ pub enum ModelRequest {
         fast: Option<bool>,
         /// `Some(Some(n))` sets a per-session override, `Some(None)` clears it.
         context_window: Option<Option<u32>>,
+        session: Option<String>,
     },
+}
+
+impl ModelRequest {
+    pub fn session(&self) -> Option<&str> {
+        match self {
+            Self::Set { session, .. } => session.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// The plan surface `maki.plan` drives. Plan state is per session, so every
@@ -888,6 +898,8 @@ pub enum UiAction {
     RunCommand {
         cmdline: String,
         depth: u8,
+        /// Target session id; `None` means the focused session.
+        session: Option<String>,
         /// Checked on the UI side, since only the UI knows what each command
         /// can reach.
         caller: PluginReach,

@@ -251,6 +251,7 @@ async fn available(
 ///     A cap can only lower the window. It is separate from the
 ///     `context_window` that `get` returns, so passing the result of `get`
 ///     to `set` never sets a cap.
+///   `session` (string) target session id; defaults to the focused one.
 /// @return (table|nil, string|nil) The new state, or nil and an error.
 /// @example
 /// maki.model.set("anthropic/claude-opus-4-6")
@@ -269,12 +270,14 @@ async fn set(
             thinking: None,
             fast: None,
             context_window: None,
+            session: None,
         },
         Value::Table(opts) => ModelRequest::Set {
             spec: opts.opt("spec")?,
             thinking: opts.opt("thinking")?,
             fast: opts.opt("fast")?,
             context_window: context_window_override(opts.opt("context_window_override")?)?,
+            session: opts.opt("session")?,
         },
         other => {
             return Err(LuaError::runtime(format!(
@@ -393,11 +396,13 @@ mod tests {
                 thinking,
                 fast,
                 context_window,
+                session,
             } => json!({
                 "spec": spec,
                 "thinking": thinking,
                 "fast": fast,
                 "context_window_override": context_window.map(|cap| cap.map_or(json!(false), Json::from)),
+                "session": session,
             }),
         }))
     }
