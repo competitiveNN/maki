@@ -1479,6 +1479,7 @@ impl<'t> EventLoop<'t> {
                 depth,
                 caller,
                 reply_tx,
+                session: _,
             } => {
                 // Answer before dispatching: the caller only waits on the name
                 // resolving, and dispatch may take a while (or exit the app).
@@ -1912,6 +1913,7 @@ impl<'t> EventLoop<'t> {
                 spec: Some(spec),
                 thinking,
                 fast,
+                session: _,
             } => {
                 let origin = PickOrigin::Lua {
                     thinking,
@@ -1924,6 +1926,7 @@ impl<'t> EventLoop<'t> {
                 spec: None,
                 thinking,
                 fast,
+                session: _,
             } => apply_settings(self.focused_app(), thinking, fast),
         };
         let _ = reply_tx.send(reply);
