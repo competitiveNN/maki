@@ -18,6 +18,11 @@ local opts = maki.api.register_options(output_limits.extend({
     type = "string",
     desc = 'Search backend: "exa" (default), "youcom" (You.com MCP), "kagi" (Kagi Search API, needs KAGI_API_KEY), or "searxng" (self-hosted).',
   },
+  enabled_providers = {
+    default = "exa",
+    type = "string",
+    desc = "Comma-separated list of enabled providers for the parallel backend (e.g. 'exa,searxng,kagi')",
+  },
   searxng_base_url = {
     default = "",
     type = "string",

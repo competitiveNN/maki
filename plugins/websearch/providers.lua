@@ -41,9 +41,73 @@ return {
     transport = "kagi", -- POST /api/v1/search, no free tier
     env = "KAGI_API_KEY",
   },
-  searxng = {
-    label = "SearXNG",
-    transport = "searxng", -- plain GET /search?format=json
-    env = "SEARXNG_BASE_URL",
+  parallel = {
+    label = "Parallel",
+    endpoint = "https://api.parallel.ai/mcp",
+    env = "PARALLEL_API_KEY",
+    auth_header = "Authorization",
+    auth_prefix = "Bearer ",
+    tool = "web-search",
+    arguments = function(query, num_results)
+      return {
+        query = query,
+        count = num_results,
+      }
+    end,
+  },
+  tinyfish = {
+    label = "TinyFish",
+    endpoint = "https://mcp.tinyfish.ai/mcp",
+    env = "TINYFISH_API_KEY",
+    auth_header = "x-api-key",
+    tool = "web-search",
+    arguments = function(query, num_results)
+      return {
+        query = query,
+        count = num_results,
+      }
+    end,
+  },
+  jina = {
+    label = "Jina",
+    endpoint = "https://mcp.jina.ai/mcp",
+    env = "JINA_API_KEY",
+    auth_header = "Authorization",
+    auth_prefix = "Bearer ",
+    tool = "web-search",
+    arguments = function(query, num_results)
+      return {
+        query = query,
+        count = num_results,
+      }
+    end,
+  },
+  tavily = {
+    label = "Tavily",
+    endpoint = "https://mcp.tavily.ai/mcp",
+    env = "TAVILY_API_KEY",
+    auth_header = "Authorization",
+    auth_prefix = "Bearer ",
+    tool = "web-search",
+    arguments = function(query, num_results)
+      return {
+        query = query,
+        count = num_results,
+      }
+    end,
+  },
+  firecrawl = {
+    label = "Firecrawl",
+    endpoint = "https://mcp.firecrawl.dev/mcp",
+    env = "FIRECRAWL_API_KEY",
+    auth_header = "Authorization",
+    auth_prefix = "Bearer ",
+    tool = "web-search",
+    arguments = function(query, num_results)
+      return {
+        query = query,
+        count = num_results,
+      }
+    end,
   },
 }
