@@ -59,7 +59,7 @@ local schema = {
     },
     model_tier = {
       type = "string",
-      description = 'Model tier (optional, omit to use current model, capped at current tier):\n- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.\n- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.\n- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits.',
+      description = 'Model tier (optional, defaults to "medium"):\n- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.\n- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.\n- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits.',
     },
     thinking = {
       description = "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent.",
@@ -118,6 +118,18 @@ function Runner.prepare(input, ctx)
     return nil, "unknown subagent type: " .. subagent_type
   end
 
+  -- Default to medium tier (airouter/work equivalent) when no model tier
+  -- and no explicit model spec is specified. If model is explicitly set,
+  -- leave tier unset so the spec takes precedence.
+  local model_tier = nil
+  if opts.allow_model and input.model then
+    model_tier = nil  -- spec takes precedence
+  elseif input.model_tier then
+    model_tier = input.model_tier
+  else
+    model_tier = "medium"
+  end
+
   -- Compile early: a bad schema costs zero tokens. Models often leave out
   -- the root type, and tool inputs are always objects, so fill it in
   -- instead of bouncing the call.
@@ -136,7 +148,7 @@ function Runner.prepare(input, ctx)
   end
 
   local model, model_err = maki.agent.resolve_model(ctx, {
-    tier = input.model_tier,
+    tier = model_tier,
     spec = opts.allow_model and input.model or nil,
   })
   if model_err then
