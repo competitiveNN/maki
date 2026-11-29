@@ -57,7 +57,7 @@ if opts.default_tier and not TIERS[opts.default_tier] then
   error(string.format(INVALID_DEFAULT_TIER, opts.default_tier), 0)
 end
 
-local tier_when_omitted = opts.default_tier and string.format('the "%s" tier', opts.default_tier) or "current model"
+local tier_when_omitted = opts.default_tier and string.format('the "%s" tier', opts.default_tier) or "medium"
 
 local schema = {
   type = "object",
@@ -141,6 +141,18 @@ function Runner.prepare(input, ctx)
     return nil, "unknown subagent type: " .. subagent_type
   end
 
+  -- Default to medium tier (airouter/work equivalent) when no model tier
+  -- and no explicit model spec is specified. If model is explicitly set,
+  -- leave tier unset so the spec takes precedence.
+  local model_tier = nil
+  if opts.allow_model and input.model then
+    model_tier = nil  -- spec takes precedence
+  elseif input.model_tier then
+    model_tier = input.model_tier
+  else
+    model_tier = opts.default_tier or "medium"
+  end
+
   -- Compile early: a bad schema costs zero tokens. Models often leave out
   -- the root type, and tool inputs are always objects, so fill it in
   -- instead of bouncing the call.
@@ -159,7 +171,7 @@ function Runner.prepare(input, ctx)
   end
 
   local model, model_err = maki.agent.resolve_model(ctx, {
-    tier = input.model_tier or opts.default_tier,
+    tier = model_tier,
     spec = opts.allow_model and input.model or nil,
   })
   if model_err then
