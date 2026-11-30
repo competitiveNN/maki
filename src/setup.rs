@@ -39,7 +39,7 @@ const PROVIDER_PRIORITY: &[&str] = &[
     "deepseek",
     "regolo",
 ];
-const STARTUP_TIERS: [ModelTier; 2] = [ModelTier::Strong, ModelTier::Medium];
+const STARTUP_TIERS: [ModelTier; 1] = [ModelTier::Strong];
 
 /// The model to start on, plus a warning when the saved one had to be skipped.
 /// A saved model the policy excludes is skipped quietly, as the user chose that.
