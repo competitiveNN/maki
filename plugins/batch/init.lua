@@ -91,7 +91,18 @@ local schema = {
       items = {
         type = "object",
         required = { "tool" },
-        description = "One tool invocation. Provide either a nested 'parameters' object or the tool's parameters as flat sibling fields, but not both.",
+        additionalProperties = false,
+        properties = {
+          tool = {
+            type = "string",
+            description = "The name of the tool to execute, e.g. 'read', 'grep', 'glob'.",
+          },
+          parameters = {
+            type = "object",
+            description = "Parameters for the tool invocation.",
+          },
+        },
+        description = "One tool invocation with an explicit 'tool' field and correctly structured parameters (e.g., { tool = \"read\", parameters = {...} }).",
       },
     },
   },
