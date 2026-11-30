@@ -84,12 +84,17 @@ const TASK_REQUIRED_ERR: &str = "maki.agent.session({ session = id }) and its pr
 async fn resolve_model_from_ctx(
     ctx: &AgentContext,
     tier: Option<&str>,
+    capped: bool,
 ) -> Result<(Model, Option<ModelTier>), String> {
     let Some(tier_str) = tier else {
         return Ok((Model::clone(&ctx.model), None));
     };
     let requested = tier_str.parse::<ModelTier>().map_err(|e| e.to_string())?;
-    let effective = requested.capped_at(ctx.model.tier);
+    let effective = if capped {
+        requested.capped_at(ctx.model.tier)
+    } else {
+        requested
+    };
     if effective == ctx.model.tier {
         return Ok((Model::clone(&ctx.model), None));
     }
@@ -580,7 +585,13 @@ async fn resolve_model(
             try_pair!(Model::from_spec_with_policy(spec, &agent.model_policy).await),
             None,
         ),
-        None => try_pair!(resolve_model_from_ctx(agent, tier_str.as_deref()).await),
+        None => {
+            let capped = opts
+                .as_ref()
+                .and_then(|t| t.opt::<bool>("capped").ok().flatten())
+                .unwrap_or(true);
+            try_pair!(resolve_model_from_ctx(agent, tier_str.as_deref(), capped).await)
+        }
     };
     let tbl = model_to_lua_table(&lua, &model)?;
     tbl.set("assigned_tier", assigned_tier.map(|tier| tier.to_string()))?;
@@ -3370,7 +3381,7 @@ mod tests {
             model_registry::set(spec.into(), ModelTier::Weak);
         }
 
-        let resolved = resolve_model_from_ctx(&ctx, Some(ModelTier::Weak.to_string().as_str()))
+        let resolved = resolve_model_from_ctx(&ctx, Some(ModelTier::Weak.to_string().as_str()), true)
             .await
             .map(|(model, tier)| (model.spec(), tier));
         match assigned.map(|spec| (spec, Model::from_spec(spec))) {

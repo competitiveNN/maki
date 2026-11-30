@@ -118,11 +118,12 @@ function Runner.prepare(input, ctx)
     return nil, "unknown subagent type: " .. subagent_type
   end
 
-  -- Default to airouter/work when no model or model_tier is specified.
-  -- Use explicit spec instead of tier to avoid parent-tier capping,
-  -- but only when allow_model is enabled (otherwise fall back to tier).
+  -- Default to medium tier for background tasks. Use capped=false so the
+  -- requested tier is not capped at the parent's tier, ensuring background
+  -- tasks get the intended model tier (medium = airouter/work equivalent).
   local model_spec = nil
   local model_tier = nil
+  local model_capped = true
   if opts.allow_model and input.model then
     model_spec = input.model  -- explicit model spec takes precedence
   elseif input.model_tier then
@@ -131,6 +132,7 @@ function Runner.prepare(input, ctx)
     model_spec = "airouter/work"  -- default to airouter/work when allow_model is on
   else
     model_tier = "medium"  -- default to medium tier when allow_model is off
+    model_capped = false  -- don't cap at parent tier for background tasks
   end
 
   -- Compile early: a bad schema costs zero tokens. Models often leave out
@@ -153,6 +155,7 @@ function Runner.prepare(input, ctx)
   local model, model_err = maki.agent.resolve_model(ctx, {
     tier = model_tier,
     spec = model_spec,
+    capped = model_capped,
   })
   if model_err then
     return nil, model_err
