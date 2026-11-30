@@ -118,16 +118,19 @@ function Runner.prepare(input, ctx)
     return nil, "unknown subagent type: " .. subagent_type
   end
 
-  -- Default to medium tier (airouter/work equivalent) when no model tier
-  -- and no explicit model spec is specified. If model is explicitly set,
-  -- leave tier unset so the spec takes precedence.
+  -- Default to airouter/work when no model or model_tier is specified.
+  -- Use explicit spec instead of tier to avoid parent-tier capping,
+  -- but only when allow_model is enabled (otherwise fall back to tier).
+  local model_spec = nil
   local model_tier = nil
   if opts.allow_model and input.model then
-    model_tier = nil  -- spec takes precedence
+    model_spec = input.model  -- explicit model spec takes precedence
   elseif input.model_tier then
-    model_tier = input.model_tier
+    model_tier = input.model_tier  -- explicit tier (may be capped at parent tier)
+  elseif opts.allow_model then
+    model_spec = "airouter/work"  -- default to airouter/work when allow_model is on
   else
-    model_tier = "medium"
+    model_tier = "medium"  -- default to medium tier when allow_model is off
   end
 
   -- Compile early: a bad schema costs zero tokens. Models often leave out
@@ -149,7 +152,7 @@ function Runner.prepare(input, ctx)
 
   local model, model_err = maki.agent.resolve_model(ctx, {
     tier = model_tier,
-    spec = opts.allow_model and input.model or nil,
+    spec = model_spec,
   })
   if model_err then
     return nil, model_err
