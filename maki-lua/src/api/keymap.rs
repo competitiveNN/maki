@@ -975,8 +975,8 @@ lua_table! {
     /// end)
     /// ```
     ///
-    /// With this `<Esc>` binding, the built-in `Esc Esc` (rewind) works only
-    /// from normal mode.
+    /// With this `<Esc>` binding, the built-in `Esc Esc` (cancel) works only
+    /// from normal mode. The rewind picker has its own key, `Ctrl+R`.
     ///
     /// Older versions fired `"n"` bindings while you typed. See
     /// [Upgrading old keymaps](/docs/keybindings/#upgrading-old-keymaps).

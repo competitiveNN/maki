@@ -141,7 +141,7 @@ impl InputBox {
     /// Shift with a motion selects in either mode, since selecting edits
     /// nothing. It runs before the history keys, so Shift+Up on the first
     /// line never swaps out the text being selected. `Esc` with a selection
-    /// only drops it, so it never arms the rewind.
+    /// only drops it, so it never arms the cancel.
     pub fn handle_key(&mut self, key: KeyEvent, mode: InputMode) -> InputAction {
         self.follow_cursor = true;
         let insert = mode == InputMode::Insert;

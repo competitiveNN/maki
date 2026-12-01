@@ -784,6 +784,7 @@ fn status_segment(lua: &Lua, #[ctx] plugin: Arc<str>, opts: Option<Table>) -> Lu
 /// | `"search"` | Opens message search | |
 /// | `"help"` | Opens or closes `/help` | |
 /// | `"model_picker"` | Opens the model picker | |
+/// | `"rewind_picker"` | Opens the rewind picker | |
 /// | `"plan_toggle"` | Opens or closes the plan form | no plan is ready |
 /// | `"plan_editor"` | Opens the plan in your editor | there is no plan |
 /// | `"edit_input"` | Opens the chat input in your editor | |

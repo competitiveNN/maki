@@ -49,7 +49,7 @@ const TIPS: &[Tip] = &[
         None,
     ),
     ("Tab", "to toggle plan mode", None),
-    ("Esc Esc", "to rewind to an earlier prompt", None),
+    (key::REWIND.label, "to rewind to an earlier prompt", None),
     ("!cmd", "to run a shell command and share its output", None),
     (
         "!!cmd",

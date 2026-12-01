@@ -27,7 +27,7 @@ declare maki: {
     set_prompt: @checked (spec: any) -> (),
     get_tools: @checked (opts: any) -> (any),
     get_tool: @checked (name: string) -> (any),
-    run_command: @checked (cmdline: string) -> (boolean?, string?),
+    run_command: @checked (cmdline: string, opts: any) -> (boolean?, string?),
     create_autocmd: @checked (event: any, opts: any) -> (number),
     del_autocmd: @checked (id: number) -> (),
     exec_autocmds: @checked (event: any, opts: any) -> (),
@@ -51,11 +51,15 @@ declare maki: {
     encode: @checked (data: string | buffer) -> (string),
     decode: @checked (str: string | buffer) -> (string?, string?),
   },
+  db: {
+    open: @checked (path: string) -> (),
+  },
   env: {
     state_dir: @checked () -> (string?),
     config_dir: @checked () -> (string?),
     logs_dir: @checked () -> (string?),
     legacy_dir: @checked () -> (string?),
+    computer_in_use: @checked () -> (boolean),
   },
   fn: {
     jobstart: @checked (cmd: any, opts: any) -> (number?, string?),

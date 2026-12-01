@@ -765,6 +765,8 @@ pub enum BuiltinAction {
     NextChat,
     ModelPicker,
     InputRaw,
+    /// Opens the rewind picker, which rewinds the chat to an earlier turn.
+    RewindPicker,
     Undo,
     Redo,
     HistoryPrev,
@@ -805,7 +807,8 @@ impl BuiltinAction {
             | Self::PrevChat
             | Self::NextChat
             | Self::ModelPicker
-            | Self::InputRaw => &[],
+            | Self::InputRaw
+            | Self::RewindPicker => &[],
             Self::PopQueue => &[Permission::SessionWrite],
             Self::Undo | Self::Redo | Self::HistoryPrev | Self::HistoryNext | Self::Newline => {
                 EDITS_TEXT
