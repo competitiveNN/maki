@@ -3225,8 +3225,10 @@ fn double_esc_cancels_flushes_and_fails_tools() {
     assert_eq!(app.chats[0].in_progress_count(), 0);
 }
 
+/// The rewind picker has its own key, `Ctrl+R`. A double Esc while idle
+/// arms nothing, so it cannot open the picker by accident.
 #[test]
-fn double_esc_idle_opens_rewind_picker() {
+fn ctrl_r_opens_rewind_picker() {
     let mut app = test_app();
     type_and_submit(&mut app, "hello");
     app.status = Status::Idle;
@@ -3235,17 +3237,47 @@ fn double_esc_idle_opens_rewind_picker() {
         .session_mut()
         .push_message(Message::user("hello".into()));
 
-    app.last_esc = Some(Instant::now());
-    app.update(Msg::Key(key(KeyCode::Esc)));
+    app.update(Msg::Key(kb::REWIND.to_key_event()));
     assert!(app.rewind_picker.is_open());
 }
 
 #[test]
-fn double_esc_idle_no_user_turns_flashes_error() {
+fn double_esc_idle_does_not_open_rewind_picker() {
     let mut app = test_app();
+    type_and_submit(&mut app, "hello");
+    app.status = Status::Idle;
+    app.run_id = 1;
+    app.state
+        .session_mut()
+        .push_message(Message::user("hello".into()));
+
+    app.update(Msg::Key(key(KeyCode::Esc)));
     app.last_esc = Some(Instant::now());
     app.update(Msg::Key(key(KeyCode::Esc)));
     assert!(!app.rewind_picker.is_open());
+}
+
+#[test]
+fn ctrl_r_without_user_turns_leaves_the_picker_closed() {
+    let mut app = test_app();
+    app.update(Msg::Key(kb::REWIND.to_key_event()));
+    assert!(!app.rewind_picker.is_open());
+}
+
+/// The built-in action a plugin calls to open the picker.
+#[test]
+fn the_rewind_picker_action_opens_the_picker() {
+    let mut app = test_app();
+    type_and_submit(&mut app, "hello");
+    app.status = Status::Idle;
+    app.run_id = 1;
+    app.state
+        .session_mut()
+        .push_message(Message::user("hello".into()));
+
+    let (handled, _) = app.run_action(BuiltinAction::RewindPicker, None);
+    assert!(handled);
+    assert!(app.rewind_picker.is_open());
 }
 
 /// The whole point of issue 778: a settled session paints nothing at all. Any

@@ -1,5 +1,6 @@
 //! Elm-style `update(Msg) -> Vec<Action>`; side effects are dispatched by the caller.
-//! Double-esc: first esc flashes a hint, second within `flash_duration` cancels/rewinds.
+//! Double-esc: first esc flashes a hint, second within `flash_duration` cancels.
+//! The rewind picker has its own key, `Ctrl+R`.
 //! `run_id` invalidates in-flight agent events. It bumps in exactly three
 //! places, one per transition: `start_run`, `handle_cancel`, and
 //! `AgentHandles::respawn`. Everything else only reads it.
@@ -115,7 +116,6 @@ const EXIT_COMMAND: &str = "/exit";
 /// don't belong to any real agent run.
 pub(crate) const RESTORE_RUN_ID: u64 = u64::MAX;
 const FLASH_CANCEL: &str = "Press esc again to stop...";
-const FLASH_REWIND: &str = "Press esc again to rewind...";
 // Short, because the flash shares the status bar with the model and cost.
 const ESC_ONE_RUNNING: &str = "1 task in background";
 const ESC_MANY_RUNNING_SUFFIX: &str = " tasks in background";
@@ -1853,6 +1853,10 @@ impl App {
                 self.model_picker.open(&self.state.model.spec());
                 return (true, vec![Action::RefreshModels]);
             }
+            BuiltinAction::RewindPicker => {
+                self.open_rewind_picker();
+                true
+            }
             BuiltinAction::InputRaw => {
                 self.input_box.buffer.toggle_raw();
                 true
@@ -2206,7 +2210,7 @@ impl App {
     /// cancel in the same press, for the reason [`Self::reserved_by_host`]
     /// gives: a plugin that keeps setting a selection must not be able to
     /// keep the user from stopping. Idle, it only drops the selection, so it
-    /// never arms the rewind.
+    /// never arms a cancel.
     ///
     /// {mode} is the one the key was pressed in. A fallback must not type in
     /// insert mode a key a plugin matched in normal mode.
@@ -2257,6 +2261,8 @@ impl App {
                 return self.run_builtin(BuiltinAction::Search);
             } else if key::FILE_PICKER.matches(key) {
                 return self.run_builtin(BuiltinAction::FilePicker);
+            } else if key::REWIND.matches(key) && self.is_main_chat() {
+                return self.run_builtin(BuiltinAction::RewindPicker);
             } else if key::PASTE.matches(key) && self.paste_rx.is_empty() {
                 self.start_clipboard_paste();
             } else if let InputAction::Changed = self.input_box.handle_key(key, mode) {
@@ -2305,6 +2311,11 @@ impl App {
 
     fn handle_esc(&mut self, working: bool) -> Vec<Action> {
         let in_subagent = !self.is_main_chat();
+        if !in_subagent && !working {
+            // The rewind picker has its own key, so an idle Esc arms nothing.
+            self.last_esc = None;
+            return vec![];
+        }
         let armed = self
             .last_esc
             .take()
@@ -2312,26 +2323,19 @@ impl App {
         if armed {
             return if in_subagent {
                 self.handle_subagent_cancel()
-            } else if working {
-                self.handle_cancel()
             } else {
-                self.open_rewind_picker()
+                self.handle_cancel()
             };
         }
         self.last_esc = Some(Instant::now());
-        let hint = if in_subagent || working {
-            FLASH_CANCEL
-        } else {
-            FLASH_REWIND
-        };
         // Esc never reaches background work, which a flash about stopping
         // would otherwise suggest.
         let running = self.running_background_tasks().count();
         let flash = if in_subagent || running == 0 {
-            hint.to_owned()
+            FLASH_CANCEL.to_owned()
         } else {
             let still = count_phrase(running, ESC_ONE_RUNNING, ESC_MANY_RUNNING_SUFFIX);
-            format!("{hint} {still}")
+            format!("{FLASH_CANCEL} {still}")
         };
         self.status_bar.flash(flash);
         vec![]

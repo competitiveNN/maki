@@ -127,6 +127,7 @@ The rules:
 | [`maki.async.Permit`](#maki-async-Permit) | One slot in a semaphore, obtained from `Semaphore:acquire()`. |
 | [`maki.async.Task`](#maki-async-Task) | Handle returned by `maki.async.spawn`. |
 | [`maki.base64`](#maki-base64) | Base64 encoding and decoding, modelled after `vim.base64`. |
+| [`maki.db`](#maki-db) |  |
 | [`maki.env`](#maki-env) | Paths to maki's own directories (config, state, logs, legacy). |
 | [`maki.fn`](#maki-fn) | Process and environment helpers, modeled after Neovim's `vim.fn` job control. |
 | [`maki.fs`](#maki-fs) | File-system utilities, modelled after `vim.fs` and `vim.uv`. |
@@ -844,7 +845,7 @@ end
 ### `maki.api.run_command()` {#maki-api-run_command}
 
 ```lua
-maki.api.run_command({cmdline})
+maki.api.run_command({cmdline}, {opts?})
 ```
 
 Runs a slash command by name, exactly as typing it in the input would.
@@ -871,6 +872,7 @@ lists what each one needs.
 **Parameters:**
 
 - `{cmdline}` (`string`) Command line, e.g. `"/new"` or `"/cd ~/src"`.
+- `{opts?}` (`table?`) Optional fields: `session` (string) target session id; defaults to the focused one.
 
 **Returns:** (`boolean|nil`, `string|nil`) `true` once dispatched, or nil and an error message for an unknown or denied command.
 
@@ -2491,6 +2493,25 @@ maki.base64.decode("aGVsbG8=") -- "hello"
 ```
 
 
+## maki.db {#maki-db}
+
+---
+
+### `maki.db.open()` {#maki-db-open}
+
+```lua
+maki.db.open({path})
+```
+
+Open a SQLite database at path in WAL mode.
+
+Requires the `fs_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{path}` (`string`) Database file path.
+
+
 ## maki.env {#maki-env}
 
 Paths to maki's own directories (config, state, logs, legacy).
@@ -2583,6 +2604,25 @@ Useful for migration logic. Returns nil when there is no legacy directory.
 Requires the `fs_read` [plugin permission](#plugin-permissions).
 
 **Returns:** (`string?`) Legacy directory path, or nil if not present.
+
+---
+
+### `maki.env.computer_in_use()` {#maki-env-computer_in_use}
+
+```lua
+maki.env.computer_in_use()
+```
+
+Returns whether the computer is currently "in use" by the user.
+When false, workers can run more intensive tasks.
+
+**Returns:** (`boolean`) True if the computer is in use, false otherwise.
+
+**Example:**
+
+```lua
+local in_use = maki.env.computer_in_use()
+```
 
 
 ## maki.fn {#maki-fn}
@@ -4166,8 +4206,8 @@ maki.keymap.set("n", "d", function(ev)
 end)
 ```
 
-With this `<Esc>` binding, the built-in `Esc Esc` (rewind) works only
-from normal mode.
+With this `<Esc>` binding, the built-in `Esc Esc` (cancel) works only
+from normal mode. The rewind picker has its own key, `Ctrl+R`.
 
 Older versions fired `"n"` bindings while you typed. See
 [Upgrading old keymaps](/docs/keybindings/#upgrading-old-keymaps).
@@ -4591,6 +4631,7 @@ Requires the `session_settings` [plugin permission](#plugin-permissions).
   (`"minimal"` to `"max"`), a token budget, or `""` to toggle it on and off;
 
   - `fast` (`boolean`) Anthropic fast mode.
+  - `session` (`string`) target session id; defaults to the focused one.
 
 **Returns:** (`table|nil`, `string|nil`) The new state, or nil and an error.
 
@@ -8163,6 +8204,7 @@ key:
 | `"search"` | Opens message search | |
 | `"help"` | Opens or closes `/help` | |
 | `"model_picker"` | Opens the model picker | |
+| `"rewind_picker"` | Opens the rewind picker | |
 | `"plan_toggle"` | Opens or closes the plan form | no plan is ready |
 | `"plan_editor"` | Opens the plan in your editor | there is no plan |
 | `"edit_input"` | Opens the chat input in your editor | |

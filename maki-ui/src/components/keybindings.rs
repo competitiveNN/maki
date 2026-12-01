@@ -82,6 +82,9 @@ pub mod key {
     pub const PLAN_TOGGLE: Bind = ctrl_bind!("T");
     pub const MODEL_PICKER: Bind = ctrl_bind!("L");
     pub const REFRESH: Bind = ctrl_bind!("R");
+    /// Opens the rewind picker. The usage modal takes `Ctrl+R` for a refresh
+    /// of its own, which is a different keyboard owner.
+    pub const REWIND: Bind = ctrl_bind!("R");
     pub const SUSPEND: Bind = ctrl_bind!("Z");
     pub const DELETE: Bind = ctrl_bind!("D");
     pub const KILL_LINE: Bind = ctrl_bind!("K");
@@ -322,7 +325,7 @@ pub const KEYBINDS: &[Keybind] = &[
     single(key::SCROLL_TOP.label, "Scroll to top", Ctx::Editing),
     single(key::SCROLL_BOTTOM.label, "Scroll to bottom", Ctx::Editing),
     single(key::POP_QUEUE.label, "Pop queue", Ctx::Editing),
-    single("Esc Esc", "Rewind", Ctx::Editing),
+    single(key::REWIND.label, "Rewind", Ctx::Editing),
     single(
         key::EDIT_INPUT.label,
         "Edit input in external editor",
