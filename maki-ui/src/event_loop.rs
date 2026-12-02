@@ -1241,7 +1241,9 @@ impl<'t> EventLoop<'t> {
             let last = LAST_TRIM.load(Ordering::Relaxed);
             if now - last >= 5 {
                 LAST_TRIM.store(now, Ordering::Relaxed);
-                unsafe { libc::malloc_trim(0); }
+                unsafe {
+                    libc::malloc_trim(0);
+                }
             }
         }
     }

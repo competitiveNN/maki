@@ -3381,9 +3381,10 @@ mod tests {
             model_registry::set(spec.into(), ModelTier::Weak);
         }
 
-        let resolved = resolve_model_from_ctx(&ctx, Some(ModelTier::Weak.to_string().as_str()), true)
-            .await
-            .map(|(model, tier)| (model.spec(), tier));
+        let resolved =
+            resolve_model_from_ctx(&ctx, Some(ModelTier::Weak.to_string().as_str()), true)
+                .await
+                .map(|(model, tier)| (model.spec(), tier));
         match assigned.map(|spec| (spec, Model::from_spec(spec))) {
             None => {
                 let (spec, tier) = resolved.unwrap();

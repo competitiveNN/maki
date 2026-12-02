@@ -188,9 +188,17 @@ fn host_clipboard() -> Option<HostClipboard> {
             return None;
         }
         let host_spawn = host_spawn_path()?;
-        for tool in [HostClipboard::WlCopy, HostClipboard::Xclip, HostClipboard::Xsel] {
+        for tool in [
+            HostClipboard::WlCopy,
+            HostClipboard::Xclip,
+            HostClipboard::Xsel,
+        ] {
             let ok = Command::new(host_spawn)
-                .args(["sh", "-c", &format!("command -v \"{}\" >/dev/null 2>&1", tool.command())])
+                .args([
+                    "sh",
+                    "-c",
+                    &format!("command -v \"{}\" >/dev/null 2>&1", tool.command()),
+                ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -287,7 +295,11 @@ mod tests {
                 ok()
             },
         );
-        (matches!(result, Ok(CopyResult::Copied)), host_called.get(), osc52_called.get())
+        (
+            matches!(result, Ok(CopyResult::Copied)),
+            host_called.get(),
+            osc52_called.get(),
+        )
     }
 
     #[test_case(NativeElseOsc52 ; "native_else_osc52")]
