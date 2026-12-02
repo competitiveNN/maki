@@ -2553,8 +2553,7 @@ mod tests {
             terminal
                 .draw(|frame| {
                     let area = Rect::new(0, 0, width, height);
-                    let _ =
-                        input.view(frame, area, Placeholder::Blank, border_style, Some(hint));
+                    let _ = input.view(frame, area, Placeholder::Blank, border_style, Some(hint));
                 })
                 .unwrap();
             let row = top_border_row(terminal.backend().buffer());
