@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use color_eyre::Result;
-use color_eyre::eyre::{Context, bail, eyre};
+use color_eyre::eyre::{Context, Report, bail, eyre};
 
 use maki_config::{ModelPolicy, ProviderConfig, SessionDefaults};
 use maki_providers::model::{Model, ModelError, ModelTier};
@@ -41,38 +41,110 @@ const PROVIDER_PRIORITY: &[&str] = &[
 ];
 const STARTUP_TIERS: [ModelTier; 1] = [ModelTier::Strong];
 
-/// The model to start on, plus a warning when the saved one had to be skipped.
-/// Logging is not up this early, so the caller has to show the warning.
+/// Where a launch's model comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelSource {
+    /// The `--model` flag: the user's explicit choice, so it is never skipped.
+    Explicit,
+    /// `provider.default_model` from the config.
+    Configured,
+    /// The last model the user picked, saved in the state dir.
+    Saved,
+}
+
+/// The specs a launch tries, in order: the `--model` flag, then the
+/// configured default model, then the saved last-used model. The configured
+/// default comes first because a default in the config is the default for
+/// every new session, while the saved model is only a leftover from an
+/// earlier pick.
+fn startup_candidates<'a>(
+    explicit: Option<&'a str>,
+    configured: Option<&'a str>,
+    saved: Option<&'a str>,
+) -> Vec<(ModelSource, &'a str)> {
+    let mut candidates = Vec::new();
+    for (source, spec) in [
+        (ModelSource::Explicit, explicit),
+        (ModelSource::Configured, configured),
+        (ModelSource::Saved, saved),
+    ] {
+        if let Some(spec) = spec {
+            candidates.push((source, spec));
+        }
+    }
+    candidates
+}
+
+/// The model to start on, plus a warning when a configured or saved model
+/// had to be skipped. Logging is not up this early, so the caller has to
+/// show the warning.
 pub async fn resolve_model(
     explicit: Option<&str>,
     provider_config: &ProviderConfig,
     storage: &StateDir,
 ) -> Result<(Model, Option<String>)> {
     let policy = &provider_config.model_policy;
-    if let Some(spec) = explicit {
-        if !policy.allows(spec) {
-            return Err(eyre!(
-                "model {spec:?} is not allowed by provider model policy"
-            ));
+    let saved = read_model(storage);
+    let candidates = startup_candidates(
+        explicit,
+        provider_config.default_model.as_deref(),
+        saved.as_deref(),
+    );
+    let mut skipped: Vec<String> = Vec::new();
+    for (source, spec) in candidates {
+        match source {
+            ModelSource::Explicit => {
+                if !policy.allows(spec) {
+                    return Err(eyre!(
+                        "model {spec:?} is not allowed by provider model policy"
+                    ));
+                }
+                let model = from_spec_or_warm_catalog(spec)
+                    .await
+                    .context("invalid --model spec")?;
+                return Ok((model, None));
+            }
+            ModelSource::Configured => {
+                if !policy.allows(spec) {
+                    return Err(eyre!(
+                        "default model {spec:?} is not allowed by provider model policy"
+                    ));
+                }
+                match from_spec_or_warm_catalog(spec).await {
+                    Ok(model) => return Ok((model, None)),
+                    Err(error) => {
+                        skipped.push(format!("default model {spec} unavailable ({error:#})"))
+                    }
+                }
+            }
+            ModelSource::Saved => match saved_model(spec, policy).await {
+                Ok(model) => {
+                    let warning = skipped_warning(&skipped, &model);
+                    return Ok((model, warning));
+                }
+                Err(reason) => skipped.push(format!("saved model {spec} unavailable ({reason:#})")),
+            },
         }
-        let model = from_spec_or_warm_catalog(spec)
-            .await
-            .context("invalid --model spec")?;
-        return Ok((model, None));
     }
-    let Some(spec) = read_model(storage) else {
-        return Ok((fallback_model(provider_config).await?, None));
-    };
-    let skipped = match saved_model(&spec, policy).await {
-        Ok(model) => return Ok((model, None)),
-        Err(reason) => format!("saved model {spec} unavailable ({reason:#})"),
-    };
-    match fallback_model(provider_config).await {
-        Ok(model) => {
-            let warning = format!("{skipped}, using {}", model.spec());
-            Ok((model, Some(warning)))
-        }
-        Err(error) => Err(error.wrap_err(skipped)),
+    let model = detected_model(provider_config)
+        .await
+        .map_err(|error| no_model_error(&skipped, error))?;
+    let warning = skipped_warning(&skipped, &model);
+    Ok((model, warning))
+}
+
+/// The warning for the models that were skipped on the way to the one that
+/// was used, or `None` when nothing was skipped.
+fn skipped_warning(skipped: &[String], model: &Model) -> Option<String> {
+    (!skipped.is_empty()).then(|| format!("{}, using {}", skipped.join("; "), model.spec()))
+}
+
+/// The error for a launch that found no model at all, carrying the models
+/// that were skipped on the way there.
+fn no_model_error(skipped: &[String], error: Report) -> Report {
+    match skipped.is_empty() {
+        true => error,
+        false => error.wrap_err(skipped.join("; ")),
     }
 }
 
@@ -85,18 +157,10 @@ async fn saved_model(spec: &str, policy: &ModelPolicy) -> Result<Model> {
     Ok(model)
 }
 
-async fn fallback_model(provider_config: &ProviderConfig) -> Result<Model> {
+/// The model to start on when neither the config nor the state names one:
+/// the first provider that is ready, at the strongest startup tier.
+async fn detected_model(provider_config: &ProviderConfig) -> Result<Model> {
     let policy = &provider_config.model_policy;
-    if let Some(spec) = provider_config.default_model.as_deref() {
-        if !policy.allows(spec) {
-            return Err(eyre!(
-                "default model {spec:?} is not allowed by provider model policy"
-            ));
-        }
-        return from_spec_or_warm_catalog(spec)
-            .await
-            .context("invalid default_model in config");
-    }
     auto_detect_model(policy).ok_or_else(|| {
         let policy_note = if policy.is_restrictive() {
             "\nnote: an allowed_models/excluded_models policy is active and may exclude every candidate"
@@ -359,7 +423,9 @@ mod tests {
     use serde_json::Value;
     use test_case::test_case;
 
-    use super::{DEFAULT_LOG_LEVEL, ProjectJson, build_log_filter};
+    use super::{
+        DEFAULT_LOG_LEVEL, ModelSource, ProjectJson, build_log_filter, startup_candidates,
+    };
 
     const FOREIGN: &str = "other_crate=debug";
     const FOREIGN_EMPTY_PIECES: &str = ",other_crate=debug,,";
@@ -446,5 +512,34 @@ mod tests {
         let rendered = build_log_filter(None, Some(FOREIGN)).to_string();
         assert!(rendered.contains(FOREIGN), "{FOREIGN} was dropped");
         assert!(rendered.contains(&DEFAULT_LOG_LEVEL.to_string()));
+    }
+
+    #[test]
+    fn the_configured_default_comes_before_the_saved_model() {
+        let candidates = startup_candidates(
+            Some("airouter/explicit"),
+            Some("airouter/smart"),
+            Some("airouter/fast"),
+        );
+        assert_eq!(
+            candidates,
+            vec![
+                (ModelSource::Explicit, "airouter/explicit"),
+                (ModelSource::Configured, "airouter/smart"),
+                (ModelSource::Saved, "airouter/fast"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_saved_model_is_tried_when_no_default_is_configured() {
+        let candidates = startup_candidates(None, None, Some("airouter/fast"));
+        assert_eq!(candidates, vec![(ModelSource::Saved, "airouter/fast")]);
+    }
+
+    #[test]
+    fn an_explicit_model_is_the_only_candidate_when_nothing_else_is_set() {
+        let candidates = startup_candidates(Some("airouter/smart"), None, None);
+        assert_eq!(candidates, vec![(ModelSource::Explicit, "airouter/smart")]);
     }
 }
