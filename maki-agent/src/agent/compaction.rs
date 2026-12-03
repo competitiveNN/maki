@@ -6,7 +6,7 @@ use maki_config::AgentConfig;
 use maki_providers::retry::RetryPolicy;
 use maki_providers::{
     ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, Message, Model, RequestOptions, Role,
-    StreamResponse,
+    StreamResponse, estimate_message_tokens, estimate_prompt_tokens,
 };
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -236,9 +236,31 @@ pub(super) async fn compact_history(
     strip_images(&mut compaction_history);
     strip_thinking(&mut compaction_history);
     prepare_collapse(hooks, &mut compaction_history, RECENT_TOOL_RESULT_BUDGET).await;
-    compaction_history.push(Message::user(summary_prompt(config, instructions)));
 
     let empty_tools = serde_json::json!([]);
+    let summary_msg = Message::user(summary_prompt(config, instructions));
+    // A session context that fits the session model can still overflow the
+    // (often smaller) compaction model. Estimate the request up front and, while
+    // it exceeds the compaction model's window, trim the TAIL of the context
+    // (the newest messages, just before the summary prompt) until it fits. The
+    // dropped messages fall inside the summarized range, so the summary replaces
+    // them — the carried, unanswered input is never touched.
+    let input_budget = model
+        .context_window
+        .saturating_sub(SUMMARY_OUTPUT_BUDGET.min(model.context_window / 2));
+    let fixed_tokens = estimate_prompt_tokens(&[], crate::prompt::COMPACTION_SYSTEM, &empty_tools)
+        .saturating_add(estimate_message_tokens(std::slice::from_ref(&summary_msg)));
+    let mut body_tokens = estimate_message_tokens(&compaction_history);
+    while compaction_history.len() > 1 && fixed_tokens.saturating_add(body_tokens) > input_budget {
+        let dropped = compaction_history.pop();
+        if let Some(msg) = dropped {
+            body_tokens =
+                body_tokens.saturating_sub(estimate_message_tokens(std::slice::from_ref(&msg)));
+        }
+        remove_orphaned_tool_results(&mut compaction_history);
+    }
+    compaction_history.push(summary_msg);
+
     let mut retried_empty = false;
     let mut attempt = 0;
 
@@ -2087,6 +2109,56 @@ mod tests {
         let requests = provider.requests.lock().unwrap();
         assert!(requests[0][0].is_observation());
         assert!(matches!(requests[0][1].role, Role::Assistant));
+    }
+
+    /// When the summarized context overflows the (smaller) compaction model's
+    /// window, the TAIL of the context is trimmed before sending so the request
+    /// fits, while the summary prompt stays last and the carried input is spared.
+    #[tokio::test]
+    async fn compact_history_trims_the_tail_to_fit_the_compaction_window() {
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        // Six ~500-char messages: ~750 tokens of body, well over the small
+        // window's input budget once the system + summary prompt are counted.
+        let big = "x".repeat(500);
+        let messages: Vec<Message> = (0..6).map(|_| Message::user(big.clone())).collect();
+        let mut history = History::new(messages);
+        let model = small_context_model(2_000);
+        let (raw_tx, _rx) = unbounded_channel();
+        let registry = ToolRegistry::new();
+        let cancel = CancelToken::none();
+        compact_history(
+            &provider,
+            &model,
+            &mut history,
+            &EventSender::new(raw_tx, 0),
+            &test_hooks(&registry, None, &model, &cancel),
+            &AgentConfig::default(),
+            None,
+            0,
+            RetryPolicy::default(),
+            &RunLedger::default(),
+        )
+        .await
+        .unwrap();
+
+        let requests = provider.requests.lock().unwrap();
+        let sent = &requests[0];
+        // The summary prompt is the last message, and the body was trimmed below
+        // the six original messages so the request fits the window.
+        assert!(
+            sent.len() < 7,
+            "tail must be trimmed: {} messages",
+            sent.len()
+        );
+        assert!(
+            matches!(sent.last().unwrap().role, Role::User),
+            "summary prompt stays last"
+        );
+        assert!(
+            estimate_prompt_tokens(sent, crate::prompt::COMPACTION_SYSTEM, &json!([]))
+                <= model.context_window,
+            "request must fit the compaction window"
+        );
     }
 
     #[test]
