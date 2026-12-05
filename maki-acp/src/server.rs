@@ -639,7 +639,15 @@ async fn list_sessions(raw: &Value, storage: &StateDir) -> Result<AgentResponse,
         .into_iter()
         .map(|s| {
             let info = SessionInfo::new(s.id.to_string(), s.cwd).title(s.title);
-            match iso_from_epoch(s.updated_at) {
+            // Date the conversation, not the last write: a client that lists
+            // sessions by "last activity" should see when anyone last spoke,
+            // not when a draft or a tab switch touched the file.
+            let last_activity = if s.last_message_at == 0 {
+                s.updated_at
+            } else {
+                s.last_message_at
+            };
+            match iso_from_epoch(last_activity) {
                 Some(ts) => info.updated_at(ts),
                 None => info,
             }

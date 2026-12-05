@@ -300,6 +300,7 @@ fn live_entry(app: &App, focused: bool) -> serde_json::Value {
         "attention": status.attention().map(Attention::message),
         "resumable": session_has_content(session),
         "updated_at": session.updated_at,
+        "last_message_at": session.last_message_at,
         "focused": focused,
     })
 }
@@ -2098,6 +2099,7 @@ impl<'t> EventLoop<'t> {
             status: SessionStatus::of(app).as_str(),
             focused: idx == self.focused,
             updated_at: app.state.session.updated_at,
+            last_message_at: app.state.session.last_message_at,
             queue: Some(SessionQueueSnapshot {
                 count: app.queue.text_messages().len(),
             }),

@@ -273,7 +273,17 @@ fn row_cells(s: &SessionSummary, now: u64) -> [String; 4] {
         s.id.to_string(),
         s.title.clone(),
         collapse_home(&s.cwd),
-        age(s.updated_at, now),
+        // The conversation's date, not the file's: `updated_at` moves on a
+        // draft keystroke or on the session being opened, and a list that
+        // says "just now" for a session nobody spoke in is a lie.
+        age(
+            if s.last_message_at == 0 {
+                s.updated_at
+            } else {
+                s.last_message_at
+            },
+            now,
+        ),
     ]
 }
 
@@ -425,6 +435,7 @@ mod tests {
             title: title.to_owned(),
             cwd: cwd.to_owned(),
             updated_at,
+            last_message_at: updated_at,
         }
     }
 

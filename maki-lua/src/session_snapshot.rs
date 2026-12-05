@@ -46,8 +46,11 @@ pub struct SessionSnapshot {
     /// Whether this is the session the user is looking at. Always true
     /// for the single-session headless drivers.
     pub focused: bool,
-    /// Unix seconds.
+    /// Unix seconds. Moves on any write, including a UI edit or a focus.
     pub updated_at: u64,
+    /// Unix seconds of the last transcript change: what a picker should date
+    /// the conversation by, since focusing or editing a draft never moves it.
+    pub last_message_at: u64,
     /// Omitted by hosts that hold no queue of their own. An sdk client can
     /// pipeline messages that wait outside the driver's sight, so leaving
     /// this out beats reporting a zero the plugin would trust.
@@ -103,6 +106,7 @@ impl SessionSnapshot {
             status,
             focused: false,
             updated_at: header.updated_at,
+            last_message_at: header.last_message_at,
             queue: None,
             usage: header.usage,
             context_size: header.context_size,
@@ -225,6 +229,9 @@ impl HeadlessSnapshot {
                 },
                 focused: true,
                 updated_at: maki_storage::now_epoch(),
+                // A headless driver has no transcript to date by here, so the
+                // clock is the answer it can give.
+                last_message_at: maki_storage::now_epoch(),
                 queue: None,
                 usage: totals.usage,
                 context_size: totals.context_size,

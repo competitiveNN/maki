@@ -152,7 +152,12 @@ async fn roundtrip(
 /// Lists sessions stored for the current project. Answered from a
 /// background scan, so a slow disk never blocks the UI.
 ///
-/// @return (table|nil, string|nil) Array of `{id, title, updated_at}`, or nil and an error.
+/// `updated_at` moves on every write, including a draft keystroke and the
+/// session being opened. `last_message_at` moves only when the transcript
+/// does, so it is the date to show a user: it sticks to the last message the
+/// user or the agent sent.
+///
+/// @return (table|nil, string|nil) Array of `{id, title, updated_at, last_message_at}`, or nil and an error.
 /// @example
 /// local stored, err = maki.session.list()
 #[lua_fn]
@@ -169,7 +174,12 @@ async fn list(lua: Lua, #[ctx] tx: Option<UnboundedSender<UiAction>>) -> LuaResu
 /// `resumable` is true once the session has a transcript `maki -r <id>` can
 /// open.
 ///
-/// @return (table|nil, string|nil) Array of `{id, title, status, attention, resumable, updated_at, focused}`, or nil and an error.
+/// `updated_at` moves on every write, including a draft keystroke and the
+/// session being opened. `last_message_at` moves only when the transcript
+/// does, so it is the date to show a user: it sticks to the last message the
+/// user or the agent sent.
+///
+/// @return (table|nil, string|nil) Array of `{id, title, status, attention, resumable, updated_at, last_message_at, focused}`, or nil and an error.
 /// @example
 /// local live, err = maki.session.live()
 #[lua_fn]
@@ -203,6 +213,7 @@ async fn unhosted_snapshot(lua: &Lua, raw: &str) -> Result<JsonValue, String> {
 ///   thinking, fast,    -- nil under headless drivers
 ///   status = "idle" | "working" | "needs_input" | "stored",
 ///   focused, updated_at,
+///   last_message_at,    -- unix seconds of the last transcript change
 ///   usage = { input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens },
 ///   context_size,
 ///   context_window,    -- nil for a stored session
@@ -2815,6 +2826,45 @@ mod tests {
         );
     }
 
+    /// The row's date is the CONVERSATION's, not the file's. `updated_at`
+    /// moves on every write, including opening the session, so a row dated by
+    /// it said "just now" for a session nobody had spoken in since yesterday
+    /// -- and every focus rewrote the date under the user's eyes.
+    /// `last_message_at` moves only when the transcript does.
+    #[test]
+    fn the_sessions_picker_dates_a_row_by_its_last_message() {
+        let lua = sessions_lua(&[ESC]);
+        lua.load("open_sessions()").exec().unwrap();
+
+        let globals = lua.globals();
+        let lines: Vec<String> = globals
+            .get::<Vec<mlua::Table>>("rendered_lines")
+            .expect("the picker rendered")
+            .iter()
+            .map(|line| {
+                // A line is a list of {text, style} parts.
+                line.clone()
+                    .sequence_values::<mlua::Table>()
+                    .map(|part| {
+                        part.ok()
+                            .and_then(|p| p.get::<String>(1).ok())
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<String>>()
+                    .join("")
+            })
+            .collect();
+        let rendered = lines.join("\n");
+        assert!(
+            rendered.contains("2h ago"),
+            "the row must carry the date of its last message: {rendered}"
+        );
+        assert!(
+            !rendered.contains("just now"),
+            "a session focused just now must not read as just now: {rendered}"
+        );
+    }
+
     /// Runs `plugins/sessions/init.lua` against a fake `maki` whose live
     /// sessions are `RECENCY_ORDER`, and presses {keys}. The fake records the
     /// last `maki.session` focus, new or delete as `called` and the session it
@@ -2833,7 +2883,10 @@ mod tests {
             r#"
             local sessions = {}
             for i, id in ipairs(session_ids) do
-                sessions[i] = {id = id, title = id, updated_at = #session_ids - i}
+                -- `updated_at` is fresh (the session was just opened);
+                -- `last_message_at` is two hours old (nobody spoke since).
+                sessions[i] = {id = id, title = id, updated_at = os.time(),
+                               last_message_at = os.time() - 7200}
             end
             local session = {
                 live = function() return sessions end,
@@ -2849,7 +2902,10 @@ mod tests {
                 session = session,
                 async = {run = function(fn) fn() end},
                 ui = {
-                    buf = function() return {set_lines = function() end} end,
+                    buf = function()
+                        -- A method call passes the buffer itself first.
+                        return {set_lines = function(_, lines) rendered_lines = lines end}
+                    end,
                     open_win = function() return fake_win(picker_keys) end,
                     flash = error,
                 },

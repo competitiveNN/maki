@@ -72,6 +72,8 @@ pub struct SessionHeader {
     pub usage: TokenUsage,
     pub context_size: u32,
     pub updated_at: u64,
+    /// Last transcript change, unix seconds. See `Session::last_message_at`.
+    pub last_message_at: u64,
     /// A turn is running. Always false for a session read from disk.
     pub working: bool,
 }
@@ -88,6 +90,7 @@ impl SessionHeader {
             usage: session.token_usage,
             context_size: session.meta.context_size,
             updated_at: session.updated_at,
+            last_message_at: session.last_message_at,
             working: false,
         }
     }

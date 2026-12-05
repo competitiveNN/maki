@@ -5486,7 +5486,12 @@ maki.session.list()
 Lists sessions stored for the current project. Answered from a
 background scan, so a slow disk never blocks the UI.
 
-**Returns:** (`table|nil`, `string|nil`) Array of `{id, title, updated_at}`, or nil and an error.
+`updated_at` moves on every write, including a draft keystroke and the
+session being opened. `last_message_at` moves only when the transcript
+does, so it is the date to show a user: it sticks to the last message the
+user or the agent sent.
+
+**Returns:** (`table|nil`, `string|nil`) Array of `{id, title, updated_at, last_message_at}`, or nil and an error.
 
 **Example:**
 
@@ -5511,7 +5516,12 @@ releases, so show it and do not parse it. Other sessions have none.
 `resumable` is true once the session has a transcript `maki -r <id>` can
 open.
 
-**Returns:** (`table|nil`, `string|nil`) Array of `{id, title, status, attention, resumable, updated_at, focused}`, or nil and an error.
+`updated_at` moves on every write, including a draft keystroke and the
+session being opened. `last_message_at` moves only when the transcript
+does, so it is the date to show a user: it sticks to the last message the
+user or the agent sent.
+
+**Returns:** (`table|nil`, `string|nil`) Array of `{id, title, status, attention, resumable, updated_at, last_message_at, focused}`, or nil and an error.
 
 **Example:**
 
@@ -5561,6 +5571,7 @@ The returned table:
   thinking, fast,    -- nil under headless drivers
   status = "idle" | "working" | "needs_input" | "stored",
   focused, updated_at,
+  last_message_at,    -- unix seconds of the last transcript change
   usage = { input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens },
   context_size,
   context_window,    -- nil for a stored session

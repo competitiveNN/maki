@@ -521,6 +521,14 @@ pub struct Session<M, U, T> {
     frame: Option<Arc<StoredFrame>>,
     pub created_at: u64,
     pub updated_at: u64,
+    /// Last time the transcript changed, unix seconds. Unlike `updated_at`,
+    /// which every UI edit (a draft keystroke, a model swap, opening the tab)
+    /// moves, this only answers "when did the user or the agent last say
+    /// something", so a picker can show a date that focusing never rewrites.
+    /// 0 only in a file written before the field existed; loading backfills it
+    /// from `updated_at`, and a fresh session starts at `created_at`.
+    #[serde(default)]
+    pub last_message_at: u64,
     /// Bumped by every mutation, so a checkpoint knows if there is anything
     /// to write.
     #[serde(skip)]
@@ -554,6 +562,8 @@ pub struct SessionSummary {
     pub title: String,
     pub cwd: String,
     pub updated_at: u64,
+    /// See [`Session::last_message_at`]. 0 when the file predates the field.
+    pub last_message_at: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -838,6 +848,10 @@ enum LogRecord<M, U, T> {
         title: String,
         token_usage: U,
         updated_at: u64,
+        /// See [`Session::last_message_at`]. 0 in a file written before the
+        /// field existed.
+        #[serde(default)]
+        last_message_at: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         subagents: Vec<StoredSubagent>,
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -1393,6 +1407,7 @@ where
             title: session.title.clone(),
             token_usage: &session.token_usage,
             updated_at: session.updated_at,
+            last_message_at: session.last_message_at,
             subagents: session.subagents.clone(),
             usage_by_model: session.usage_by_model.clone(),
             meta: session.meta.clone(),
@@ -1504,6 +1519,7 @@ where
     let mut title = DEFAULT_TITLE.to_string();
     let mut token_usage = U::default();
     let mut updated_at = 0u64;
+    let mut last_message_at = 0u64;
     let mut subagents = Vec::new();
     let mut usage_by_model = HashMap::new();
     let mut meta = SessionMeta::default();
@@ -1564,6 +1580,7 @@ where
                 title: m_title,
                 token_usage: m_usage,
                 updated_at: m_updated,
+                last_message_at: m_last_message_at,
                 subagents: m_subagents,
                 usage_by_model: m_usage_by_model,
                 meta: m_meta,
@@ -1571,6 +1588,7 @@ where
                 title = m_title;
                 token_usage = m_usage;
                 updated_at = m_updated;
+                last_message_at = m_last_message_at;
                 subagents = m_subagents;
                 usage_by_model = m_usage_by_model;
                 meta = m_meta;
@@ -1604,6 +1622,15 @@ where
         frame,
         created_at,
         updated_at,
+        // A file written before the field existed has no answer of its own.
+        // Its last write is the closest thing to one, and freezing it here
+        // keeps a later UI edit (a draft, a model swap, opening the tab)
+        // from moving the date the picker shows.
+        last_message_at: if last_message_at == 0 {
+            updated_at
+        } else {
+            last_message_at
+        },
         revision: 0,
         content_revision: 0,
         epoch: next_epoch(),
@@ -1766,6 +1793,8 @@ enum ScanRecord {
     Meta {
         title: String,
         updated_at: u64,
+        #[serde(default)]
+        last_message_at: u64,
     },
     #[serde(other)]
     Other,
@@ -1788,6 +1817,11 @@ struct ScannedHeader {
     cwd: String,
     title: String,
     updated_at: u64,
+    /// `None` only in a cache written before the field existed; such an entry
+    /// is stale on arrival and gets one rescan, because a 0 here would make
+    /// the picker fall back to `updated_at` forever.
+    #[serde(default)]
+    last_message_at: Option<u64>,
 }
 
 type ScanCache = HashMap<String, ScanCacheEntry>;
@@ -1822,7 +1856,15 @@ fn scan_headers(cwd: Option<&str>, dir: &Path) -> Result<Vec<SessionSummary>, St
             continue;
         };
         let entry = match cache.remove(name) {
-            Some(e) if e.size == size && e.mtime_ms == mtime_ms => e,
+            Some(e)
+                if e.size == size
+                    && e.mtime_ms == mtime_ms
+                    && e.header
+                        .as_ref()
+                        .is_none_or(|h| h.last_message_at.is_some()) =>
+            {
+                e
+            }
             _ => {
                 dirty = true;
                 ScanCacheEntry {
@@ -1840,6 +1882,7 @@ fn scan_headers(cwd: Option<&str>, dir: &Path) -> Result<Vec<SessionSummary>, St
                 title: normalize_title(&h.title),
                 cwd: h.cwd.clone(),
                 updated_at: h.updated_at,
+                last_message_at: h.last_message_at.unwrap_or(h.updated_at),
             });
         }
         fresh.insert(name.to_owned(), entry);
@@ -1866,18 +1909,25 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
     };
     check_log_format(header.v).ok()?;
 
-    let (title, updated_at) =
-        read_last_meta(&mut file).unwrap_or_else(|| (DEFAULT_TITLE.to_string(), 0));
+    let (title, updated_at, last_message_at) =
+        read_last_meta(&mut file).unwrap_or_else(|| (DEFAULT_TITLE.to_string(), 0, 0));
 
     Some(ScannedHeader {
         id: header.id,
         cwd: header.cwd,
         title,
         updated_at,
+        // Same backfill as loading the file: a log written before the field
+        // existed has only its last write to date the conversation by.
+        last_message_at: Some(if last_message_at == 0 {
+            updated_at
+        } else {
+            last_message_at
+        }),
     })
 }
 
-fn read_last_meta(file: &mut File) -> Option<(String, u64)> {
+fn read_last_meta(file: &mut File) -> Option<(String, u64, u64)> {
     let len = file.seek(SeekFrom::End(0)).ok()?;
     let mut tail = TAIL_BUF.min(len);
     loop {
@@ -1888,8 +1938,13 @@ fn read_last_meta(file: &mut File) -> Option<(String, u64)> {
         let content = buf.strip_suffix(b"\n").unwrap_or(&buf);
         if let Some(nl) = content.iter().rposition(|&b| b == b'\n') {
             let last_line = &content[nl + 1..];
-            if let Ok(ScanRecord::Meta { title, updated_at }) = serde_json::from_slice(last_line) {
-                return Some((title, updated_at));
+            if let Ok(ScanRecord::Meta {
+                title,
+                updated_at,
+                last_message_at,
+            }) = serde_json::from_slice(last_line)
+            {
+                return Some((title, updated_at, last_message_at));
             }
             return None;
         }
@@ -1973,6 +2028,7 @@ where
             frame: None,
             created_at: now,
             updated_at: now,
+            last_message_at: now,
             revision: 0,
             content_revision: 0,
             epoch: next_epoch(),
@@ -2045,6 +2101,13 @@ where
         self.revision += 1;
     }
 
+    /// The transcript itself moved: a message landed, or a rewind or a
+    /// compaction replaced it. Only these mutators call this, so the date a
+    /// picker shows follows the conversation and never a UI edit.
+    fn touch_messages(&mut self) {
+        self.last_message_at = now_epoch();
+    }
+
     /// Every append cursor into the log is void from here on. Counted in
     /// `rewrites`, which snapshot adoption never touches, so a same-frame
     /// `set_history` cannot erase the void before the writer sees it.
@@ -2099,6 +2162,7 @@ where
 
     pub fn push_message(&mut self, msg: M) {
         Arc::make_mut(&mut self.messages).push(msg);
+        self.touch_messages();
         self.touch();
     }
 
@@ -2110,6 +2174,7 @@ where
             self.sealed_by = SealedBy::Compaction;
         }
         self.messages = Arc::new(messages);
+        self.touch_messages();
         self.rewrite_messages();
     }
 
@@ -2119,6 +2184,7 @@ where
         }
         Arc::make_mut(&mut self.messages).truncate(len);
         self.sealed_by = SealedBy::Rewind;
+        self.touch_messages();
         self.rewrite_messages();
     }
 
@@ -2133,9 +2199,21 @@ where
         if snapshot.epoch != self.epoch && drops_messages(&self.messages, &snapshot.messages) {
             self.sealed_by = SealedBy::Compaction;
         }
+        // The conversation date moves only when the conversation did. A
+        // snapshot adopted on a reload carries the SAME messages under a new
+        // epoch, and a frame-only snapshot changes no message at all: both
+        // must leave the date alone, or reopening a tab would read as "just
+        // now". Comparing the tail instead of the whole log keeps this O(1)
+        // per adoption: within one epoch a history only ever grows, so a
+        // different length or a different last message is the whole change.
+        let transcript_changed = self.messages.len() != snapshot.messages.len()
+            || self.messages.last() != snapshot.messages.last();
         self.messages = Arc::clone(&snapshot.messages);
         self.frame = snapshot.frame.clone();
         self.epoch = snapshot.epoch;
+        if transcript_changed {
+            self.touch_messages();
+        }
         self.touch();
     }
 
@@ -2396,6 +2474,12 @@ where
 
     pub fn save_to(&mut self, claim: &SessionClaim, dir: &Path) -> Result<(), SessionError> {
         self.updated_at = now_epoch();
+        // A session whose date is still unknown (a log written before the
+        // field existed, with nothing in it to date the conversation by) takes
+        // this write as its answer, and the file carries it from here on.
+        if self.last_message_at == 0 {
+            self.last_message_at = self.updated_at;
+        }
         SessionLog::rewrite(dir, claim, self)?;
         Ok(())
     }
@@ -4881,6 +4965,10 @@ mod tests {
         assert_eq!(loaded.meta, expected.meta, "meta");
         assert_eq!(loaded.frame(), expected.frame(), "frame");
         assert_eq!(loaded.updated_at, expected.updated_at, "updated_at");
+        assert_eq!(
+            loaded.last_message_at, expected.last_message_at,
+            "last_message_at",
+        );
     }
 
     fn mutate(session: &mut TestSession, rng: &mut Rng, step: usize) {
@@ -5198,5 +5286,125 @@ mod tests {
 
         let loaded = TestSession::load_from(session.id, dir).unwrap();
         assert_same_session(&loaded, &session);
+    }
+    /// The picker's date, and the bug it came from: `updated_at` moves on ANY
+    /// write, so focusing a session (which opens it, restores a draft, adopts a
+    /// model) rewrote the date under the user's eyes. A session nobody had spoken
+    /// in since yesterday said "just now" the moment it was looked at. The
+    /// conversation date must move only when the transcript does.
+    #[test]
+    fn last_message_at_only_moves_with_the_transcript() {
+        let mut session: TestSession = Session::new("model", "/p");
+
+        // A fresh session has nothing to date itself by but its creation.
+        assert_eq!(session.last_message_at, session.created_at);
+
+        session.push_message(user_message("hello"));
+        let after_message = session.last_message_at;
+        assert!(after_message >= session.created_at, "a message lands");
+
+        // UI-only writes: a draft, the mode, the yolo toggle, a model swap. None
+        // of them is a word the user or the agent said, so none may move the date.
+        let mut meta = session.meta.clone();
+        meta.input_draft = Some("half typed thought".into());
+        session.set_meta(meta);
+        session.set_title("a title".into());
+        session.set_model("other/model".into());
+        assert_eq!(
+            session.last_message_at, after_message,
+            "a UI write must not move the conversation date",
+        );
+        assert!(
+            session.updated_at >= session.last_message_at,
+            "updated_at is the one that moves on a UI write",
+        );
+
+        // Reloading a session re-adopts the SAME messages under a new epoch: the
+        // transcript did not move, so neither may the date.
+        let before_adopt = session.last_message_at;
+        let snapshot = HistorySnapshot::new(session.messages().to_vec());
+        let mut shared = Arc::new(session);
+        let meta = shared.meta.clone();
+        Session::checkpoint(&mut shared, Some(&snapshot), meta, Value::Null, no_tool_ids);
+        let session = Arc::try_unwrap(shared).unwrap();
+        assert_eq!(
+            session.last_message_at, before_adopt,
+            "adopting an unchanged transcript under a new epoch is not a new message",
+        );
+
+        // An append to that same run IS a new message.
+        let mut session = session;
+        session.push_message(assistant_message("hi"));
+        assert!(
+            session.last_message_at >= after_message,
+            "a new message moves the date",
+        );
+    }
+
+    /// The date survives the round trip through disk, and rides the meta record
+    /// the picker's list scan reads from the file's tail.
+    #[test]
+    fn last_message_at_round_trips_and_feeds_the_list() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("model", "/p");
+        session.push_message(user_message("hello"));
+
+        let claim = claim_for(dir, &session);
+        SessionLog::rewrite(dir, &claim, &session).unwrap();
+        drop(claim);
+
+        let text = fs::read_to_string(jsonl_path(dir, session.id)).unwrap();
+        let meta = text
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|record| record["t"] == "meta")
+            .expect("saved session has a meta record");
+        assert_eq!(
+            meta["last_message_at"].as_u64(),
+            Some(session.last_message_at),
+            "the meta record carries the conversation date",
+        );
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.last_message_at, session.last_message_at, "reload");
+
+        let listed = TestSession::list_in("/p", dir).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].last_message_at, session.last_message_at,
+            "the list scan dates the session by its conversation",
+        );
+    }
+
+    /// A log written before the field existed has no answer of its own: its last
+    /// write is the closest thing to one, and it is frozen there so a later UI
+    /// edit still cannot move the date.
+    #[test]
+    fn a_legacy_log_backfills_last_message_at_from_updated_at() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let legacy: MakiId = "550e8400-e29b-41d4-a716-446655440000".parse().unwrap();
+        let path = jsonl_path(dir, legacy);
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+        &path,
+        concat!(
+            r#"{"t":"header","v":3,"id":"550e8400-e29b-41d4-a716-446655440000","model":"m","cwd":"/p","created_at":100}"#,
+            "\n",
+            r#"{"t":"meta","title":"t","token_usage":null,"updated_at":500,"usage_by_model":{}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+        let loaded = TestSession::load_from(legacy, dir).unwrap();
+        assert_eq!(
+            loaded.last_message_at, 500,
+            "a legacy log is dated by its last write, once",
+        );
+
+        let listed = TestSession::list_in("/p", dir).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].last_message_at, 500);
     }
 }
