@@ -60,12 +60,27 @@ local function icon_of(s)
   return "  ", "dim"
 end
 
--- Current session first, then most recently opened.
+-- When the conversation last moved, in unix seconds.
+--
+-- `updated_at` moves on every write, including a draft keystroke and the
+-- session being opened, so dating rows by it rewrote the date under the
+-- user's eyes every time they looked. `last_message_at` only moves when the
+-- transcript does. A host without the field, or a session with no message
+-- yet, falls back to `updated_at`.
+local function stamp(s)
+  local last = tonumber(s.last_message_at) or 0
+  if last > 0 then
+    return last
+  end
+  return tonumber(s.updated_at) or 0
+end
+
+-- Current session first, then most recently spoken.
 local function by_recency(a, b)
   if a.focused ~= b.focused then
     return a.focused
   end
-  return (a.updated_at or 0) > (b.updated_at or 0)
+  return stamp(a) > stamp(b)
 end
 
 -- Rows keep their rank for the picker's lifetime; new ones enter above
@@ -167,7 +182,7 @@ local function render()
     local selected = s.id == board.sel_id
     local icon, icon_style, spinning = icon_of(s)
     local base = selected and "selected" or "item"
-    local right = s.focused and CURRENT_LABEL or age(s.updated_at)
+    local right = s.focused and CURRENT_LABEL or age(stamp(s))
     local right_style = selected and "selected" or (s.focused and "accent" or "dim")
     if selected then
       icon_style = "selected"
