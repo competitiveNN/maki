@@ -55,6 +55,13 @@ impl InputReader {
         self.stream = None;
         PauseGuard(self)
     }
+
+    /// Tests drive the loop through [`crate::event_loop::EventLoop::handle_ui_action`]
+    /// instead of the terminal, so there is nothing to read.
+    #[cfg(test)]
+    pub(crate) fn headless() -> Self {
+        Self { stream: None }
+    }
 }
 
 pub(crate) struct PauseGuard<'a>(&'a mut InputReader);
