@@ -2108,6 +2108,18 @@ where
         self.last_message_at = now_epoch();
     }
 
+    /// Adopts the conversation date of the session this one mirrors, like a
+    /// goal judge and the session it judges: the pair shows one date, so
+    /// whichever member moved last dates both. Forward only, so a stale
+    /// member can never re-date one that has moved on. Meta-only, so it
+    /// leaves `content_revision` alone.
+    pub fn share_message_date(&mut self, at: u64) {
+        if at > self.last_message_at {
+            self.last_message_at = at;
+            self.touch_soft();
+        }
+    }
+
     /// Every append cursor into the log is void from here on. Counted in
     /// `rewrites`, which snapshot adoption never touches, so a same-frame
     /// `set_history` cannot erase the void before the writer sees it.
@@ -5406,5 +5418,46 @@ mod tests {
         let listed = TestSession::list_in("/p", dir).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].last_message_at, 500);
+    }
+
+    /// A session and the session it mirrors (a goal judge and the session it
+    /// judges) show one date, so whichever of the pair moved last dates both.
+    /// A stale member never re-dates one that has moved on, and the adopted
+    /// date rides the meta record like any other.
+    #[test]
+    fn share_message_date_adopts_the_pairs_date_forward_only() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("model", "/p");
+        session.push_message(user_message("hello"));
+
+        let claim = claim_for(dir, &session);
+        SessionLog::rewrite(dir, &claim, &session).unwrap();
+        drop(claim);
+        let pair_date = session.last_message_at + 500;
+
+        // The transcript moved on after the pair: the mirror's stale date must
+        // not drag it back, and a date-only write is not a content change.
+        let content = session.content_revision();
+        let own_date = session.last_message_at;
+        session.share_message_date(pair_date - 900);
+        assert_eq!(session.last_message_at, own_date, "an older date is refused");
+        assert_eq!(
+            session.content_revision(),
+            content,
+            "a date-only write leaves content_revision alone",
+        );
+
+        // A newer date is adopted, and it survives the round trip and the scan.
+        session.share_message_date(pair_date);
+        assert_eq!(session.last_message_at, pair_date);
+
+        let claim = claim_for(dir, &session);
+        SessionLog::rewrite(dir, &claim, &session).unwrap();
+        drop(claim);
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.last_message_at, pair_date, "reload");
+        let listed = TestSession::list_in("/p", dir).unwrap();
+        assert_eq!(listed[0].last_message_at, pair_date, "list scan");
     }
 }

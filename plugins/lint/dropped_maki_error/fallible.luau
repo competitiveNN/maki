@@ -69,6 +69,7 @@ return {
   ["maki.session.request_compact"] = true,
   ["maki.session.set_mode"] = true,
   ["maki.session.set_title"] = true,
+  ["maki.session.share_date"] = true,
   ["maki.session.subagents"] = true,
   ["maki.session.windows"] = true,
   ["maki.task.focus"] = true,

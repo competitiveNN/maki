@@ -1302,6 +1302,31 @@ async fn set_title(
     roundtrip(lua, tx, req).await
 }
 
+/// Dates a session by the conversation it mirrors: `at`, unix seconds, is the
+/// date that conversation last moved. The pair (a goal judge and the session
+/// it judges) shows one date, so whichever member moved last is the date both
+/// carry. Only moves forward, so a stale pair member never re-dates one that
+/// has moved on. Metadata only: no transcript is touched.
+///
+/// @param opts table Required fields: id (string) session to date, live or
+///   stored; at (number) unix seconds of the paired conversation's date.
+/// @return (boolean|nil, string|nil) true, or nil and an error.
+/// @example
+/// -- the judge row follows the work it judges, so both rows read alike
+/// local ok, err = maki.session.share_date({ id = judge_id, at = work_date })
+#[lua_fn(guard = SessionWrite)]
+async fn share_date(
+    lua: Lua,
+    #[ctx] tx: Option<UnboundedSender<UiAction>>,
+    opts: Table,
+) -> LuaResult<Pair<Value>> {
+    let req = SessionRequest::ShareDate {
+        id: opts.get::<String>("id")?,
+        at: opts.get::<u64>("at")?,
+    };
+    roundtrip(lua, tx, req).await
+}
+
 lua_table! {
     /// Host session primitives. The interactive UI can run several sessions
     /// at once. These functions list, create, focus, rename, and delete them.
@@ -1321,7 +1346,7 @@ lua_table! {
         list(tx), live(tx), current(tx), read(tx), export(perms, tx), messages(perms, tx),
         windows(perms, tx), subagents(perms, tx), focus(tx), delete(perms, tx),
         new(perms, tx, grants), prompt(perms, tx), notify(perms, grants), set_mode(perms, tx),
-        request_compact(perms), set_title(perms, tx), data_dir(plugin, tx),
+        request_compact(perms), set_title(perms, tx), share_date(perms, tx), data_dir(plugin, tx),
     ]
 }
 
@@ -1485,6 +1510,42 @@ mod tests {
             .unwrap();
         assert_eq!(err, None);
         assert_eq!(val.get::<String>("focused").unwrap(), "abc");
+    }
+
+    /// A paired session is dated by the conversation it mirrors: the id and
+    /// the pair date both reach the UI, which owns the write.
+    #[tokio::test]
+    async fn share_date_forwards_the_pair_date() {
+        let (tx, mut rx) = unbounded_channel::<UiAction>();
+        let lua = lua_with_session(Some(tx));
+        std::thread::spawn(move || {
+            let Some(UiAction::Session {
+                req: SessionRequest::ShareDate { id, at },
+                reply_tx,
+            }) = rx.blocking_recv()
+            else {
+                panic!("expected share_date request");
+            };
+            assert_eq!(id, "abc");
+            assert_eq!(at, 1234);
+            reply_tx.send(Ok(json!(true))).unwrap();
+        });
+        let (val, err): (bool, Option<String>) = lua
+            .load("return session.share_date({ id = 'abc', at = 1234 })")
+            .eval_async()
+            .await
+            .unwrap();
+        assert_eq!(err, None);
+        assert!(val);
+    }
+
+    #[test_case("return session.share_date('oops')" ; "not_a_table")]
+    #[test_case("return session.share_date({ id = 'abc' })" ; "no_date")]
+    #[tokio::test]
+    async fn share_date_with_wrong_shape_throws(code: &str) {
+        let lua = lua_with_session(None);
+        let result: LuaResult<Value> = lua.load(code).eval_async().await;
+        assert!(result.unwrap_err().to_string().contains("error converting"));
     }
 
     #[test_case("return session.prompt('hi', { session = 'abc' })", Some("abc") ; "explicit_session_id")]

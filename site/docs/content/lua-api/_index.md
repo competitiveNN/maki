@@ -6083,6 +6083,36 @@ local _, err = maki.session.set_title({ id = id, title = "refactor" })
 
 ---
 
+### `maki.session.share_date()` {#maki-session-share_date}
+
+```lua
+maki.session.share_date({opts})
+```
+
+Dates a session by the conversation it mirrors: `at`, unix seconds, is the
+date that conversation last moved. The pair (a goal judge and the session
+it judges) shows one date, so whichever member moved last is the date both
+carry. Only moves forward, so a stale pair member never re-dates one that
+has moved on. Metadata only: no transcript is touched.
+
+Requires the `session_write` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Required fields: id (string) session to date, live or
+  stored; at (number) unix seconds of the paired conversation's date.
+
+**Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error.
+
+**Example:**
+
+```lua
+-- the judge row follows the work it judges, so both rows read alike
+local ok, err = maki.session.share_date({ id = judge_id, at = work_date })
+```
+
+---
+
 ### `maki.session.data_dir()` {#maki-session-data_dir}
 
 ```lua

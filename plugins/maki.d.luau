@@ -172,6 +172,7 @@ declare maki: {
     set_mode: @checked (mode: string, opts: any) -> (boolean?, string?),
     request_compact: @checked (opts: any) -> (boolean?, string?),
     set_title: @checked (opts: any) -> (boolean?, string?),
+    share_date: @checked (opts: any) -> (boolean?, string?),
     data_dir: @checked (opts: any) -> (string?, string?),
   },
   task: {

@@ -542,6 +542,13 @@ pub enum SessionRequest {
         id: String,
         title: String,
     },
+    /// Dates a session by the conversation it mirrors (a goal judge and the
+    /// session it judges): the pair shows one date, so whichever member moved
+    /// last is the date both carry. Forward only.
+    ShareDate {
+        id: String,
+        at: u64,
+    },
 }
 
 pub enum TaskRequest {

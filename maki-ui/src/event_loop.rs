@@ -1863,6 +1863,32 @@ impl<'t> EventLoop<'t> {
                     let _ = reply_tx.send(reply);
                 });
             }
+            SessionRequest::ShareDate { id, at } => {
+                let id = match parse_session_id(&id) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        let _ = reply_tx.send(Err(e));
+                        return;
+                    }
+                };
+                if let Some(i) = self.position(id) {
+                    self.sessions[i].app.state.session_mut().share_message_date(at);
+                    let _ = reply_tx.send(Ok(json!(true)));
+                    return;
+                }
+                // No tab has it, so the claim taken here is the only writer.
+                let storage = self.ctx.storage.clone();
+                self.stored_writes.spawn_blocking(move || {
+                    let reply = OpenSession::load(id, &storage)
+                        .and_then(|OpenSession { mut session, claim }| {
+                            session.share_message_date(at);
+                            claim.persist(&session)
+                        })
+                        .map(|()| json!(true))
+                        .map_err(|e| e.to_string());
+                    let _ = reply_tx.send(reply);
+                });
+            }
         }
     }
 
