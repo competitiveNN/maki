@@ -5441,7 +5441,10 @@ mod tests {
         let content = session.content_revision();
         let own_date = session.last_message_at;
         session.share_message_date(pair_date - 900);
-        assert_eq!(session.last_message_at, own_date, "an older date is refused");
+        assert_eq!(
+            session.last_message_at, own_date,
+            "an older date is refused"
+        );
         assert_eq!(
             session.content_revision(),
             content,

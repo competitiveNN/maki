@@ -17,10 +17,10 @@ use maki_lua::{
     UiAction, UiReply,
 };
 use maki_providers::models_cache::ModelList;
-use maki_providers::provider::{from_model, from_model_fallback, Provider};
+use maki_providers::provider::{Provider, from_model, from_model_fallback};
 use maki_providers::{Model, Timeouts};
-use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::StateDir;
+use maki_storage::id::{MakiId, SessionRef};
 use ratatui::layout::Rect;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use tempfile::TempDir;
@@ -31,8 +31,8 @@ use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
 use crate::agent::model_slots::tests::{OTHER_SPEC, STARTUP_SPEC, slots};
 use crate::agent::{AgentDeps, AgentHandles, ModelSlot};
-use crate::app::tasks::TaskWatch;
 use crate::app::App;
+use crate::app::tasks::TaskWatch;
 use crate::components::model_picker::PickerMemory;
 use crate::components::test_model;
 use crate::event_loop::{
@@ -190,7 +190,11 @@ fn build_two_tabs(
     };
     let focused = focused_spec();
     let (focused_rt, _) = tab(&shared, "/tmp/maki-model-set-focused", startup_slot());
-    let (bg_rt, bg_id) = tab(&shared, "/tmp/maki-model-set-background", spec_slot(OTHER_SPEC));
+    let (bg_rt, bg_id) = tab(
+        &shared,
+        "/tmp/maki-model-set-background",
+        spec_slot(OTHER_SPEC),
+    );
     let (warn_tx, warn_rx) = unbounded_channel::<String>();
     let (_, ui_action_rx) = unbounded_channel::<UiAction>();
     let models_fetched = Arc::new(Notify::new());
