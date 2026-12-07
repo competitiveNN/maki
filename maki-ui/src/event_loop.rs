@@ -90,6 +90,9 @@ use crate::{AppSession, OpenSession};
 use crate::storage_writer::StorageWriter;
 use crate::terminal::{self, BlockedKind, ProgramState, ProgramStatusReporter, cursor_style};
 
+#[cfg(test)]
+mod model_set_tests;
+
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
 const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1912,25 +1915,35 @@ impl<'t> EventLoop<'t> {
                         .unwrap_or(&[])
                 ))
             }
-            ModelRequest::Set {
+ModelRequest::Set {
                 spec: Some(spec),
                 thinking,
                 fast,
-                session: _,
+                session,
             } => {
-                let origin = PickOrigin::Lua {
-                    thinking,
-                    fast,
-                    reply_tx,
-                };
-                return self.change_model(spec, origin);
+                // `session` names the tab the pick lands on, so a plugin can
+                // move a background tab's model without taking focus.
+                match self.resolve_session_index(session.as_deref()) {
+                    Ok(idx) => {
+                        let origin = PickOrigin::Lua {
+                            thinking,
+                            fast,
+                            reply_tx,
+                        };
+                        return self.change_model_at(idx, spec, origin);
+                    }
+                    Err(error) => Err(error),
+                }
             }
             ModelRequest::Set {
                 spec: None,
                 thinking,
                 fast,
-                session: _,
-            } => apply_settings(self.focused_app(), thinking, fast),
+                session,
+            } => match self.resolve_session_index(session.as_deref()) {
+                Ok(idx) => apply_settings(&mut self.sessions[idx].app, thinking, fast),
+                Err(error) => Err(error),
+            },
         };
         let _ = reply_tx.send(reply);
     }
@@ -2580,8 +2593,15 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    fn change_model(&mut self, spec: String, origin: PickOrigin) {
-        let tab = Arc::downgrade(&self.sessions[self.focused].slot);
+fn change_model(&mut self, spec: String, origin: PickOrigin) {
+        self.change_model_at(self.focused, spec, origin);
+    }
+
+    /// A pick carries its tab's slot, so it can target a background tab: the
+    /// picker and the login path name the focused one, `maki.model.set`
+    /// whatever `session` it was given.
+    fn change_model_at(&mut self, idx: usize, spec: String, origin: PickOrigin) {
+        let tab = Arc::downgrade(&self.sessions[idx].slot);
         self.wait_for_slot(spec, Wanted::Pick(Pick { tab, origin }));
     }
 
