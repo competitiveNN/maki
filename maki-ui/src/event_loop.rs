@@ -92,6 +92,7 @@ use crate::terminal::{self, BlockedKind, ProgramState, ProgramStatusReporter, cu
 
 #[cfg(test)]
 mod model_set_tests;
+#[cfg(test)]
 mod runcmd_tests;
 
 /// Max events handled per frame so a flood cannot starve rendering.
