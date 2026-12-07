@@ -90,6 +90,9 @@ use crate::{AppSession, OpenSession};
 use crate::storage_writer::StorageWriter;
 use crate::terminal::{self, BlockedKind, ProgramState, ProgramStatusReporter, cursor_style};
 
+#[cfg(test)]
+mod runcmd_tests;
+
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
 const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1482,14 +1485,19 @@ impl<'t> EventLoop<'t> {
                 depth,
                 caller,
                 reply_tx,
-                session: _,
+                session,
             } => {
                 // Answer before dispatching: the caller only waits on the name
                 // resolving, and dispatch may take a while (or exit the app).
-                match self.focused_app().run_cmdline(&cmdline, depth, &caller) {
-                    Ok(actions) => {
+                let reply: Result<(usize, Vec<Action>), String> = (|| {
+                    let idx = self.resolve_session_index(session.as_deref())?;
+                    let actions = self.sessions[idx].app.run_cmdline(&cmdline, depth, &caller)?;
+                    Ok((idx, actions))
+                })();
+                match reply {
+                    Ok((idx, actions)) => {
                         let _ = reply_tx.send(Ok(()));
-                        self.dispatch(self.focused, actions);
+                        self.dispatch(idx, actions);
                     }
                     Err(e) => {
                         warn!(cmdline, depth, error = %e, "run_command refused");
