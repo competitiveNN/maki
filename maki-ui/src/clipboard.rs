@@ -218,7 +218,7 @@ fn copy_via_host(text: &str, host_spawn: &str, tool: HostClipboard) -> Result<()
         .args(tool.args())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("spawn {} via host-spawn: {e}", tool.command()))?;
 
@@ -229,19 +229,13 @@ fn copy_via_host(text: &str, host_spawn: &str, tool: HostClipboard) -> Result<()
     }
     drop(child.stdin.take());
 
-    let output = child
-        .wait_with_output()
+    let status = child
+        .wait()
         .map_err(|e| format!("wait for {}: {e}", tool.command()))?;
-    if output.status.success() {
+    if status.success() {
         Ok(())
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let detail = if stderr.is_empty() {
-            output.status.to_string()
-        } else {
-            stderr
-        };
-        Err(format!("{}: {detail}", tool.command()))
+        Err(format!("{}: {status}", tool.command()))
     }
 }
 
