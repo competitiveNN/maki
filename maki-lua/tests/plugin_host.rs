@@ -7352,11 +7352,10 @@ fn job_callbacks_fire_while_command_handler_parked() {
     assert!(matches!(action, maki_lua::UiAction::Flash(msg) if msg == "job:hi"));
 }
 
-/// The read tool requires limit. offset defaults to the first line.
+/// The read tool defaults offset and limit when omitted; missing fields succeed with defaults.
 mod read_tool_params {
     use super::*;
 
-    const MISSING_LIMIT_ERR: &str = "invalid parameter 'limit': required";
     const MAX_OUTPUT_LINES: i32 = 2000;
 
     #[test]
@@ -7375,20 +7374,23 @@ mod read_tool_params {
     }
 
     #[test]
-    fn missing_limit_fails_parse() {
+    fn missing_limit_defaults_to_zero() {
         let (reg, _host) = builtins_host();
-        let entry = reg.get("read").expect("read registered");
-        let err = entry
-            .tool
-            .parse(&serde_json::json!({ "path": "/tmp/foo.txt", "offset": 1 }))
-            .err()
-            .expect("missing limit should fail");
-        assert!(err.to_string().contains(MISSING_LIMIT_ERR), "got: {err}");
-        assert!(
-            err.to_string()
-                .contains("Use limit=0 to read the whole file"),
-            "the hint must say how to read it all: {err}"
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("foo.txt");
+        std::fs::write(&path, "line 1\nline 2\nline 3").unwrap();
+
+        let out = exec_tool(
+            &reg,
+            "read",
+            serde_json::json!({
+                "path": path.to_str().unwrap(),
+                "offset": 2
+            }),
         );
+        let out = out.expect("read should succeed");
+        assert!(out.contains("2: line 2"), "got: {out}");
+        assert!(out.contains("3: line 3"), "got: {out}");
     }
 
     #[test]

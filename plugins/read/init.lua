@@ -7,7 +7,7 @@ local HIGHLIGHT_CONTEXT_LINES = 200
 local DESCRIPTION = [[Read a file. Returns contents with line numbers (1-indexed).
 
 - Supports absolute, relative, and ~/ paths.
-- **limit** is required. **offset** defaults to 1.
+- **offset** and **limit** are optional. Defaults: offset=1 (first line), limit=0 (read to end, capped at 2000 lines).
 - Use limit=0 to read until the end of file (capped at 2000 lines).
 - A negative offset counts from the end: offset=-20 with limit=0 reads the last 20 lines.
 - Use the **index** tool or **grep** tool first to find the offset and limit.
@@ -206,9 +206,7 @@ maki.api.register_tool({
       },
       limit = {
         type = "integer",
-        description = "Max number of lines to read. Use 0 to read until end of file (capped at 2000 lines).",
-        required = true,
-        hint = "Pass limit. Use limit=0 to read the whole file, capped at 2000 lines.",
+        description = "Max number of lines to read. Use 0 to read until end of file (capped at 2000 lines). Defaults to 0.",
       },
     },
   },
@@ -270,6 +268,8 @@ maki.api.register_tool({
     if meta.is_dir then
       return { llm_output = "error: path is a directory, use the list tool instead", is_error = true }
     end
-    return read_file(path, input.offset or 1, input.limit, ctx)
+    local offset = input.offset or 1
+    local limit = input.limit or 0
+    return read_file(path, offset, limit, ctx)
   end,
 })
