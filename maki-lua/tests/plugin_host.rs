@@ -7394,6 +7394,25 @@ mod read_tool_params {
     }
 
     #[test]
+    fn missing_both_defaults_to_offset_one_limit_zero() {
+        let (reg, _host) = builtins_host();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("foo.txt");
+        std::fs::write(&path, "line 1\nline 2\nline 3").unwrap();
+
+        let out = exec_tool(
+            &reg,
+            "read",
+            serde_json::json!({
+                "path": path.to_str().unwrap()
+            }),
+        );
+        let out = out.expect("read should succeed");
+        assert!(out.contains("1: line 1"), "got: {out}");
+        assert!(out.contains("3: line 3"), "got: {out}");
+    }
+
+    #[test]
     fn both_offset_and_limit_present_parses() {
         let (reg, _host) = builtins_host();
         let entry = reg.get("read").expect("read registered");
