@@ -61,6 +61,10 @@ const MAX_APPENDS: usize = 512;
 const ARCHIVE_DIR: &str = "archive";
 /// Beside `<seq>.jsonl`, what sealed that window.
 const ARCHIVE_META_EXT: &str = "meta";
+/// How many archives a session keeps. Compaction and rewind each park the
+/// log they replace, and past this the oldest windows are the oldest
+/// history: every rewrite would otherwise park another full copy forever.
+const MAX_ARCHIVES_PER_SESSION: usize = 3;
 /// Where plugins keep session-scoped data, as `data/<id>/<plugin>/`, swept on
 /// delete without knowing the contents, installed plugin or not.
 pub const DATA_DIR: &str = "data";
@@ -922,6 +926,7 @@ where
     // dropped turns, which is the loss this whole function exists to prevent.
     crate::sync_parent_dir(&archive_path);
     write_archive_meta(&archive_path, session.sealed_by, session.updated_at);
+    prune_archives(&archive_dir);
     info!(
         session_id = %session.id,
         new_msgs = session.messages.len(),
@@ -1130,6 +1135,59 @@ fn write_archive_meta(archive: &Path, sealed_by: SealedBy, sealed_at: u64) {
             archive = %archive.display(),
             "cannot record what sealed a session archive"
         ),
+    }
+}
+
+/// Keep the newest [`MAX_ARCHIVES_PER_SESSION`] archives of one session, and
+/// drop `<seq>.meta` sidecars without their log. Called once a new archive
+/// lands, so retention costs one directory scan per archive, never per
+/// rewrite. A sidecar of a pruned log goes with it.
+fn prune_archives(archive_dir: &Path) {
+    let Ok(entries) = fs::read_dir(archive_dir) else {
+        return;
+    };
+    let mut seqs: Vec<u64> = Vec::new();
+    let mut metas: Vec<u64> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(seq) = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.parse().ok())
+        else {
+            continue;
+        };
+        if is_jsonl(&path) {
+            seqs.push(seq);
+        } else if path.extension().is_some_and(|e| e == ARCHIVE_META_EXT) {
+            metas.push(seq);
+        }
+    }
+    seqs.sort_unstable();
+    let keep_from = seqs.len().saturating_sub(MAX_ARCHIVES_PER_SESSION);
+    for seq in &seqs[..keep_from] {
+        for path in [
+            archive_dir.join(format!("{seq}.jsonl")),
+            archive_dir.join(format!("{seq}.{ARCHIVE_META_EXT}")),
+        ] {
+            if let Err(e) = fs::remove_file(&path)
+                && e.kind() != ErrorKind::NotFound
+            {
+                warn!(error = %e, archive = %path.display(), "cannot prune an old session archive");
+            }
+        }
+    }
+    let kept: HashSet<u64> = seqs[keep_from..].iter().copied().collect();
+    for seq in &metas {
+        if kept.contains(seq) {
+            continue;
+        }
+        let path = archive_dir.join(format!("{seq}.{ARCHIVE_META_EXT}"));
+        if let Err(e) = fs::remove_file(&path)
+            && e.kind() != ErrorKind::NotFound
+        {
+            warn!(error = %e, archive = %path.display(), "cannot prune an orphan archive meta");
+        }
     }
 }
 
@@ -2750,9 +2808,9 @@ mod tests {
     use super::canonical_key;
     use super::{
         ARCHIVE_DIR, CWD_INDEX_FILE, DATA_DIR, DEFAULT_TITLE, LOG_BLOATED, MAX_APPENDS,
-        MAX_TITLE_LEN, MSG_PREFIX, SESSION_VERSION, SESSIONS_DIR, SealedBy, StoredSubagent,
-        TAIL_BUF, generate_title, is_jsonl, jsonl_path, load_cwd_index, lock_path, locks_dir,
-        next_epoch, update_cwd_index, write_full_session,
+        MAX_ARCHIVES_PER_SESSION, MAX_TITLE_LEN, MSG_PREFIX, SESSION_VERSION, SESSIONS_DIR,
+        SealedBy, StoredSubagent, TAIL_BUF, generate_title, is_jsonl, jsonl_path, load_cwd_index,
+        lock_path, locks_dir, next_epoch, update_cwd_index, write_full_session,
     };
     use super::{
         ArchiveWindow, HistorySnapshot, LOG_FORMAT_VERSION, NEWER_LOG_FORMAT,
@@ -3749,8 +3807,10 @@ mod tests {
         assert_eq!(archived.messages(), pre.as_slice());
     }
 
-    /// Nothing prunes an archive any more, so every shrink rewrite leaves its
-    /// file behind: five rounds, five archives, oldest first by seq.
+    /// Five shrink rounds park five windows, but only the newest
+    /// [`MAX_ARCHIVES_PER_SESSION`] stay: the older ones hold the oldest
+    /// history and the live session already carries everything the current
+    /// window needs.
     #[test]
     fn archives_accumulate_across_rewrites() {
         let tmp = TempDir::new().unwrap();
@@ -3768,10 +3828,67 @@ mod tests {
         }
 
         let archives = archive_paths(dir, session.id);
-        assert_eq!(archives.len(), 5);
-        let mut msg_counts: Vec<usize> = archives.iter().map(|p| msg_line_count(p)).collect();
-        msg_counts.sort_unstable();
-        assert_eq!(msg_counts, [2, 3, 4, 5, 6]);
+        assert_eq!(archives.len(), MAX_ARCHIVES_PER_SESSION);
+        let counts: Vec<usize> = archives.iter().map(|p| msg_line_count(p)).collect();
+        assert_eq!(counts, [4, 5, 6]);
+
+        // The newest window is intact: it holds the turns round 5 dropped,
+        // which is the history the live session no longer has.
+        let windows = TestSession::archive_windows_in(session.id, dir);
+        let newest = TestSession::archive_in(session.id, windows.last().unwrap().seq, dir)
+            .unwrap()
+            .unwrap();
+        let texts: Vec<String> = newest
+            .messages()
+            .iter()
+            .filter_map(|m| {
+                m["content"]
+                    .as_array()
+                    .and_then(|c| c.first())
+                    .and_then(|block| block["text"].as_str())
+                    .map(String::from)
+            })
+            .collect();
+        assert_eq!(
+            texts.last().map(String::as_str),
+            Some("turn 5"),
+            "the newest window is the one round 5 parked"
+        );
+        assert_eq!(newest.messages().len(), 6, "seed plus round 5's turns");
+    }
+
+    /// Retention also sweeps sidecars without their log: a `.meta` an
+    /// aborted write left behind goes with the archive it describes.
+    #[test]
+    fn pruning_an_archive_takes_its_meta_and_sweeps_orphans() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("model", "/p");
+        session.push_message(user_message("one"));
+        session.push_message(user_message("two"));
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        for round in 1..=5 {
+            session.replace_messages(vec![user_message(&format!("summary {round}"))]);
+            session.save_to(&claim_for(dir, &session), dir).unwrap();
+            session.push_message(user_message(&format!("turn {round}")));
+            session.save_to(&claim_for(dir, &session), dir).unwrap();
+        }
+        let archive_dir = archive_dir_for(dir, session.id);
+        fs::write(archive_dir.join("9.meta"), "{}").unwrap();
+
+        session.replace_messages(vec![user_message("summary again")]);
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        let archives = archive_paths(dir, session.id);
+        assert_eq!(archives.len(), MAX_ARCHIVES_PER_SESSION);
+        assert!(!archive_dir.join("9.meta").exists(), "orphan meta swept");
+        for window in TestSession::archive_windows_in(session.id, dir) {
+            assert!(
+                archive_dir.join(format!("{}.meta", window.seq)).exists(),
+                "kept window {} lost its sidecar",
+                window.seq
+            );
+        }
     }
 
     /// A new name has to beat every name already there, or a fresh archive

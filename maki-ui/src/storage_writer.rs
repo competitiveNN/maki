@@ -29,6 +29,7 @@ use tokio::time::timeout;
 use tracing::warn;
 
 use crate::AppSession;
+use crate::prune_diff_outputs;
 
 const SAVE_FAILED_PREFIX: &str = "Session save failed";
 const SAVE_RECOVERED: &str = "Session save recovered";
@@ -162,6 +163,18 @@ fn writer_gone() -> SessionError {
     StorageError::Io(io::Error::other("storage writer unavailable")).into()
 }
 
+/// Prunes full diff snapshots, then persists the session. The agent-side
+/// funnel does the same at every save it owns; this covers the one persist
+/// path outside the funnel, so a session that reached the writer unpruned
+/// (an import, a fork copy) still never puts a 150KB snapshot on disk.
+/// Pruning is idempotent, so a session the funnel already shrank pays one
+/// pass and writes nothing new.
+fn persist_pruned(session: &mut Arc<AppSession>, claim: &SessionClaim) -> Result<(), SessionError> {
+    let session = Arc::make_mut(session);
+    prune_diff_outputs(session);
+    claim.persist(&*session)
+}
+
 /// Everything the writer task owns. One flush has it at a time, so nothing
 /// here needs a lock.
 struct Writer {
@@ -194,8 +207,8 @@ impl Writer {
         let batch = mem::take(&mut *lock(pending));
         for (id, entry) in batch {
             match entry {
-                Entry::Save(session, claim) => {
-                    let result = claim.persist(&*session);
+                Entry::Save(mut session, claim) => {
+                    let result = persist_pruned(&mut session, &claim);
                     if result.is_err() {
                         // `checkpoint` never resends an unchanged revision, so
                         // a dropped snapshot would miss disk for good.
@@ -437,6 +450,56 @@ mod tests {
             other => panic!("tool output lost: {other:?}"),
         }
         assert!(second_warn_rx.is_empty());
+    }
+
+    /// A giant diff output that reached the writer unpruned (an import, a
+    /// fork copy) is persisted as a changed-region excerpt, not the full
+    /// before/after pair. The agent-side funnel covers its own saves; this
+    /// is the writer's own persist path.
+    #[tokio::test]
+    async fn a_giant_diff_output_is_pruned_before_the_writer_persists_it() {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let (mut session, claim) = fresh(&dir);
+        session.push_message(user_message(0));
+        let before: Vec<String> = (0..5_000).map(|i| format!("filler {i}")).collect();
+        let mut after = before.clone();
+        after[2_500] = "CHANGED".into();
+        // A line only the full tail of the snapshots carries.
+        let giant_tail = "filler 4999";
+        session.insert_tool_output(
+            "toolu_diff".into(),
+            Arc::new(maki_agent::ToolOutput::Diff {
+                path: "big.rs".into(),
+                before: before.join("\n"),
+                after: after.join("\n"),
+                summary: "edited big".into(),
+            }),
+        );
+        let id = session.id;
+        writer.send(Arc::new(session), claim);
+        drain(writer).await;
+
+        let path = sessions_dir(&dir).join(format!("{id}.jsonl"));
+        let raw = std::fs::read_to_string(&path).expect("session file exists after save");
+        assert!(
+            !raw.contains(giant_tail),
+            "the persisted log must not carry the full before snapshot"
+        );
+        assert!(raw.contains("CHANGED"), "the excerpt keeps the changed line");
+
+        let loaded = AppSession::load(id, &dir).expect("reload");
+        let output = loaded
+            .tool_outputs()
+            .get("toolu_diff")
+            .expect("out record persisted");
+        let maki_agent::ToolOutput::Diff { before, after, .. } = output.as_ref() else {
+            panic!("variant changed");
+        };
+        assert!(
+            before.len() + after.len() <= maki_agent::diff::MAX_SNAPSHOT_BYTES,
+            "persisted snapshot stays within the excerpt cap"
+        );
     }
 
     /// A disk that keeps failing warns once, not once per frame, and says so
