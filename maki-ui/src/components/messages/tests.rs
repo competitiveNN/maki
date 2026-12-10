@@ -3676,3 +3676,91 @@ fn tool_output_wraps_behind_the_gutter_and_copies_without_it() {
         "copy kept the gutter: {copied:?}"
     );
 }
+
+/// Clicking many distinct finished tools must not let `lua_clicks` grow
+/// without bound, while entries for tools still watched must survive.
+///
+/// The recording+prune runs inside `toggle_at`; here we drive the same
+/// `prune_finished_tool_state` logic directly so the test is deterministic
+/// regardless of segment layout/scroll clamping.
+#[test]
+fn lua_clicks_stays_bounded_while_watched_entries_survive() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    const N: usize = 3 * WARM_TOOL_CAP;
+    for i in 0..N {
+        let id = format!("t{i}");
+        finish_with_live_buf(&mut panel, &id, "body", false);
+    }
+    // The last `WARM_TOOL_CAP` finished tools are the ones still watched.
+    let retained: HashSet<String> = panel
+        .watched_bufs
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    assert_eq!(retained.len(), WARM_TOOL_CAP);
+    // Click every finished tool: each distinct click adds a lua_clicks entry
+    // and runs the prune, mirroring `toggle_at`.
+    for i in 0..N {
+        let id = format!("t{i}");
+        let is_new = !panel.lua_clicks.contains_key(&id);
+        panel.lua_clicks.entry(id.clone()).or_default().push(0);
+        if is_new {
+            panel.click_order.push_back(id.clone());
+            MessagesPanel::prune_finished_tool_state(
+                &mut panel.lua_clicks,
+                &mut panel.click_order,
+                TOOL_STATE_CAP,
+                |id| retained.contains(id),
+            );
+        }
+    }
+    assert!(
+        panel.lua_clicks.len() <= TOOL_STATE_CAP,
+        "lua_clicks must stay bounded: {}",
+        panel.lua_clicks.len()
+    );
+    // Every still-watched tool kept its click entry; only unwatched finished
+    // tools were evicted to enforce the cap.
+    for id in &retained {
+        assert!(
+            panel.lua_clicks.contains_key(id),
+            "watched tool {id} click entry must survive"
+        );
+    }
+}
+
+/// Toggling many distinct truncated finished tools must not let
+/// `expanded_tools` grow without bound.
+#[test]
+fn expanded_tools_stays_bounded() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    const N: usize = 3 * WARM_TOOL_CAP;
+    for i in 0..N {
+        let id = format!("t{i}");
+        let body = (0..200).map(|j| format!("line {j}")).collect::<Vec<_>>().join("\n");
+        panel.tool_start(start(&id, BASH_TOOL_NAME));
+        panel.tool_done(ToolDoneEvent {
+            call: None,
+            id: id.clone().into(),
+            tool: BASH_TOOL_NAME.into(),
+            output: Arc::new(ToolOutput::Plain(body.into())),
+            is_error: false,
+            annotation: None,
+            written_path: None,
+            backgrounded: false,
+        });
+    }
+    render(&mut panel, 80, 24);
+    for i in 0..N {
+        let id = format!("t{i}");
+        assert!(
+            panel.toggle_expansion(&id),
+            "tool {id} should be expandable"
+        );
+    }
+    assert!(
+        panel.expanded_tools.len() <= TOOL_STATE_CAP,
+        "expanded_tools must stay bounded: {}",
+        panel.expanded_tools.len()
+    );
+}
