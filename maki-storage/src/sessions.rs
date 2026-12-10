@@ -1501,11 +1501,25 @@ fn check_log_format(v: u32) -> Result<(), SessionError> {
     Ok(())
 }
 
+#[allow(dead_code)] // kept for in-crate callers/tests; load path uses load_jsonl_reader
 fn load_jsonl<M, U, T>(data: &[u8], display_path: &str) -> Result<Session<M, U, T>, SessionError>
 where
     M: DeserializeOwned,
     U: DeserializeOwned + Default,
     T: DeserializeOwned,
+{
+    load_jsonl_reader(data, display_path)
+}
+
+fn load_jsonl_reader<M, U, T, R>(
+    mut reader: R,
+    display_path: &str,
+) -> Result<Session<M, U, T>, SessionError>
+where
+    M: DeserializeOwned,
+    U: DeserializeOwned + Default,
+    T: DeserializeOwned,
+    R: BufRead,
 {
     let mut line_count = 0usize;
 
@@ -1525,17 +1539,29 @@ where
     let mut meta = SessionMeta::default();
     let mut frame = None;
     let mut got_header = false;
+    let mut line = Vec::new();
 
-    for line in data.split(|&b| b == b'\n') {
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line).map_err(StorageError::from)?;
+        if n == 0 {
+            break;
+        }
         line_count += 1;
+        if line.last() == Some(&b'\n') {
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+        }
         if line.is_empty() {
             continue;
         }
-        let record: LogRecord<M, U, T> = match serde_json::from_slice(line) {
+        let record: LogRecord<M, U, T> = match serde_json::from_slice(&line) {
             Ok(r) => r,
             Err(e) => {
                 if !got_header
-                    && let Ok(RawTag::Header { id: raw_id }) = serde_json::from_slice(line)
+                    && let Ok(RawTag::Header { id: raw_id }) = serde_json::from_slice(&line)
                     && let Err(source) = raw_id.parse::<MakiId>()
                 {
                     return Err(SessionError::CorruptHeaderId {
@@ -1992,9 +2018,10 @@ where
     U: DeserializeOwned + Default,
     T: DeserializeOwned,
 {
-    let data = fs::read(path).map_err(StorageError::from)?;
+    let file = File::open(path).map_err(StorageError::from)?;
     let _intern = crate::intern::Scope::enter();
-    let mut session: Session<M, U, T> = load_jsonl(&data, &path.display().to_string())?;
+    let reader = BufReader::new(file);
+    let mut session: Session<M, U, T> = load_jsonl_reader(reader, &path.display().to_string())?;
     session.title = normalize_title(&session.title);
     Ok(session)
 }
@@ -4825,6 +4852,38 @@ mod tests {
         let err = TestSession::load_from(id, dir).unwrap_err();
         assert!(matches!(err, SessionError::MissingHeader { .. }), "{err}");
         assert!(!err.is_not_found());
+    }
+
+    #[test]
+    fn empty_file_reports_missing_header() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let id: MakiId = "01965087-4c71-7f00-8000-000000000001".parse().unwrap();
+        let path = jsonl_path(dir, id);
+        fs::write(&path, b"").unwrap();
+
+        let err = TestSession::load_from(id, dir).unwrap_err();
+        assert!(matches!(err, SessionError::MissingHeader { .. }), "{err}");
+        assert!(!err.is_not_found());
+    }
+
+    #[test]
+    fn load_tolerates_missing_trailing_newline() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("one"));
+        session.push_message(user_message("two"));
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        let path = jsonl_path(dir, session.id);
+        let mut bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes.pop(), Some(b'\n'));
+        fs::write(&path, &bytes).unwrap();
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.messages().len(), 2);
+        assert_eq!(loaded.cwd, "/project");
     }
 
     #[test]
