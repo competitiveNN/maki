@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
-use maki_agent::session::{Resumed, StoredSession};
+use maki_agent::session::{Resumed, StoredSession, prune_diff_outputs};
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{SessionClaim, SessionError};
@@ -167,6 +167,7 @@ pub fn resolve(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
     if continues_in_place(in_place.as_ref(), &id) {
         match StoredSession::claim_and_load(id.id(), storage) {
             Ok((mut session, claim)) => {
+                prune_diff_outputs(&mut session);
                 session.set_cwd(cwd.to_owned());
                 return Ok(Resolved {
                     id,
@@ -184,7 +185,10 @@ pub fn resolve(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
     // onto its own source id fails as an id already in use.
     let claim = claim_unused(&id, cli.fork_session, storage)?;
     let session = match StoredSession::read_only(source.reference().id(), storage) {
-        Ok(session) => Some(copy(session, &claim, cwd, storage)?),
+        Ok(mut session) => {
+            prune_diff_outputs(&mut session);
+            Some(copy(session, &claim, cwd, storage)?)
+        }
         Err(e) => {
             source.unreadable(e)?;
             None

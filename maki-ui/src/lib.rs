@@ -56,7 +56,7 @@ use maki_storage::sessions::{SAVE_FAILED, SessionClaim, SessionError};
 
 /// The tabs keep their own name, but the type is the same one the drivers
 /// persist, by construction rather than by coincidence.
-pub use maki_agent::session::StoredSession as AppSession;
+pub use maki_agent::session::{StoredSession as AppSession, prune_diff_outputs};
 
 /// A session a tab has open, with the right to write it. Kept as one value so a
 /// tab never gets a session without its claim, and the claim follows the
@@ -64,16 +64,6 @@ pub use maki_agent::session::StoredSession as AppSession;
 pub struct OpenSession {
     pub session: AppSession,
     pub claim: SessionClaim,
-}
-
-/// Legacy session files carry full before/after file snapshots in
-/// every diff output (hundreds of MB on the largest). Shrink each to
-/// its changed-region excerpt at the load funnel so RAM and the next
-/// rewrite stay small; the excerpt renders the same diff.
-fn prune_loaded_diffs(session: &mut AppSession) {
-    for output in session.tool_outputs_mut().values_mut() {
-        std::sync::Arc::make_mut(output).prune_diff_snapshots();
-    }
 }
 
 impl OpenSession {
@@ -86,7 +76,7 @@ impl OpenSession {
 
     pub fn load(id: MakiId, storage: &StateDir) -> Result<Self, SessionError> {
         let (mut session, claim) = AppSession::claim_and_load(id, storage)?;
-        prune_loaded_diffs(&mut session);
+        prune_diff_outputs(&mut session);
         Ok(Self { session, claim })
     }
 
@@ -96,7 +86,7 @@ impl OpenSession {
         let claim = SessionClaim::acquire_async(id, &storage).await?;
         blocking(move || {
             let mut session = AppSession::load_claimed(&claim, &storage)?;
-            prune_loaded_diffs(&mut session);
+            prune_diff_outputs(&mut session);
             Ok(Self { session, claim })
         })
         .await
