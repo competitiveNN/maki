@@ -137,6 +137,9 @@ pub fn excerpt_snapshots(before: &str, after: &str, cap: usize) -> (String, Stri
     (b, a)
 }
 
+/// Marker line closing a cut excerpt, so it never looks like the whole file.
+const EXCERPT_MARKER: &str = "...\n";
+
 /// Cut each side at a line boundary so the pair fits `cap` combined.
 /// Keeps the head of both sides equally; an over-cap single line is
 /// cut mid-line (the excerpt is display-only).
@@ -145,7 +148,7 @@ fn truncate_pair(before: &mut String, after: &mut String, cap: usize) {
     if total <= cap {
         return;
     }
-    let keep_each = cap / 2;
+    let keep_each = (cap / 2).saturating_sub(EXCERPT_MARKER.len());
     for side in [before, after] {
         if side.len() <= keep_each {
             continue;
@@ -158,6 +161,7 @@ fn truncate_pair(before: &mut String, after: &mut String, cap: usize) {
             cut = nl + 1;
         }
         side.truncate(cut);
+        side.push_str(EXCERPT_MARKER);
     }
 }
 
@@ -246,6 +250,19 @@ mod tests {
         let before = "old\n".repeat(5_000);
         let after = "new\n".repeat(5_000);
         let (b, a) = excerpt_snapshots(&before, &after, MAX_SNAPSHOT_BYTES);
-        assert!(b.len() + a.len() <= MAX_SNAPSHOT_BYTES + 16);
+        assert!(b.len() + a.len() <= MAX_SNAPSHOT_BYTES);
+        // A cut side ends with the marker so it never reads as the whole file.
+        assert!(b.ends_with(EXCERPT_MARKER) && a.ends_with(EXCERPT_MARKER));
+    }
+
+    #[test]
+    fn excerpt_of_a_truncated_pair_re_excerpts_to_itself() {
+        // Pruning is idempotent: a capped pair is at or under the cap, so
+        // re-excerpting it (the load-time prune) changes nothing.
+        let before = "old\n".repeat(5_000);
+        let after = "new\n".repeat(5_000);
+        let (b, a) = excerpt_snapshots(&before, &after, MAX_SNAPSHOT_BYTES);
+        let (b2, a2) = excerpt_snapshots(&b, &a, MAX_SNAPSHOT_BYTES);
+        assert_eq!((b2, a2), (b, a));
     }
 }
