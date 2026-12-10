@@ -2933,9 +2933,10 @@ pub(crate) fn enqueue_spawned_task(
 /// the heap to double before the next cycle. After a big read or a plugin that
 /// ran out of memory, that point lies past the memory limit. The garbage then
 /// stays forever and every plugin fails to allocate, even for `echo hi`.
-/// We run a full collect once the heap gets halfway from what the last collect
-/// kept to the limit. That always lands before the wall, and a big heap that
-/// is all live data is not rescanned on every op.
+/// We run a full collect once the heap gets a quarter of the way from what
+/// the last collect kept to the limit. That always lands before the wall,
+/// caps how much dead heap can sit idle, and a big heap that is all live
+/// data is not rescanned on every op.
 struct GcPacer {
     lua: Lua,
     limit: usize,
@@ -2948,7 +2949,7 @@ impl GcPacer {
         Self {
             lua,
             limit,
-            collect_above: Cell::new(halfway_to(0, limit)),
+            collect_above: Cell::new(pressure_mark(0, limit)),
             ops_since_step: Cell::new(0),
         }
     }
@@ -2959,9 +2960,11 @@ impl GcPacer {
         if self.lua.used_memory() <= self.collect_above.get() {
             return false;
         }
+        // Reclaim dropped RegistryKeys (unref list) before collecting, same as turn end.
+        self.lua.expire_registry_values();
         self.lua.gc_collect().ok();
         self.collect_above
-            .set(halfway_to(self.lua.used_memory(), self.limit));
+            .set(pressure_mark(self.lua.used_memory(), self.limit));
         true
     }
 
@@ -2979,8 +2982,11 @@ impl GcPacer {
     }
 }
 
-fn halfway_to(live: usize, limit: usize) -> usize {
-    live + limit.saturating_sub(live) / 2
+/// Heap size above which the pacer collects: the live floor plus a quarter
+/// of the remaining headroom. Tighter than half to cap idle retained
+/// garbage, loose enough that a big all-live heap is not rescanned per op.
+fn pressure_mark(live: usize, limit: usize) -> usize {
+    live + limit.saturating_sub(live) / 4
 }
 
 /// Caps concurrent coroutines to avoid blowing the Lua stack.
@@ -6831,7 +6837,7 @@ mod tests {
         };
 
         alloc("live", PACER_LIVE);
-        assert!(pacer.relieve_pressure(), "past halfway to the limit");
+        assert!(pacer.relieve_pressure(), "past the pressure mark");
         lua.gc_stop();
         let live = lua.used_memory();
         assert!(!pacer.relieve_pressure(), "nothing grew since the collect");
