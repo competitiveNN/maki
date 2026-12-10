@@ -26,7 +26,7 @@ use maki_agent::headless::{
 use maki_agent::mcp::config::{RawHttpFields, RawStdioFields, RawTransport};
 use maki_agent::mcp::{self, McpHandle};
 use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
-use maki_agent::session::{Resumed, StoredSession};
+use maki_agent::session::{Resumed, StoredSession, prune_diff_outputs};
 use maki_agent::tools::{LocalTool, LocalTools, QUESTION_TOOL_NAME, ToolAudience, local_tool};
 use maki_agent::types::AgentEvent;
 use maki_agent::{
@@ -1018,7 +1018,11 @@ async fn claim_history(
 /// long transcript is CPU work, so it runs on the blocking pool.
 async fn reload_history(storage: &StateDir, claim: &SessionClaim) -> Result<Restored, AcpError> {
     let (storage, held) = (storage.clone(), claim.clone());
-    spawn_blocking(move || StoredSession::load_claimed(&held, &storage))
+    spawn_blocking(move || {
+        let mut session = StoredSession::load_claimed(&held, &storage)?;
+        prune_diff_outputs(&mut session);
+        Ok::<_, SessionError>(session)
+    })
         .await
         .map_err(|e| internal_error(&e))?
         .map(Restored::from)
