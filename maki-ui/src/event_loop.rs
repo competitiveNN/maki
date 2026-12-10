@@ -1866,6 +1866,7 @@ impl<'t> EventLoop<'t> {
                     let reply = OpenSession::load(id, &storage)
                         .and_then(|OpenSession { mut session, claim }| {
                             session.set_title(title);
+                            crate::prune_diff_outputs(&mut session);
                             claim.persist(&session)
                         })
                         .map(|()| json!(true))
@@ -1892,6 +1893,7 @@ impl<'t> EventLoop<'t> {
                     let reply = OpenSession::load(id, &storage)
                         .and_then(|OpenSession { mut session, claim }| {
                             session.share_message_date(at);
+                            crate::prune_diff_outputs(&mut session);
                             claim.persist(&session)
                         })
                         .map(|()| json!(true))
