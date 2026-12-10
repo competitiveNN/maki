@@ -66,6 +66,16 @@ pub struct OpenSession {
     pub claim: SessionClaim,
 }
 
+/// Legacy session files carry full before/after file snapshots in
+/// every diff output (hundreds of MB on the largest). Shrink each to
+/// its changed-region excerpt at the load funnel so RAM and the next
+/// rewrite stay small; the excerpt renders the same diff.
+fn prune_loaded_diffs(session: &mut AppSession) {
+    for output in session.tool_outputs_mut().values_mut() {
+        std::sync::Arc::make_mut(output).prune_diff_snapshots();
+    }
+}
+
 impl OpenSession {
     pub fn fresh(model_spec: &str, cwd: &str, storage: &StateDir) -> Self {
         let claim = SessionClaim::fresh(storage);
@@ -75,7 +85,8 @@ impl OpenSession {
     }
 
     pub fn load(id: MakiId, storage: &StateDir) -> Result<Self, SessionError> {
-        let (session, claim) = AppSession::claim_and_load(id, storage)?;
+        let (mut session, claim) = AppSession::claim_and_load(id, storage)?;
+        prune_loaded_diffs(&mut session);
         Ok(Self { session, claim })
     }
 
@@ -84,7 +95,8 @@ impl OpenSession {
     pub(crate) async fn load_async(id: MakiId, storage: StateDir) -> Result<Self, SessionError> {
         let claim = SessionClaim::acquire_async(id, &storage).await?;
         blocking(move || {
-            let session = AppSession::load_claimed(&claim, &storage)?;
+            let mut session = AppSession::load_claimed(&claim, &storage)?;
+            prune_loaded_diffs(&mut session);
             Ok(Self { session, claim })
         })
         .await
