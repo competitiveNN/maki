@@ -1,9 +1,9 @@
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::env;
-use std::path::Path;
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::{RetryInfo, Status};
@@ -84,15 +84,23 @@ pub struct StatusBar {
     cwd_branch: String,
     pub flash_duration: Duration,
     branch_update_rx: Option<Receiver<()>>,
-    /// Nobody reads this. It is here so it dies with the bar, and dropping it
-    /// stops notify's event thread and closes the inotify fd. Every session
-    /// builds its own bar, so a watcher that outlives it leaks a thread.
-    _branch_watcher: Option<RecommendedWatcher>,
+    /// Nobody reads this. It is here so it dies with the bar: the registry
+    /// keeps only a weak reference, so the last bar for a git dir takes its
+    /// watcher (and notify's event thread) down with it. One watcher is
+    /// shared by every bar in the same repo, not one per bar.
+    _branch_watcher: Option<Arc<SharedBranchWatcher>>,
 }
 
 impl StatusBar {
     pub fn new(flash_duration: Duration) -> Self {
-        let (branch_update_rx, branch_watcher) = watch_branch().unzip();
+        Self::for_cwd(flash_duration, env::current_dir().ok())
+    }
+
+    /// Same, for a folder other than the process's. Tests pin the folder so a
+    /// bar in a fixture repo does not race the one next to it over the shared
+    /// registry.
+    fn for_cwd(flash_duration: Duration, cwd: Option<PathBuf>) -> Self {
+        let (branch_update_rx, branch_watcher) = cwd.as_deref().and_then(watch_branch).unzip();
         Self {
             flash: None,
             queued: VecDeque::new(),
@@ -128,7 +136,10 @@ impl StatusBar {
 
     pub fn refresh_cwd(&mut self) {
         self.cwd_branch = cwd_branch_label();
-        (self.branch_update_rx, self._branch_watcher) = watch_branch().unzip();
+        let watcher = env::current_dir().ok().as_deref().and_then(watch_branch);
+        let (branch_update_rx, branch_watcher) = watcher.unzip();
+        self.branch_update_rx = branch_update_rx;
+        self._branch_watcher = branch_watcher;
     }
 
     pub fn poll_branch_update(&mut self) -> Dirty {
@@ -418,27 +429,106 @@ fn find_git_dir(cwd: &Path) -> Option<std::path::PathBuf> {
 /// Access events are left out. Reading `HEAD` is one, so a watcher that
 /// took them would wake the poll that reads it, and that read would wake
 /// it again, every tick for as long as the app runs.
-fn watch_branch() -> Option<(Receiver<()>, RecommendedWatcher)> {
-    let cwd = env::current_dir().ok()?;
-    let git_dir = find_git_dir(&cwd)?;
-    let (tx, rx) = sync_channel(1);
-    let on_event = move |res: Result<Event, _>| {
-        if res.is_ok_and(|e| e.paths.iter().any(|p| p.ends_with("HEAD"))) {
-            let _ = tx.try_send(());
-        }
-    };
-    let config = Config::default().with_event_kinds(EventKindMask::CORE);
-    let unavailable = |e: &Error| {
-        warn!(error = %e, git_dir = %git_dir.display(), "git branch watcher unavailable");
-    };
-    let mut watcher = RecommendedWatcher::new(on_event, config)
-        .inspect_err(unavailable)
-        .ok()?;
-    watcher
-        .watch(&git_dir, RecursiveMode::NonRecursive)
-        .inspect_err(unavailable)
-        .ok()?;
-    Some((rx, watcher))
+fn watch_branch(cwd: &Path) -> Option<(Receiver<()>, Arc<SharedBranchWatcher>)> {
+    subscribe_git_dir(find_git_dir(cwd)?)
+}
+
+fn branch_watchers() -> &'static Mutex<HashMap<PathBuf, Weak<SharedBranchWatcher>>> {
+    static WATCHERS: OnceLock<Mutex<HashMap<PathBuf, Weak<SharedBranchWatcher>>>> = OnceLock::new();
+    WATCHERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Watchers still held by at least one bar. A dead entry is only a `Weak` that
+/// has not been pruned yet, so it does not count.
+#[cfg(test)]
+fn watcher_count() -> usize {
+    branch_watchers()
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|weak| weak.strong_count() > 0)
+        .count()
+}
+
+/// One watcher per git dir, handed out to every bar that asks for it. The
+/// registry keeps only a weak reference, so the last subscriber dropping its
+/// [`Arc`] drops the watcher and stops notify's event thread.
+fn subscribe_git_dir(git_dir: PathBuf) -> Option<(Receiver<()>, Arc<SharedBranchWatcher>)> {
+    let key = std::fs::canonicalize(&git_dir).unwrap_or_else(|_| git_dir.clone());
+    let mut registry = branch_watchers().lock().unwrap();
+    registry.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(shared) = registry.get(&key).and_then(Weak::upgrade) {
+        drop(registry);
+        let rx = shared.add_subscriber();
+        return Some((rx, shared));
+    }
+    // Build outside the lock: watcher creation touches the filesystem and can
+    // log, and holding the registry across that is needless.
+    drop(registry);
+    let (shared, rx) = SharedBranchWatcher::new(&key)?;
+    let mut registry = branch_watchers().lock().unwrap();
+    // Another thread may have registered the same dir while we built; prefer
+    // the one already in the map so there is still only one watcher.
+    if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
+        drop(registry);
+        let rx2 = existing.add_subscriber();
+        return Some((rx2, existing));
+    }
+    registry.insert(key, Arc::downgrade(&shared));
+    Some((rx, shared))
+}
+
+struct SharedBranchWatcher {
+    /// One channel per subscriber, so each bar's poll sees its own ticks. A
+    /// bounded channel of one keeps a burst of events a single wakeup.
+    subscribers: Arc<Mutex<Vec<SyncSender<()>>>>,
+    /// Dropped with the last subscriber: closes the inotify fd and joins
+    /// notify's event thread.
+    _watcher: Option<RecommendedWatcher>,
+}
+
+impl SharedBranchWatcher {
+    fn new(git_dir: &Path) -> Option<(Arc<Self>, Receiver<()>)> {
+        let (tx, rx) = sync_channel(1);
+        let subscribers = Arc::new(Mutex::new(vec![tx]));
+        let on_event = {
+            let subscribers = Arc::clone(&subscribers);
+            move |res: Result<Event, _>| {
+                if res.is_ok_and(|e| e.paths.iter().any(|p| p.ends_with("HEAD"))) {
+                    // Fan the tick out to every subscriber's channel, each
+                    // bounded at one like the old per-bar watcher: a burst
+                    // is a single wakeup, a tick already pending is dropped.
+                    let subs = subscribers.lock().unwrap();
+                    for tx in subs.iter() {
+                        let _ = tx.try_send(());
+                    }
+                }
+            }
+        };
+        let config = Config::default().with_event_kinds(EventKindMask::CORE);
+        let unavailable = |e: &Error| {
+            warn!(error = %e, git_dir = %git_dir.display(), "git branch watcher unavailable");
+        };
+        let mut watcher = RecommendedWatcher::new(on_event, config)
+            .inspect_err(unavailable)
+            .ok()?;
+        watcher
+            .watch(git_dir, RecursiveMode::NonRecursive)
+            .inspect_err(unavailable)
+            .ok()?;
+        let shared = Arc::new(Self {
+            subscribers,
+            _watcher: Some(watcher),
+        });
+        Some((shared, rx))
+    }
+
+    /// Returns the receiving end of a channel the shared watcher fans out to.
+    fn add_subscriber(&self) -> Receiver<()> {
+        let (tx, rx) = sync_channel(1);
+        self.subscribers.lock().unwrap().push(tx);
+        rx
+    }
 }
 
 #[cfg(test)]
@@ -806,6 +896,74 @@ mod tests {
             "a full channel makes the watcher drop the next switch"
         );
         dirty
+    }
+
+    /// Sessions each build a bar, and every one of them used to put its own
+    /// inotify watch on the same `.git`: N tabs, N threads, N fds. The bar now
+    /// takes its watcher from a registry keyed by git dir, so one repo costs
+    /// one watch no matter how many tabs it has.
+    #[test]
+    fn one_repo_costs_one_watcher_across_its_bars() {
+        let (repo, head) = tmp_with_head(Some("ref: refs/heads/main\n"));
+        let head = Path::new(&head).to_path_buf();
+
+        let first = StatusBar::for_cwd(FLASH_TTL, Some(head.clone()));
+        let second = StatusBar::for_cwd(FLASH_TTL, Some(head));
+        // A watcher can be unavailable where inotify fd limits bite, and that
+        // case is not what this test is about.
+        let Some(shared) = first._branch_watcher.clone() else {
+            return;
+        };
+        assert!(
+            Arc::ptr_eq(&shared, second._branch_watcher.as_ref().unwrap()),
+            "two bars in one repo share a watcher, they do not watch twice"
+        );
+        // Two bars and this handle all hold the one watcher for the repo.
+        assert_eq!(Arc::strong_count(&shared), 3, "two bars and this handle hold it");
+        drop((first, second));
+        assert_eq!(Arc::strong_count(&shared), 1, "no bar is left holding it");
+        drop(shared);
+        assert_eq!(
+            watcher_count(),
+            0,
+            "the last bar for a repo takes its watcher down with it"
+        );
+        // The temp repo outlives the watcher that watched it, so its removal
+        // cannot race one.
+        drop(repo);
+    }
+
+    /// A tab in another repo is watching a different `.git`, so the registry
+    /// has to key by the git dir, not by the process: two repos, two
+    /// watchers, alive at the same time.
+    #[test]
+    fn a_second_repo_gets_its_own_watcher() {
+        let repos = (
+            tmp_with_head(Some("ref: refs/heads/main\n")),
+            tmp_with_head(Some("ref: refs/heads/other\n")),
+        );
+        let here = Path::new(&repos.0.1).to_path_buf();
+        let there = Path::new(&repos.1.1).to_path_buf();
+
+        let first = StatusBar::for_cwd(FLASH_TTL, Some(here));
+        let second = StatusBar::for_cwd(FLASH_TTL, Some(there));
+        let Some(shared) = first._branch_watcher.clone() else {
+            return;
+        };
+        assert!(
+            !Arc::ptr_eq(&shared, second._branch_watcher.as_ref().unwrap()),
+            "two repos share no watcher, each watches its own git dir"
+        );
+        assert_eq!(watcher_count(), 2, "one watcher per repo");
+        drop((first, second, shared));
+        assert_eq!(
+            watcher_count(),
+            0,
+            "each repo's last bar frees its watcher"
+        );
+        // The temp repos outlive the watchers that watched them, so removing
+        // them cannot race one.
+        drop(repos);
     }
 
     /// A key rotation and a shrunk output budget both retry with no delay, so
