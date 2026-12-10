@@ -27,6 +27,19 @@ pub const NOTHING_TO_STORE: &str = "session has no messages, nothing to store";
 /// maki-storage: [`ToolOutput`] is ours, and maki-storage must not depend on us.
 pub type StoredSession = Session<Message, TokenUsage, ToolOutput>;
 
+/// Legacy session files carry full before/after snapshots in every diff
+/// output (hundreds of MB on the largest). Shrink each to its
+/// changed-region excerpt right after a load, so the stored session a
+/// run continues stays small in RAM and on the next rewrite; the
+/// excerpt renders the same diff. Every loader that resumes or forks a
+/// session calls this; one-shot export reads deliberately do not, since
+/// an export is a faithful transcript.
+pub fn prune_diff_outputs(session: &mut StoredSession) {
+    for output in session.tool_outputs_mut().values_mut() {
+        Arc::make_mut(output).prune_diff_snapshots();
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("{NOTHING_TO_STORE}")]
@@ -584,6 +597,46 @@ mod tests {
                 .is_none(),
             "{NO_EMPTY_LATEST}"
         );
+    }
+
+    /// A legacy file's full before/after snapshots shrink to the changed
+    /// region when the loaded session is pruned, at every loader that
+    /// resumes or forks it.
+    #[test]
+    fn prune_diff_outputs_shrinks_a_loaded_sessions_snapshots() {
+        let before: Vec<String> = (0..5_000).map(|i| format!("filler {i}")).collect();
+        let mut after = before.clone();
+        after[2_500] = "CHANGED".into();
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.insert_tool_output(
+            "toolu_diff".into(),
+            Arc::new(ToolOutput::Diff {
+                path: "big.rs".into(),
+                before: before.join("\n"),
+                after: after.join("\n"),
+                summary: "edited big".into(),
+            }),
+        );
+        prune_diff_outputs(&mut session);
+        let (ptr, total, changed) = {
+            let output = session.tool_outputs().get("toolu_diff").unwrap();
+            let ToolOutput::Diff { before, after, .. } = output.as_ref() else {
+                panic!("variant changed")
+            };
+            (
+                Arc::as_ptr(output),
+                before.len() + after.len(),
+                after.contains("CHANGED") && !before.contains("CHANGED"),
+            )
+        };
+        assert!(
+            total <= crate::diff::MAX_SNAPSHOT_BYTES,
+            "a loaded session keeps no full snapshots"
+        );
+        assert!(changed);
+        prune_diff_outputs(&mut session);
+        let again = session.tool_outputs().get("toolu_diff").unwrap();
+        assert_eq!(Arc::as_ptr(again), ptr, "pruning a pruned session is a no-op");
     }
 
     /// The same guard from the other side: once a transcript is stored, a turn
