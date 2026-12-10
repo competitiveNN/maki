@@ -335,7 +335,7 @@ impl MessagesPanel {
         self.messages.push(msg);
     }
 
-    pub fn tool_output(&mut self, tool_id: &str, content: &str) {
+    pub fn tool_output(&mut self, tool_id: &str, content: String) {
         let Some(msg) = self
             .messages
             .iter_mut()
@@ -345,11 +345,13 @@ impl MessagesPanel {
         };
         let tool_name = msg.role.tool_name().unwrap_or("");
         truncate_to_header(&mut msg.text);
-        let truncated = truncate_output(content, self.tool_output_lines.get(tool_name));
+        let truncated = truncate_output(&content, self.tool_output_lines.get(tool_name));
         msg.truncated_lines = truncated.skipped;
         msg.text.push('\n');
         msg.text.push_str(&truncated.kept);
-        msg.live_output = Some(content.to_owned());
+        // Moved, not cloned: each event already carries the producer''s full
+        // accumulated buffer, so cloning it here made streaming O(N^2).
+        msg.live_output = Some(content);
         self.rebuild_tool_segment(tool_id);
     }
 

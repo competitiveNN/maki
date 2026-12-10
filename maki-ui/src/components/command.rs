@@ -341,6 +341,16 @@ impl CommandPalette {
         lua_commands: &[LuaCommandInfo],
     ) -> Nucleo<CommandItem> {
         let nucleo = Nucleo::new(Config::DEFAULT, Arc::new(|| {}), Some(2), 1);
+        Self::inject(&nucleo, custom_commands, mcp_prompts, lua_commands);
+        nucleo
+    }
+
+    fn inject(
+        nucleo: &Nucleo<CommandItem>,
+        custom_commands: &[CustomCommand],
+        mcp_prompts: &[McpPromptInfo],
+        lua_commands: &[LuaCommandInfo],
+    ) {
         let injector = nucleo.injector();
 
         for item in Self::items(custom_commands, mcp_prompts, lua_commands) {
@@ -348,8 +358,6 @@ impl CommandPalette {
                 cols[0] = Utf32String::from(item.name.as_str());
             });
         }
-
-        nucleo
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, input: &TextBuffer) -> CommandAction {
@@ -441,11 +449,22 @@ impl CommandPalette {
             self.mcp_prompts = mcp_snap.prompts.clone();
             self.lua_generation = lua_snap.generation;
             self.lua_commands = lua_snap.commands.clone();
-            self.nucleo = Some(Self::build_nucleo(
-                &self.custom,
-                &self.mcp_prompts,
-                &self.lua_commands,
-            ));
+            // Restart in place on a generation bump: building a fresh Nucleo
+            // would spin up a new rayon worker pool every time a plugin or
+            // MCP source changes under an open palette.
+            match &mut self.nucleo {
+                Some(nucleo) => {
+                    nucleo.restart(true);
+                    Self::inject(nucleo, &self.custom, &self.mcp_prompts, &self.lua_commands);
+                }
+                None => {
+                    self.nucleo = Some(Self::build_nucleo(
+                        &self.custom,
+                        &self.mcp_prompts,
+                        &self.lua_commands,
+                    ));
+                }
+            }
         }
         let Some(stripped) = sent_text(input).strip_prefix(COMMAND_PREFIX) else {
             self.filtered.clear();

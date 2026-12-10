@@ -371,7 +371,7 @@ fn ctrl_d_to_bottom_re_enables_auto_scroll() {
 #[test]
 fn unknown_tool_id_is_noop() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
-    panel.tool_output("ghost", "data");
+    panel.tool_output("ghost", "data".into());
     panel.tool_done(ToolDoneEvent {
         call: None,
         id: "orphan".into(),
@@ -483,7 +483,7 @@ fn has_seg(panel: &MessagesPanel, tool_id: &str) -> bool {
 #[test]
 fn events_before_cache_built_render_correctly() {
     let mut panel = panel_with_tools(&[("t1", "bash"), ("t2", "bash")]);
-    panel.tool_output("t1", "early output");
+    panel.tool_output("t1", "early output".into());
     panel.tool_done(ToolDoneEvent {
         call: None,
         id: "t2".into(),
@@ -522,7 +522,7 @@ fn bash_live_output_with_code_input() {
     bash_code_start(&mut panel, "t1", "echo hello");
     rebuild(&mut panel);
 
-    panel.tool_output("t1", "streaming");
+    panel.tool_output("t1", "streaming".into());
     assert!(seg_text(&panel, "t1").contains("streaming"));
 
     panel.tool_done(ToolDoneEvent {
@@ -538,6 +538,27 @@ fn bash_live_output_with_code_input() {
     let text = seg_text(&panel, "t1");
     assert!(text.contains("echo hello") && text.contains("done"));
     assert_eq!(msg_status(&panel, "t1"), ToolStatus::Success);
+}
+
+/// Each streaming event carries the producer''s whole accumulated buffer;
+/// the panel keeps the latest one (moved in, never cloned or appended to),
+/// so a long stream is one buffer, not a copy per flush.
+#[test]
+fn live_output_keeps_only_the_latest_accumulated_buffer() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    bash_code_start(&mut panel, "t1", "echo hello");
+    rebuild(&mut panel);
+
+    panel.tool_output("t1", "first chunk".into());
+    panel.tool_output("t1", "first chunk\nsecond chunk".into());
+
+    let msg = panel
+        .messages
+        .iter()
+        .find(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == "t1"))
+        .expect("the streaming tool row");
+    assert_eq!(msg.live_output.as_deref(), Some("first chunk\nsecond chunk"));
+    assert!(seg_text(&panel, "t1").contains("second chunk"));
 }
 
 #[test_case(true  ; "after_cache_built")]
@@ -672,7 +693,7 @@ fn tick_drains_the_highlight_worker() {
 fn new_tool_after_in_place_update() {
     let mut panel = panel_with_tools(&[("t1", "bash")]);
     rebuild(&mut panel);
-    panel.tool_output("t1", "streaming data");
+    panel.tool_output("t1", "streaming data".into());
 
     panel.tool_start(start("t2", "read"));
     rebuild(&mut panel);
