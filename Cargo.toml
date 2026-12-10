@@ -241,6 +241,10 @@ debug = false
 # that; the released binaries get the full treatment below.
 [profile.release]
 lto = "thin"
+# Strips the symbol table (~30 MiB: .symtab + .strtab) from release binaries.
+# Zero runtime cost; backtraces (color-eyre) lose symbol names unless a
+# separate debug/symbol file is shipped. release-lto inherits this.
+strip = true
 
 # What the release workflow ships. Only CI pays for it. Packagers that build
 # from source should pass `--profile release-lto` too.
