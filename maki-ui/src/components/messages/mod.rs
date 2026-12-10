@@ -65,6 +65,11 @@ const CLICKABLE: bool = true;
 const NOTICE_COLLAPSED_MARK: &str = " ▸";
 const NOTICE_EXPANDED_MARK: &str = " ▾";
 const NOTICE_DETAIL_DIM: f32 = 0.7;
+/// Finished-tool click/expansion entries beyond this count are evicted
+/// (oldest first, skipping still-watched/in-progress tools) so the maps stay
+/// bounded across long sessions. Mirrors the `WARM_TOOL_CAP` precedent on
+/// `watched_bufs`.
+const TOOL_STATE_CAP: usize = WARM_TOOL_CAP;
 /// What a click in the transcript asks of the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickOutcome {
@@ -104,6 +109,12 @@ pub struct MessagesPanel {
     expanded_tools: HashMap<String, SectionFlags>,
     /// Per-tool log of post-completion click rows, replayed on restore.
     lua_clicks: HashMap<String, Vec<usize>>,
+    /// Insertion order of `lua_clicks` keys, used to evict the oldest finished
+    /// tool once the map is past [`TOOL_STATE_CAP`].
+    click_order: VecDeque<String>,
+    /// Insertion order of `expanded_tools` keys, used to evict the oldest
+    /// finished tool once the map is past [`TOOL_STATE_CAP`].
+    expansion_order: VecDeque<String>,
     /// Bufs of rows that stream, kept apart from `watched_bufs` by
     /// [`Self::sync_buf`] alone.
     live_bufs: HashMap<String, BufWatch>,
@@ -173,6 +184,8 @@ impl MessagesPanel {
             accent: ColorTransition::new(theme::current().mode_build),
             expanded_tools: HashMap::new(),
             lua_clicks: HashMap::new(),
+            click_order: VecDeque::new(),
+            expansion_order: VecDeque::new(),
             live_bufs: HashMap::new(),
             watched_bufs: VecDeque::new(),
             tool_output_lines: ui_config.tool_output_lines,
@@ -274,6 +287,8 @@ impl MessagesPanel {
         self.cache.clear();
         self.expanded_tools.clear();
         self.lua_clicks.clear();
+        self.click_order.clear();
+        self.expansion_order.clear();
         self.live_bufs.clear();
         self.watched_bufs.clear();
         self.rebake_requested.clear();
@@ -726,9 +741,34 @@ impl MessagesPanel {
             return false;
         }
         let tool_id = tool_id.to_owned();
+        let is_new_expansion = !self.expanded_tools.contains_key(&tool_id);
         let entry = self.expanded_tools.entry(tool_id.clone()).or_default();
         entry.script = !entry.script;
         entry.output = !entry.output;
+        if is_new_expansion {
+            self.expansion_order.push_back(tool_id.clone());
+            let retained: HashSet<String> = self
+                .watched_bufs
+                .iter()
+                .map(|(id, _)| id.clone())
+                .chain(
+                    self.messages
+                        .iter()
+                        .filter_map(|m| match &m.role {
+                            DisplayRole::Tool(t)
+                                if t.status == ToolStatus::InProgress =>
+                                Some(t.id.clone()),
+                            _ => None,
+                        }),
+                )
+                .collect();
+            Self::prune_finished_tool_state(
+                &mut self.expanded_tools,
+                &mut self.expansion_order,
+                TOOL_STATE_CAP,
+                |id| retained.contains(id),
+            );
+        }
         self.rebuild_expanded_tool(&tool_id);
         true
     }
@@ -919,6 +959,39 @@ impl MessagesPanel {
             .then(|| ClickOutcome::MoveCall(tool_id.to_owned()))
     }
 
+    /// Keep a finished-tool state map bounded: evict the oldest key (by first
+    /// insertion in `order`) that is not still watched or in progress, until
+    /// `map.len() <= cap`. If every remaining entry is watched/in-progress,
+    /// evict the oldest anyway so the map can never grow without bound.
+    fn prune_finished_tool_state<K: Clone + Eq + std::hash::Hash, V>(
+        map: &mut HashMap<K, V>,
+        order: &mut VecDeque<K>,
+        cap: usize,
+        is_retained: impl Fn(&K) -> bool,
+    ) {
+        while map.len() > cap {
+            let mut evicted = false;
+            let mut rotated = 0;
+            while rotated < order.len() {
+                let Some(id) = order.pop_front() else { break };
+                if is_retained(&id) {
+                    order.push_back(id);
+                    rotated += 1;
+                } else {
+                    map.remove(&id);
+                    evicted = true;
+                    break;
+                }
+            }
+            if !evicted {
+                // All remaining entries are retained; boundedness wins.
+                if let Some(id) = order.pop_front() {
+                    map.remove(&id);
+                }
+            }
+        }
+    }
+
     fn toggle_at(&mut self, row: u16, area: Rect) -> bool {
         if area.height == 0 {
             return false;
@@ -959,10 +1032,35 @@ impl MessagesPanel {
             }
             // Recorded even when the warm path serves the click: theme
             // rebake and session restore replay the full sequence.
+            let is_new_click = !self.lua_clicks.contains_key(tool_id);
             self.lua_clicks
                 .entry(tool_id.to_owned())
                 .or_default()
                 .push(buf_row);
+            if is_new_click {
+                self.click_order.push_back(tool_id.to_owned());
+                let retained: HashSet<String> = self
+                    .watched_bufs
+                    .iter()
+                    .map(|(id, _)| id.clone())
+                    .chain(
+                        self.messages
+                            .iter()
+                            .filter_map(|m| match &m.role {
+                                DisplayRole::Tool(t)
+                                    if t.status == ToolStatus::InProgress =>
+                                    Some(t.id.clone()),
+                                _ => None,
+                            }),
+                    )
+                    .collect();
+                Self::prune_finished_tool_state(
+                    &mut self.lua_clicks,
+                    &mut self.click_order,
+                    TOOL_STATE_CAP,
+                    |id| retained.contains(id),
+                );
+            }
             let item = self.lua_restore_item(tool_id).map(|mut item| {
                 item.clicks = self.lua_clicks[tool_id].clone();
                 item
@@ -997,11 +1095,36 @@ impl MessagesPanel {
         let tool_id = tool_id.to_owned();
         let truncation = seg.truncation;
 
+        let is_new_expansion = !self.expanded_tools.contains_key(&tool_id);
         let entry = self.expanded_tools.entry(tool_id.clone()).or_default();
         if truncation.output || entry.output {
             entry.output = !entry.output;
         } else if truncation.script || entry.script {
             entry.script = !entry.script;
+        }
+        if is_new_expansion {
+            self.expansion_order.push_back(tool_id.clone());
+            let retained: HashSet<String> = self
+                .watched_bufs
+                .iter()
+                .map(|(id, _)| id.clone())
+                .chain(
+                    self.messages
+                        .iter()
+                        .filter_map(|m| match &m.role {
+                            DisplayRole::Tool(t)
+                                if t.status == ToolStatus::InProgress =>
+                                Some(t.id.clone()),
+                            _ => None,
+                        }),
+                )
+                .collect();
+            Self::prune_finished_tool_state(
+                &mut self.expanded_tools,
+                &mut self.expansion_order,
+                TOOL_STATE_CAP,
+                |id| retained.contains(id),
+            );
         }
         self.rebuild_expanded_tool(&tool_id);
         true
