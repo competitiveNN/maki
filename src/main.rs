@@ -16,6 +16,10 @@ use clap::Parser;
 
 use cli::Cli;
 
+// Use mimalloc as the global allocator.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// How long a final telemetry export may take before maki stops waiting.
 const TELEMETRY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// What Rust's own panic path exits with.

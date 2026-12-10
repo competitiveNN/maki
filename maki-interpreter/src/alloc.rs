@@ -33,9 +33,6 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use monty_types::{BASELINE_MEMORY, LIVE_MEMORY};
 
-#[global_allocator]
-static ALLOC: CountingAllocator = CountingAllocator;
-
 thread_local! {
     static IN_SANDBOX: Cell<bool> = const { Cell::new(false) };
 }
