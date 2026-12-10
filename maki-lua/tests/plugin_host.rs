@@ -3849,6 +3849,50 @@ maki.api.register_tool({{
     assert_eq!(exec_tool(&reg, "probe_isolation", json!({})).unwrap(), GONE);
 }
 
+#[test]
+fn session_end_collects_garbage() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let session = maki_storage::id::MakiId::generate();
+    let sid = session.to_string();
+    let src = format!(
+        r#"
+local probe = {{}}
+do
+    local t = {{}}
+    for i = 1, 20000 do t[i] = string.rep("x", 64) end
+    probe.holder = setmetatable({{ t = t }}, {{ __mode = "v" }})
+end
+maki.api.register_tool({{
+    name = "gc_probe",
+    description = "reports whether session-end garbage was collected",
+    schema = {MINIMAL_SCHEMA},
+    audiences = {{ "main" }},
+    handler = function()
+        return tostring(probe.holder.t == nil)
+    end,
+}})
+maki.api.create_autocmd("SessionEnd", {{
+    callback = function(ev)
+        if tostring(ev.data and ev.data.session_id) ~= "{sid}" then return end
+        probe.session_seen = true
+    end,
+}})
+"#,
+        sid = sid,
+    );
+    host.load_source("gc_probe", &src).unwrap();
+    assert_eq!(exec_tool(&reg, "gc_probe", json!({})).unwrap(), "false");
+
+    end_session(&host, session, SessionEndReason::Shutdown);
+
+    assert_eq!(
+        exec_tool(&reg, "gc_probe", json!({})).unwrap(),
+        "true",
+        "EndSession should collect turn garbage after teardown"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn session_end_autocmds_may_suspend() {
