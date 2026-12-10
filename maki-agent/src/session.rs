@@ -40,6 +40,22 @@ pub fn prune_diff_outputs(session: &mut StoredSession) {
     }
 }
 
+/// The one write funnel for a stored session: shrink any full diff
+/// snapshots in RAM, then persist through the claim's cheapest writer
+/// (an append with a live cursor, a full rewrite otherwise). Load-side
+/// pruning already shrinks a resumed session; this keeps a session that
+/// reached RAM another way (import, a fork copy, a faithful read saved
+/// again) from putting full snapshots back on disk. Pruning is idempotent,
+/// so a session the loaders and the creation site already shrank pays one
+/// pass and writes nothing new.
+pub fn persist_stored(
+    session: &mut StoredSession,
+    claim: &SessionClaim,
+) -> Result<(), SessionError> {
+    prune_diff_outputs(session);
+    claim.persist(session)
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("{NOTHING_TO_STORE}")]
@@ -67,6 +83,7 @@ pub fn save_new(
     if session.messages().is_empty() {
         return Err(StoreError::Empty);
     }
+    prune_diff_outputs(&mut session);
     session.save(claim, dir)?;
     Ok(session.id)
 }
@@ -415,7 +432,10 @@ impl SessionStore {
         StoredSession::checkpoint(&mut self.session, Some(snapshot), meta, usage, |m| {
             m.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
         });
-        self.claim.persist(&self.session)
+        // The save funnel: never persist full diff snapshots, whatever
+        // reached RAM this turn. The Arc is unique after checkpoint's
+        // make_mut, so this copies nothing.
+        persist_stored(Arc::make_mut(&mut self.session), &self.claim)
     }
 }
 
@@ -637,6 +657,80 @@ mod tests {
         prune_diff_outputs(&mut session);
         let again = session.tool_outputs().get("toolu_diff").unwrap();
         assert_eq!(Arc::as_ptr(again), ptr, "pruning a pruned session is a no-op");
+    }
+
+    /// A giant diff output reaches disk only as an excerpt: the save funnel
+    /// prunes before the first (full-rewrite) write, and a second persist on
+    /// the append cursor leaves the file pruned and byte-unchanged. The raw
+    /// bytes never carry the full snapshots.
+    #[test]
+    fn save_funnel_persists_pruned_diff_snapshots() {
+        let tmp = TempDir::new().unwrap();
+        let dir = state_dir(&tmp);
+        let id = session_id();
+
+        let before: Vec<String> = (0..5_000).map(|i| format!("filler {i}")).collect();
+        let mut after = before.clone();
+        after[2_500] = "CHANGED".into();
+        // A line only the full tail of the snapshots contains; the excerpt
+        // keeps the changed region around line 2500, never line 4999.
+        let giant_tail = "filler 4999";
+
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.id = id;
+        session.push_message(Message::user(PROMPT.into()));
+        session.insert_tool_output(
+            "toolu_diff".into(),
+            Arc::new(ToolOutput::Diff {
+                path: "big.rs".into(),
+                before: before.join("\n"),
+                after: after.join("\n"),
+                summary: "edited big".into(),
+            }),
+        );
+
+        let claim = SessionClaim::acquire(id, &dir).expect("claim the session");
+
+        // First persist has no cursor, so it is the full-rewrite writer.
+        persist_stored(&mut session, &claim).expect("first save writes the log");
+
+        let path = log_path(&tmp);
+        let bytes = std::fs::read(&path).expect("session file exists after save");
+        let raw = String::from_utf8_lossy(&bytes);
+        assert!(
+            !raw.contains(giant_tail),
+            "the persisted log must not carry the full before snapshot"
+        );
+        assert!(raw.contains("CHANGED"), "the excerpt keeps the changed line");
+
+        // Read back through the public loader: the stored pair is within cap.
+        let loaded = StoredSession::load(id, &dir).expect("reload");
+        let output = loaded
+            .tool_outputs()
+            .get("toolu_diff")
+            .expect("out record persisted");
+        let ToolOutput::Diff { before, after, .. } = output.as_ref() else {
+            panic!("variant changed");
+        };
+        assert!(
+            before.len() + after.len() <= crate::diff::MAX_SNAPSHOT_BYTES,
+            "persisted snapshot stays within the excerpt cap"
+        );
+
+        // Idempotence: a second funnel pass runs on the append cursor, writes
+        // no new record, and the file stays pruned.
+        let len_after_first = bytes.len();
+        persist_stored(&mut session, &claim).expect("second save");
+        let bytes2 = std::fs::read(&path).expect("file after second save");
+        assert_eq!(
+            len_after_first,
+            bytes2.len(),
+            "an unchanged append writes no record"
+        );
+        assert!(
+            !String::from_utf8_lossy(&bytes2).contains(giant_tail),
+            "the second write must not reintroduce the full snapshot"
+        );
     }
 
     /// The same guard from the other side: once a transcript is stored, a turn
