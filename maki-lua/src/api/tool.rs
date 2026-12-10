@@ -1945,12 +1945,14 @@ impl ToolCallReply {
             if let Some(source) = image {
                 ToolOutput::Image { source, text: s }
             } else if let Some(diff) = diff {
-                ToolOutput::Diff {
+                let mut output = ToolOutput::Diff {
                     summary: s,
                     path: diff.path,
                     before: diff.before,
                     after: diff.after,
-                }
+                };
+                output.prune_diff_snapshots();
+                output
             } else {
                 let inner = TextOutput {
                     state,
