@@ -230,7 +230,7 @@ impl Chat {
                 self.messages_panel.tool_start(*e);
             }
             AgentEvent::ToolOutput { id, content } => {
-                self.messages_panel.tool_output(&id, &content)
+                self.messages_panel.tool_output(&id, content)
             }
             AgentEvent::ToolDone(e) => {
                 let plan_write = plan_path.filter(|pp| e.wrote_to(pp));
@@ -728,7 +728,7 @@ impl Chat {
         self.messages_panel.tool_start(event);
     }
 
-    pub fn shell_tool_output(&mut self, id: &str, content: &str) {
+    pub fn shell_tool_output(&mut self, id: &str, content: String) {
         self.messages_panel.tool_output(id, content);
     }
 

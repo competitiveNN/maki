@@ -134,7 +134,7 @@ impl App {
                 });
             }
             ShellEvent::Output { id, content } => {
-                self.main_chat().shell_tool_output(&id, &content);
+                self.main_chat().shell_tool_output(&id, content);
             }
             ShellEvent::Done {
                 id,
