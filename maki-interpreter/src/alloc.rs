@@ -8,10 +8,11 @@
 //! [`SandboxScope`], and monty's tracker turns a breach into a plain
 //! Python `MemoryError`.
 //!
-//! Being the `#[global_allocator]` of every binary that links this crate
-//! (a second one anywhere fails to compile), enforcement can never go
-//! silently missing. Outside a scope each allocation pays one thread-local
-//! read and touches nothing shared.
+//! This is a wrapper the binary composes over its real allocator: a binary
+//! linking this crate MUST install `CountingAllocator<TheirAllocator>` as
+//! its `#[global_allocator]`, or `max_memory` enforcement is silently lost.
+//! Outside a scope each allocation pays one thread-local read and touches
+//! nothing shared.
 //!
 //! The counters are process-wide, so overlapping runs share one budget:
 //! only the outermost rebases the baseline, and the tightest `max_memory`
@@ -33,14 +34,11 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use monty_types::{BASELINE_MEMORY, LIVE_MEMORY};
 
-#[global_allocator]
-static ALLOC: CountingAllocator = CountingAllocator;
-
 thread_local! {
     static IN_SANDBOX: Cell<bool> = const { Cell::new(false) };
 }
 
-struct CountingAllocator;
+pub struct CountingAllocator<A: GlobalAlloc = System>(pub A);
 
 fn in_sandbox() -> bool {
     IN_SANDBOX.try_with(Cell::get).unwrap_or(false)
@@ -61,22 +59,22 @@ fn refund(size: usize) {
     }
 }
 
-// SAFETY: every method forwards to `System` unchanged; the accounting on
-// the side touches no pointers.
-unsafe impl GlobalAlloc for CountingAllocator {
+// SAFETY: every method forwards to the inner allocator unchanged; the
+// accounting on the side touches no pointers.
+unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAllocator<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         charge(layout.size());
-        unsafe { System.alloc(layout) }
+        unsafe { self.0.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         charge(layout.size());
-        unsafe { System.alloc_zeroed(layout) }
+        unsafe { self.0.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         refund(layout.size());
-        unsafe { System.dealloc(ptr, layout) }
+        unsafe { self.0.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
@@ -85,7 +83,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
         } else {
             refund(layout.size() - new_size);
         }
-        unsafe { System.realloc(ptr, layout, new_size) }
+        unsafe { self.0.realloc(ptr, layout, new_size) }
     }
 }
 

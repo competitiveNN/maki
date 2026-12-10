@@ -16,6 +16,11 @@ use clap::Parser;
 
 use cli::Cli;
 
+// CountingAllocator wraps mimalloc to feed monty's max_memory counters.
+#[global_allocator]
+static GLOBAL: maki_interpreter::CountingAllocator<mimalloc::MiMalloc> =
+    maki_interpreter::CountingAllocator(mimalloc::MiMalloc);
+
 /// How long a final telemetry export may take before maki stops waiting.
 const TELEMETRY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// What Rust's own panic path exits with.

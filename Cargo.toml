@@ -23,6 +23,7 @@ maki-config = { workspace = true }
 maki-providers = { workspace = true }
 maki-storage = { workspace = true }
 maki-lua = { workspace = true }
+maki-interpreter = { workspace = true }
 maki-otel = { workspace = true }
 clap = { workspace = true }
 color-eyre = { workspace = true }
@@ -38,6 +39,7 @@ thiserror = { workspace = true }
 uuid = { workspace = true }
 open = { workspace = true }
 unicode-width = { workspace = true }
+mimalloc = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -164,6 +166,7 @@ rustls-platform-verifier = { version = "0.7", default-features = false }
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 libc = "0.2"
+mimalloc = "0.1"
 windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
 nucleo = "0.5"
 nucleo-matcher = "0.3"
