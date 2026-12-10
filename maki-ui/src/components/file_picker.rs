@@ -140,27 +140,38 @@ struct SessionState {
 }
 
 pub struct FilePickerModal {
-    /// Reused across opens to avoid creating/destroying nucleo worker threads.
-    nucleo: Nucleo<String>,
+    /// Built on first open and reused across opens. A picker per session
+    /// tab otherwise keeps nucleo's per-core worker pools (two pools)
+    /// resident for the tab's whole lifetime, opened or not.
+    nucleo: Option<Nucleo<String>>,
     matcher: Matcher,
     /// Per-session state that is reset on each open.
     session: Option<SessionState>,
 }
 
+/// The matcher, built on first use: `open` builds it, and any other
+/// path that sets a session (tests do) gets it here too.
+fn nucleo_of(nucleo: &mut Option<Nucleo<String>>) -> &mut Nucleo<String> {
+    nucleo.get_or_insert_with(|| Nucleo::new(FILE_MATCH_CONFIG, Arc::new(|| {}), Some(2), 1))
+}
+
 impl FilePickerModal {
     pub fn new() -> Self {
-        let notify = Arc::new(|| {});
         Self {
-            nucleo: Nucleo::new(FILE_MATCH_CONFIG, notify, Some(2), 1),
+            nucleo: None,
             matcher: Matcher::new(FILE_MATCH_CONFIG),
             session: None,
         }
     }
 
     pub fn open(&mut self, cwd: &str) {
-        // Restart the nucleo to clear previous items and snapshot,
-        // but keep the worker threads alive.
-        self.nucleo.restart(true);
+        // Build on first open; on later opens restart to clear the
+        // previous items and snapshot, keeping the worker threads.
+        if let Some(nucleo) = &mut self.nucleo {
+            nucleo.restart(true);
+        } else {
+            nucleo_of(&mut self.nucleo);
+        }
         self.matcher = Matcher::new(FILE_MATCH_CONFIG);
 
         let root = Path::new(cwd);
@@ -208,7 +219,7 @@ impl FilePickerModal {
             return;
         };
         s.search.insert_text(text);
-        reparse_pattern(s, &mut self.nucleo);
+        reparse_pattern(s, nucleo_of(&mut self.nucleo));
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> FilePickerModalAction {
@@ -231,7 +242,7 @@ impl FilePickerModal {
             KeyCode::Down => move_selection(s, 1),
             KeyCode::Backspace => {
                 s.search.remove_char();
-                reparse_pattern(s, &mut self.nucleo);
+                reparse_pattern(s, nucleo_of(&mut self.nucleo));
             }
             KeyCode::Left => s.search.move_left(),
             KeyCode::Right => s.search.move_right(),
@@ -239,7 +250,7 @@ impl FilePickerModal {
             KeyCode::End => s.search.move_end(),
             _ if key::DELETE_WORD.matches(key) => {
                 s.search.remove_word_before_cursor();
-                reparse_pattern(s, &mut self.nucleo);
+                reparse_pattern(s, nucleo_of(&mut self.nucleo));
             }
             _ if key::SCROLL_HALF_UP.matches(key) => {
                 move_selection(s, -((s.viewport_height / 2).max(1) as isize))
@@ -252,7 +263,7 @@ impl FilePickerModal {
             _ if super::is_ctrl(&key) => {}
             KeyCode::Char(c) => {
                 s.search.push_char(c);
-                reparse_pattern(s, &mut self.nucleo);
+                reparse_pattern(s, nucleo_of(&mut self.nucleo));
             }
             _ => {}
         }
@@ -282,8 +293,8 @@ impl FilePickerModal {
             return (Dirty::NO, None);
         };
 
-        let walked = pull(s, &mut self.nucleo);
-        let status = self.nucleo.tick(0);
+        let walked = pull(s, nucleo_of(&mut self.nucleo));
+        let status = nucleo_of(&mut self.nucleo).tick(0);
         s.matching = status.running;
         // The title says "scanning…" while walking, so finishing redraws too.
         let mut dirty = Dirty::from(status.changed) | Dirty::from(walked);
@@ -306,7 +317,7 @@ impl FilePickerModal {
         }
 
         if status.changed {
-            refresh_matches(s, &mut self.nucleo, &mut self.matcher);
+            refresh_matches(s, nucleo_of(&mut self.nucleo), &mut self.matcher);
             restore_selection(s);
             clamp_selection(s);
         }

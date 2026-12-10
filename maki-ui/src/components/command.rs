@@ -265,7 +265,9 @@ pub struct CommandPalette {
     lua_reader: LuaCommandReader,
     lua_commands: Vec<LuaCommandInfo>,
     lua_generation: u64,
-    nucleo: Nucleo<CommandItem>,
+    /// Built on first sync (typing `/`); a palette per session tab
+    /// otherwise keeps nucleo's per-core worker pools resident.
+    nucleo: Option<Nucleo<CommandItem>>,
     matcher: Matcher,
     current_arg_count: usize,
     current_bang: bool,
@@ -285,7 +287,6 @@ impl CommandPalette {
         let lua_generation = lua_snap.generation;
         let lua_commands = lua_snap.commands.clone();
 
-        let nucleo = Self::build_nucleo(&custom_commands, &prompts, &lua_commands);
         Self {
             synced_version: None,
             selected: 0,
@@ -298,7 +299,7 @@ impl CommandPalette {
             lua_reader,
             lua_commands,
             lua_generation,
-            nucleo,
+            nucleo: None,
             matcher: Matcher::new(Config::DEFAULT),
             current_arg_count: 0,
             current_bang: false,
@@ -432,13 +433,19 @@ impl CommandPalette {
     fn sync(&mut self, input: &str) {
         let mcp_snap = self.mcp_reader.load();
         let lua_snap = self.lua_reader.load();
-        if mcp_snap.generation != self.mcp_generation || lua_snap.generation != self.lua_generation
+        if self.nucleo.is_none()
+            || mcp_snap.generation != self.mcp_generation
+            || lua_snap.generation != self.lua_generation
         {
             self.mcp_generation = mcp_snap.generation;
             self.mcp_prompts = mcp_snap.prompts.clone();
             self.lua_generation = lua_snap.generation;
             self.lua_commands = lua_snap.commands.clone();
-            self.nucleo = Self::build_nucleo(&self.custom, &self.mcp_prompts, &self.lua_commands);
+            self.nucleo = Some(Self::build_nucleo(
+                &self.custom,
+                &self.mcp_prompts,
+                &self.lua_commands,
+            ));
         }
         let Some(stripped) = sent_text(input).strip_prefix(COMMAND_PREFIX) else {
             self.filtered.clear();
@@ -457,13 +464,17 @@ impl CommandPalette {
         // argument yet and the palette stays on the command Enter would run.
         self.current_arg_count = parts.len().saturating_sub(1);
 
-        self.nucleo.pattern.reparse(
-            0,
-            cmd_word,
-            CaseMatching::Ignore,
-            Normalization::Smart,
-            false,
-        );
+        self.nucleo
+            .as_mut()
+            .expect("sync builds the nucleo")
+            .pattern
+            .reparse(
+                0,
+                cmd_word,
+                CaseMatching::Ignore,
+                Normalization::Smart,
+                false,
+            );
 
         self.tick();
 
@@ -490,7 +501,10 @@ impl CommandPalette {
 
     fn tick(&mut self) {
         loop {
-            let status = self.nucleo.tick(TICK_TIMEOUT_MS);
+            let Some(nucleo) = self.nucleo.as_mut() else {
+                return;
+            };
+            let status = nucleo.tick(TICK_TIMEOUT_MS);
             if status.changed {
                 self.refresh_matches();
             }
@@ -501,7 +515,10 @@ impl CommandPalette {
     }
 
     fn refresh_matches(&mut self) {
-        let snapshot = self.nucleo.snapshot();
+        let Some(nucleo) = self.nucleo.as_ref() else {
+            return;
+        };
+        let snapshot = nucleo.snapshot();
         let pattern = snapshot.pattern();
         let has_pattern = !pattern.column_pattern(0).atoms.is_empty();
 
