@@ -63,6 +63,10 @@ const CANCEL_EVERY: usize = 2048;
 /// walked yet: nothing is published and no ending is left behind, so the
 /// reader that wanted it asks again and gets the walk once a slot frees.
 const MAX_WALKS: usize = 2;
+/// Worker threads per walk. `ignore` otherwise defaults to one per core
+/// (up to 12), so two walks could hold ~24 walk threads between them on a
+/// many-core machine; walks are stat-bound and gain little past a handful.
+const WALK_THREADS: usize = 4;
 const GIT_DIR_GLOB: &str = "!.git";
 const WALKER_CRASHED: &str = "file index walker died before it reached the end of the tree";
 const WALKER_UNSTARTABLE: &str = "file index walker failed to start";
@@ -1038,6 +1042,7 @@ fn walk_once(shared: &Arc<Shared>) -> bool {
         // Depth 0 is the root, which strips to an empty name: a bare
         // separator at the top of every list, selected by default.
         .min_depth(Some(1))
+        .threads(WALK_THREADS)
         .overrides(overrides);
     builder.build_parallel().run(|| {
         let shared = Arc::clone(shared);
