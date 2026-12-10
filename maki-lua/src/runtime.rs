@@ -2634,6 +2634,9 @@ async fn run_host_hook(lua: &Lua, hook: HostHook) {
             // Nothing can pick from this session's plan form again.
             clear_session_rows(lua, &end.session.to_string());
             clear_session_hints(lua, end.session);
+            // Turn-end GC never runs for an idle/deleted session; collect now
+            // that handlers ran and session-owned state was torn down.
+            collect_turn_garbage(lua);
             if let Some((_, reply)) = end.wait {
                 let _ = reply.send(());
             }
