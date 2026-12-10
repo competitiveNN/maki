@@ -23,6 +23,7 @@ maki-config = { workspace = true }
 maki-providers = { workspace = true }
 maki-storage = { workspace = true }
 maki-lua = { workspace = true }
+maki-interpreter = { workspace = true }
 maki-otel = { workspace = true }
 clap = { workspace = true }
 color-eyre = { workspace = true }

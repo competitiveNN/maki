@@ -16,9 +16,10 @@ use clap::Parser;
 
 use cli::Cli;
 
-// Use mimalloc as the global allocator.
+// CountingAllocator wraps mimalloc to feed monty's max_memory counters.
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: maki_interpreter::CountingAllocator<mimalloc::MiMalloc> =
+    maki_interpreter::CountingAllocator(mimalloc::MiMalloc);
 
 /// How long a final telemetry export may take before maki stops waiting.
 const TELEMETRY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
