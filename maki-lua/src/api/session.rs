@@ -342,30 +342,212 @@ async fn session_export(
 /// The serde shape, nulls as `maki.NIL`. An image block is built around a
 /// handle on its payload, which is never copied, not even into JSON.
 pub(crate) fn message_table(lua: &Lua, message: &Message) -> LuaResult<Value> {
-    let envelope = message.with_content(Vec::new());
-    let json = serde_json::to_value(&envelope).map_err(mlua::Error::external)?;
-    let table = lua.unpack::<Table>(json_to_lua_exact(lua, &json)?)?;
+    let facts = message.facts_update();
+    let len = 2
+        + usize::from(message.display_text.is_some())
+        + usize::from(message.kind != maki_providers::MessageKind::Turn)
+        + usize::from(facts.is_some())
+        + usize::from(!message.receipts.is_empty())
+        + usize::from(message.answers.is_some())
+        + usize::from(message.markdown)
+        + usize::from(message.created_at.is_some());
+    let table = lua.create_table_with_capacity(0, len + 1)?;
+    table.set("role", <&'static str>::from(&message.role))?;
+
     let content = lua.create_table_with_capacity(message.content.len(), 0)?;
     for (index, block) in message.content.iter().enumerate() {
         content.raw_set(index + 1, block_table(lua, block)?)?;
     }
     content.set_metatable(Some(lua.array_metatable()))?;
     table.set(CONTENT_KEY, content)?;
+
+    if let Some(display_text) = &message.display_text {
+        table.set("display_text", display_text.as_str())?;
+    }
+    if message.kind != maki_providers::MessageKind::Turn {
+        table.set("kind", <&'static str>::from(&message.kind))?;
+    }
+    if let Some(facts) = facts {
+        table.set("facts", facts_table(lua, facts)?)?;
+    }
+    if !message.receipts.is_empty() {
+        let receipts = lua.create_table_with_capacity(message.receipts.len(), 0)?;
+        for (index, receipt) in message.receipts.iter().enumerate() {
+            receipts.raw_set(index + 1, receipt.as_str())?;
+        }
+        receipts.set_metatable(Some(lua.array_metatable()))?;
+        table.set("receipts", receipts)?;
+    }
+    match &message.answers {
+        Some(maki_providers::TaskAnswer::Settles(settled)) => {
+            table.set("settles", task_settled_table(lua, settled)?)?;
+        }
+        Some(maki_providers::TaskAnswer::Part(settled)) => {
+            table.set("partial", task_settled_table(lua, settled)?)?;
+        }
+        None => {}
+    }
+    if message.markdown {
+        table.set("markdown", true)?;
+    }
+    if let Some(created_at) = message.created_at {
+        // epoch ms fits signed 53-bit integer range used by JS/Lua tooling;
+        // represent as integer when possible.
+        table.set("created_at", created_at as i64)?;
+    }
     Ok(Value::Table(table))
 }
 
-fn block_table(lua: &Lua, block: &ContentBlock) -> LuaResult<Value> {
-    let ContentBlock::Image { source } = block else {
-        let json = serde_json::to_value(block).map_err(mlua::Error::external)?;
-        return json_to_lua_exact(lua, &json);
-    };
+/// The serde `snake_case` name of a task end.
+fn task_end(end: maki_providers::TaskEnd) -> &'static str {
+    match end {
+        maki_providers::TaskEnd::Finished => "finished",
+        maki_providers::TaskEnd::Failed => "failed",
+        maki_providers::TaskEnd::Cancelled => "cancelled",
+        maki_providers::TaskEnd::Lost => "lost",
+    }
+}
+
+fn task_settled_table(lua: &Lua, settled: &maki_providers::TaskSettled) -> LuaResult<Table> {
     let table = lua.create_table_with_capacity(0, 2)?;
-    table.set(TYPE_KEY, BLOCK_IMAGE)?;
-    table.set(
-        SOURCE_KEY,
-        lua.create_userdata(LuaImage::from_source(source.clone()))?,
-    )?;
-    Ok(Value::Table(table))
+    table.set("task", settled.task.as_str())?;
+    table.set("end", task_end(settled.end))?;
+    Ok(table)
+}
+
+fn facts_table(lua: &Lua, facts: &maki_storage::frame::FactsUpdate) -> LuaResult<Table> {
+    let mut len = 0usize;
+    len += usize::from(facts.date.is_some());
+    len += usize::from(facts.model.is_some());
+    len += usize::from(facts.cwd.is_some());
+    len += usize::from(facts.instructions.is_some());
+    len += usize::from(facts.plan.is_some());
+    len += usize::from(!facts.hints.is_empty());
+    let table = lua.create_table_with_capacity(0, len)?;
+    if let Some(date) = &facts.date {
+        table.set("date", date.as_str())?;
+    }
+    if let Some(model) = &facts.model {
+        table.set("model", model.as_str())?;
+    }
+    if let Some(cwd) = &facts.cwd {
+        table.set("cwd", cwd.as_str())?;
+    }
+    if let Some(instructions) = &facts.instructions {
+        table.set("instructions", instructions.as_str())?;
+    }
+    if let Some(plan) = &facts.plan {
+        table.set("plan", plan_change_value(lua, plan)?)?;
+    }
+    if !facts.hints.is_empty() {
+        let hints = lua.create_table_with_capacity(0, facts.hints.len())?;
+        for (key, content) in &facts.hints {
+            match content {
+                Some(content) => hints.set(key.as_str(), content.as_str())?,
+                None => hints.set(key.as_str(), Value::NULL)?,
+            }
+        }
+        table.set("hints", hints)?;
+    }
+    Ok(table)
+}
+
+fn plan_change_value(lua: &Lua, plan: &maki_storage::frame::PlanChange) -> LuaResult<Value> {
+    match plan {
+        maki_storage::frame::PlanChange::Entered(path) => {
+            let table = lua.create_table_with_capacity(0, 1)?;
+            table.set("entered", path.to_string_lossy().as_ref())?;
+            Ok(Value::Table(table))
+        }
+        maki_storage::frame::PlanChange::Ended => Ok(Value::String(lua.create_string("ended")?)),
+    }
+}
+
+fn block_table(lua: &Lua, block: &ContentBlock) -> LuaResult<Value> {
+    match block {
+        ContentBlock::Text { text } => {
+            let table = lua.create_table_with_capacity(0, 2)?;
+            table.set(TYPE_KEY, "text")?;
+            table.set("text", text.as_str())?;
+            Ok(Value::Table(table))
+        }
+        ContentBlock::Thinking {
+            thinking,
+            signature,
+            reasoning_id,
+        } => {
+            let len = 2 + usize::from(signature.is_some()) + usize::from(reasoning_id.is_some());
+            let table = lua.create_table_with_capacity(0, len)?;
+            table.set(TYPE_KEY, "thinking")?;
+            table.set("thinking", thinking.as_str())?;
+            if let Some(signature) = signature {
+                table.set("signature", signature.as_str())?;
+            }
+            if let Some(reasoning_id) = reasoning_id {
+                table.set("reasoning_id", reasoning_id.as_str())?;
+            }
+            Ok(Value::Table(table))
+        }
+        ContentBlock::RedactedThinking { data } => {
+            let table = lua.create_table_with_capacity(0, 2)?;
+            table.set(TYPE_KEY, "redacted_thinking")?;
+            table.set("data", data.as_str())?;
+            Ok(Value::Table(table))
+        }
+        ContentBlock::ToolUse {
+            id,
+            name,
+            input,
+            thought_signature,
+            ..
+        } => {
+            // `input_error` is #[serde(skip)] and never leaves memory.
+            let len = 4 + usize::from(thought_signature.is_some());
+            let table = lua.create_table_with_capacity(0, len)?;
+            table.set(TYPE_KEY, "tool_use")?;
+            table.set("id", id.as_str())?;
+            table.set("name", name.as_str())?;
+            table.set("input", json_to_lua_exact(lua, input)?)?;
+            if let Some(thought_signature) = thought_signature {
+                table.set("thought_signature", thought_signature.as_str())?;
+            }
+            Ok(Value::Table(table))
+        }
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+            loaded_tools,
+        } => {
+            let len = 3 + usize::from(*is_error) + usize::from(!loaded_tools.is_empty());
+            let table = lua.create_table_with_capacity(0, len)?;
+            table.set(TYPE_KEY, "tool_result")?;
+            table.set("tool_use_id", tool_use_id.as_str())?;
+            table.set("content", content.as_str())?;
+            if *is_error {
+                table.set("is_error", true)?;
+            }
+            if !loaded_tools.is_empty() {
+                let tools = lua.create_table_with_capacity(loaded_tools.len(), 0)?;
+                for (index, name) in loaded_tools.iter().enumerate() {
+                    tools.raw_set(index + 1, name.as_str())?;
+                }
+                tools.set_metatable(Some(lua.array_metatable()))?;
+                table.set("loaded_tools", tools)?;
+            }
+            Ok(Value::Table(table))
+        }
+        ContentBlock::Image { source } => {
+            let table = lua.create_table_with_capacity(0, 2)?;
+            table.set(TYPE_KEY, BLOCK_IMAGE)?;
+            table.set(
+                SOURCE_KEY,
+                lua.create_userdata(LuaImage::from_source(source.clone()))?,
+            )?;
+            Ok(Value::Table(table))
+        }
+        ContentBlock::Unknown(raw) => json_to_lua_exact(lua, raw),
+    }
 }
 
 /// Tagged as an array, so an empty history still encodes as `[]`.
@@ -1352,6 +1534,7 @@ lua_table! {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::io::Cursor;
     use std::sync::Arc;
 
@@ -1363,8 +1546,10 @@ mod tests {
         publish_live_session,
     };
     use maki_agent::session::{NOTHING_TO_STORE, SessionHeader};
-    use maki_providers::{ImageMediaType, ImageSource, MessageKind, Role};
-    use maki_storage::frame::{FactsUpdate, PromptFacts, StoredFrame};
+    use maki_providers::{
+        ImageMediaType, ImageSource, MessageKind, Role, TaskAnswer, TaskEnd, TaskSettled,
+    };
+    use maki_storage::frame::{FactsUpdate, PlanChange, PromptFacts, StoredFrame};
     use maki_storage::sessions::{SessionClaim, StoredMode, StoredSubagent, StoredThinking};
     use tempfile::TempDir;
     use tokio::sync::mpsc::UnboundedSender;
@@ -2341,6 +2526,109 @@ mod tests {
             json_of(&lua, Value::Table(msgs)),
             serde_json::to_value(&history).unwrap()
         );
+    }
+
+    /// Direct table building replaces the serde round trip, so parity is
+    /// proven per message field and per block variant: every optional set
+    /// and unset, receipts, settles/partial, markdown, created_at, the
+    /// facts of a context update with plan and hints (a null hint
+    /// included), and the `#[serde(skip)]` input_error kept out.
+    #[tokio::test]
+    async fn every_message_field_and_block_variant_is_the_serde_shape() {
+        let id = MakiId::generate();
+        let history = vec![
+            Message {
+                kind: MessageKind::Observation,
+                display_text: Some(String::new()),
+                receipts: vec![TOOL_ID.into()],
+                answers: Some(TaskAnswer::Part(TaskSettled {
+                    task: TOOL_ID.into(),
+                    end: TaskEnd::Cancelled,
+                })),
+                markdown: true,
+                created_at: Some(1_732_000_000_000),
+                content: vec![
+                    ContentBlock::Text { text: TEXT.into() },
+                    ContentBlock::Thinking {
+                        thinking: THOUGHT.into(),
+                        signature: Some(SIGNATURE.into()),
+                        reasoning_id: Some("reasoning".into()),
+                    },
+                    ContentBlock::Thinking {
+                        thinking: THOUGHT.into(),
+                        signature: None,
+                        reasoning_id: None,
+                    },
+                    ContentBlock::RedactedThinking {
+                        data: SIGNATURE.into(),
+                    },
+                    ContentBlock::ToolUse {
+                        id: TOOL_ID.into(),
+                        name: TOOL_NAME.into(),
+                        input: json!({ "path": TOOL_PATH, "offset": null, "files": [] }),
+                        thought_signature: None,
+                        input_error: None,
+                    },
+                    ContentBlock::ToolUse {
+                        id: TOOL_ID_2.into(),
+                        name: TOOL_NAME.into(),
+                        input: json!({}),
+                        thought_signature: Some(SIGNATURE.into()),
+                        input_error: Some("bad json".into()),
+                    },
+                    ContentBlock::ToolResult {
+                        tool_use_id: TOOL_ID.into(),
+                        content: TOOL_OUTPUT.into(),
+                        is_error: true,
+                        loaded_tools: vec![],
+                    },
+                    ContentBlock::ToolResult {
+                        tool_use_id: TOOL_ID.into(),
+                        content: TOOL_OUTPUT.into(),
+                        is_error: false,
+                        loaded_tools: vec![TOOL_NAME.into()],
+                    },
+                    image(),
+                    ContentBlock::Unknown(json!({ "type": "audio", "id": null })),
+                ],
+                ..Default::default()
+            },
+            assistant(vec![ContentBlock::Thinking {
+                thinking: THOUGHT.into(),
+                signature: None,
+                reasoning_id: None,
+            }]),
+            Message {
+                role: Role::Assistant,
+                kind: MessageKind::ContextUpdate(Arc::new(FactsUpdate {
+                    date: Some("2025-01-01".into()),
+                    model: Some(MODEL.into()),
+                    cwd: Some(FACTS_CWD.into()),
+                    instructions: Some("do this".into()),
+                    plan: Some(PlanChange::Ended),
+                    hints: BTreeMap::from([
+                        ("maki/hint".to_owned(), Some("hint text".into())),
+                        ("maki/gone".to_owned(), None),
+                    ]),
+                })),
+                answers: Some(TaskAnswer::Settles(TaskSettled {
+                    task: TOOL_ID.into(),
+                    end: TaskEnd::Lost,
+                })),
+                content: vec![],
+                ..Default::default()
+            },
+        ];
+        let _live = live(id, history.clone());
+        let (lua, _dir) = headless();
+
+        let msgs: Value = eval(
+            &lua,
+            &format!("return session.messages({{ session = '{id}' }})"),
+        )
+        .await;
+
+        assert_eq!(json_of(&lua, msgs), serde_json::to_value(&history).unwrap());
     }
 
     #[tokio::test]
