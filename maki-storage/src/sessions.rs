@@ -2062,6 +2062,10 @@ where
         &self.tool_outputs
     }
 
+    pub fn tool_outputs_mut(&mut self) -> &mut HashMap<String, Arc<T>> {
+        &mut self.tool_outputs
+    }
+
     pub fn frame(&self) -> Option<&Arc<StoredFrame>> {
         self.frame.as_ref()
     }

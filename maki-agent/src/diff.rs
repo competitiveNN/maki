@@ -96,6 +96,71 @@ pub fn unified_text(before: &str, after: &str, summary: &str, display_path: &str
     out
 }
 
+/// Bound on the snapshot pair kept for one diff (see [`excerpt_snapshots`]).
+pub const MAX_SNAPSHOT_BYTES: usize = 8 * 1024;
+
+/// Rebuild a `(before, after)` pair from its hunks alone: context and
+/// removed lines for `before`, context and added lines for `after`.
+/// Rendering derives only from hunks, so the excerpt renders the same
+/// diff at a fraction of the bytes (the Lua restore path renders from
+/// tool input and never needed the snapshots). Absolute line numbers
+/// in the Rust fallback shift to excerpt offsets; acceptable there.
+pub fn excerpt_snapshots(before: &str, after: &str, cap: usize) -> (String, String) {
+    let hunks = compute_hunks(before, after);
+    let mut b = String::new();
+    let mut a = String::new();
+    for hunk in &hunks {
+        for line in &hunk.lines {
+            match line {
+                DiffLine::Unchanged(t) => {
+                    b.push_str(t);
+                    b.push('\n');
+                    a.push_str(t);
+                    a.push('\n');
+                }
+                DiffLine::Removed(spans) => {
+                    for s in spans {
+                        b.push_str(&s.text);
+                    }
+                    b.push('\n');
+                }
+                DiffLine::Added(spans) => {
+                    for s in spans {
+                        a.push_str(&s.text);
+                    }
+                    a.push('\n');
+                }
+            }
+        }
+    }
+    truncate_pair(&mut b, &mut a, cap);
+    (b, a)
+}
+
+/// Cut each side at a line boundary so the pair fits `cap` combined.
+/// Keeps the head of both sides equally; an over-cap single line is
+/// cut mid-line (the excerpt is display-only).
+fn truncate_pair(before: &mut String, after: &mut String, cap: usize) {
+    let total = before.len() + after.len();
+    if total <= cap {
+        return;
+    }
+    let keep_each = cap / 2;
+    for side in [before, after] {
+        if side.len() <= keep_each {
+            continue;
+        }
+        let mut cut = keep_each;
+        while cut > 0 && !side.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if let Some(nl) = side[..cut].rfind('\n') {
+            cut = nl + 1;
+        }
+        side.truncate(cut);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,5 +218,34 @@ mod tests {
         assert!(text.contains("  keep"));
         assert!(text.contains("- old"));
         assert!(text.contains("+ new"));
+    }
+
+    #[test]
+    fn excerpt_keeps_changed_lines_and_drops_unchanged_mass() {
+        let before: Vec<String> = (0..20_000).map(|i| format!("line {i} filler")).collect();
+        let mut after = before.clone();
+        after[10_000] = "CHANGED".into();
+        let (b, a) = excerpt_snapshots(&before.join("\n"), &after.join("\n"), MAX_SNAPSHOT_BYTES);
+        assert!(b.len() + a.len() <= MAX_SNAPSHOT_BYTES);
+        assert!(b.contains("line 9999 filler") && b.contains("line 10000 filler"));
+        assert!(a.contains("line 9999 filler") && a.contains("CHANGED"));
+        assert!(!b.contains("line 19999 filler"));
+        let hunks = compute_hunks(&b, &a);
+        assert_eq!(hunks.len(), 1);
+    }
+
+    #[test]
+    fn excerpt_of_identical_snapshots_is_empty() {
+        let big = "x\n".repeat(10_000);
+        let (b, a) = excerpt_snapshots(&big, &big, MAX_SNAPSHOT_BYTES);
+        assert!(b.is_empty() && a.is_empty());
+    }
+
+    #[test]
+    fn excerpt_truncates_a_giant_change_to_the_cap() {
+        let before = "old\n".repeat(5_000);
+        let after = "new\n".repeat(5_000);
+        let (b, a) = excerpt_snapshots(&before, &after, MAX_SNAPSHOT_BYTES);
+        assert!(b.len() + a.len() <= MAX_SNAPSHOT_BYTES + 16);
     }
 }

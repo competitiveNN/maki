@@ -347,6 +347,29 @@ impl ToolOutput {
         }
     }
 
+    /// Shrink an oversized diff snapshot pair to its changed-region
+    /// excerpt, in place. Returns whether anything was pruned.
+    /// Snapshots are the session file's mass (full file before+after
+    /// per edit); the excerpt renders the same diff. Applied at
+    /// creation and on load — never to a value a caller still renders
+    /// live from the undiffed pair beyond the excerpt's own lines.
+    pub fn prune_diff_snapshots(&mut self) -> bool {
+        let Self::Diff { before, after, .. } = self else {
+            return false;
+        };
+        if before.len() + after.len() <= crate::diff::MAX_SNAPSHOT_BYTES {
+            return false;
+        }
+        let (b, a) = crate::diff::excerpt_snapshots(
+            before,
+            after,
+            crate::diff::MAX_SNAPSHOT_BYTES,
+        );
+        *before = b;
+        *after = a;
+        true
+    }
+
     pub fn structured_display_text(&self) -> Option<String> {
         match self {
             Self::Diff { .. }
@@ -1637,6 +1660,44 @@ mod tests {
         assert!(display.contains("- old"));
         assert!(display.contains("+ new"));
         assert_eq!(output.as_text(), "Updated value");
+    }
+
+    #[test]
+    fn prune_diff_snapshots_shrinks_large_and_leaves_small() {
+        let mut small = ToolOutput::Diff {
+            path: "a.rs".into(),
+            before: "keep\nold\n".into(),
+            after: "keep\nnew\n".into(),
+            summary: "edited a".into(),
+        };
+        assert!(!small.prune_diff_snapshots());
+        let ToolOutput::Diff { before, after, .. } = &small else {
+            panic!("variant changed")
+        };
+        assert_eq!(before, "keep\nold\n");
+        assert_eq!(after, "keep\nnew\n");
+
+        let big_before: Vec<String> = (0..5000).map(|i| format!("filler {i}")).collect();
+        let mut big_after = big_before.clone();
+        big_after[2500] = "CHANGED".into();
+        let mut big = ToolOutput::Diff {
+            path: "big.rs".into(),
+            before: big_before.join("\n"),
+            after: big_after.join("\n"),
+            summary: "edited big".into(),
+        };
+        assert!(big.prune_diff_snapshots());
+        let ToolOutput::Diff {
+            before, after, summary, ..
+        } = &big
+        else {
+            panic!("variant changed")
+        };
+        assert!(before.len() + after.len() <= crate::diff::MAX_SNAPSHOT_BYTES);
+        assert!(after.contains("CHANGED") && !before.contains("CHANGED"));
+        assert_eq!(summary, "edited big");
+        assert_eq!(big.as_text(), "edited big");
+        assert!(!big.prune_diff_snapshots(), "pruning is idempotent");
     }
 
     #[test]
