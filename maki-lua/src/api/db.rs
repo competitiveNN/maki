@@ -1,13 +1,11 @@
-use std::sync::{Arc, Mutex};
-
 use crate::plugin_permissions::PluginPermissions;
 use maki_lua_macro::{lua_fn, lua_table};
 use maki_storage::StorageError;
-use maki_storage::sqlite::Database;
+use maki_storage::sqlite::DatabasePool;
 use mlua::{Lua, Result as LuaResult, Table, Value};
 
 #[derive(Clone)]
-struct DbHandle(Arc<Mutex<Database>>);
+struct DbHandle(DatabasePool);
 
 impl mlua::UserData for DbHandle {
     fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
@@ -15,13 +13,12 @@ impl mlua::UserData for DbHandle {
             "execute",
             |lua, this, (sql, params): (String, Option<Table>)| {
                 let values = table_to_values(lua, params.as_ref())?;
-                let guard = this
-                    .0
-                    .lock()
-                    .map_err(|e| mlua::Error::runtime(e.to_string()))?;
                 let params_ref: Vec<&dyn rusqlite::ToSql> =
                     values.iter().map(|b| b.as_ref()).collect();
-                let n = guard.execute(&sql, &params_ref).map_err(storage_err)?;
+                let n = this
+                    .0
+                    .with_conn(|db| db.execute(&sql, &params_ref))
+                    .map_err(storage_err)?;
                 Ok(n)
             },
         );
@@ -30,27 +27,35 @@ impl mlua::UserData for DbHandle {
             "query",
             |lua, this, (sql, params): (String, Option<Table>)| {
                 let values = table_to_values(lua, params.as_ref())?;
-                let mut guard = this
-                    .0
-                    .lock()
-                    .map_err(|e| mlua::Error::runtime(e.to_string()))?;
                 let params_ref: Vec<&dyn rusqlite::ToSql> =
                     values.iter().map(|b| b.as_ref()).collect();
-                let mut stmt = guard.connection_mut().prepare(&sql).map_err(rusqlite_err)?;
-                let rows = stmt
-                    .query_map(&params_ref[..], |row| {
-                        let ncols = row.as_ref().column_count();
-                        let mut out = Vec::with_capacity(ncols);
-                        for i in 0..ncols {
-                            let v: rusqlite::types::Value = row.get(i)?;
-                            out.push(v);
+                // Collect rows under the pool lock, then build Lua values
+                // after it: create_string can fail, and the lock must not
+                // be held across a Lua allocation that could re-enter.
+                let rows: Vec<Vec<rusqlite::types::Value>> = this
+                    .0
+                    .with_conn(|db| {
+                        let mut stmt = db.connection_mut().prepare(&sql)?;
+                        let rows = stmt
+                            .query_map(&params_ref[..], |row| {
+                                let ncols = row.as_ref().column_count();
+                                let mut out = Vec::with_capacity(ncols);
+                                for i in 0..ncols {
+                                    let v: rusqlite::types::Value = row.get(i)?;
+                                    out.push(v);
+                                }
+                                Ok(out)
+                            })
+                            .map_err(StorageError::Sqlite)?;
+                        let mut collected = Vec::new();
+                        for row in rows {
+                            collected.push(row.map_err(StorageError::Sqlite)?);
                         }
-                        Ok(out)
+                        Ok(collected)
                     })
-                    .map_err(rusqlite_err)?;
+                    .map_err(storage_err)?;
                 let result = lua.create_table()?;
-                for (idx, row) in rows.enumerate() {
-                    let row = row.map_err(rusqlite_err)?;
+                for (idx, row) in rows.into_iter().enumerate() {
                     let t = lua.create_table()?;
                     for (i, v) in row.into_iter().enumerate() {
                         t.set(i + 1, rusqlite_to_lua(lua, v)?)?;
@@ -61,19 +66,15 @@ impl mlua::UserData for DbHandle {
             },
         );
 
-        methods.add_method("close", |_lua, this, ()| {
-            // Dropping the handle closes when last ref gone; explicit close is a no-op marker.
-            drop(this.0.lock());
+        methods.add_method("close", |_lua, _this, ()| {
+            // The connection is pooled and shared; closing is a no-op
+            // marker. The pool evicts it when idle or over capacity.
             Ok(())
         });
     }
 }
 
 fn storage_err(e: StorageError) -> mlua::Error {
-    mlua::Error::runtime(e.to_string())
-}
-
-fn rusqlite_err(e: rusqlite::Error) -> mlua::Error {
     mlua::Error::runtime(e.to_string())
 }
 
@@ -117,8 +118,10 @@ fn rusqlite_to_lua(lua: &Lua, v: rusqlite::types::Value) -> LuaResult<Value> {
 #[lua_fn(guard = FsRead)]
 fn open(lua: &Lua, path: String) -> LuaResult<Value> {
     // permission for write is checked by caller having FsWrite ideally; keep simple
-    let db = Database::open(std::path::Path::new(&path)).map_err(storage_err)?;
-    let handle = DbHandle(Arc::new(Mutex::new(db)));
+    // Pooled: every open of the same path shares one connection, capped
+    // at MAX_POOLS registry-wide with idle eviction (sqlite::get_pool).
+    let pool = maki_storage::sqlite::get_pool(std::path::Path::new(&path)).map_err(storage_err)?;
+    let handle = DbHandle(pool);
     Ok(Value::UserData(lua.create_userdata(handle)?))
 }
 
