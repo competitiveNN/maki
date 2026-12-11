@@ -19,6 +19,7 @@ export type Opts = {
   max_lines: number?,
   keep: ("head" | "tail")?,
   max_expand_lines: number?,
+  retain_lines: number?,
   max_line_bytes: number?,
   width: number?,
 }
@@ -31,6 +32,7 @@ type Fields = {
   max: number,
   keep: "head" | "tail",
   max_expand_lines: number,
+  retain_lines: number,
   max_line_bytes: number?,
   header: { Line },
   ring: { Line },
@@ -137,8 +139,9 @@ end
 
 -- opts: max_lines (default 80) shown while collapsed, keep "head"|"tail"
 -- (default "tail"), max_expand_lines (default 2000) kept for expansion,
--- max_line_bytes (optional) per-line byte cap. Lines are stored already cut,
--- so a run of huge lines costs no more than short ones while kept for expansion.
+-- retain_lines (default 200) kept after finish, max_line_bytes (optional)
+-- per-line byte cap. Lines are stored already cut, so a run of huge lines
+-- costs no more than short ones while kept for expansion.
 -- With max_lines 0 only the set_header lines show until a click expands the
 -- view. The UI puts the line count in the tool header, so the row still says
 -- how much is hidden.
@@ -148,6 +151,7 @@ function ToolView.new(buf: Buf, opts: Opts?): ToolView
     max = (opts and opts.max_lines) or 80,
     keep = (opts and opts.keep) or "tail",
     max_expand_lines = (opts and opts.max_expand_lines) or 2000,
+    retain_lines = (opts and opts.retain_lines) or 200,
     max_line_bytes = opts and opts.max_line_bytes,
     header = {},
     ring = {},
@@ -177,6 +181,30 @@ function ToolView.clear(self: ToolView)
   self:flush()
 end
 
+-- Ring bookkeeping shared by append and the finish-time shrink. All_idx is
+-- the line's index in all_lines, nil once the expansion cap drops it.
+-- Returns false when the caller should skip its flush (head keep, collapsed).
+function ToolView.ring_append(self: ToolView, line: Line, all_idx: number?): boolean
+  if self.ring_count < self.max then
+    self.ring_count = self.ring_count + 1
+    self.ring[self.ring_count] = line
+    if all_idx then
+      self.ring_map[self.ring_count] = all_idx
+    end
+    return true
+  elseif self.keep == "head" or self.max == 0 then
+    self.skipped = self.skipped + 1
+    return self.expanded
+  end
+  self.ring[self.ring_start] = line
+  if all_idx then
+    self.ring_map[self.ring_start] = all_idx
+  end
+  self.ring_start = (self.ring_start % self.max) + 1
+  self.skipped = self.skipped + 1
+  return true
+end
+
 function ToolView.append(self: ToolView, line: Line)
   line = truncate_line(line, self.max_line_bytes)
   local all_idx
@@ -186,25 +214,8 @@ function ToolView.append(self: ToolView, line: Line)
   else
     self.all_skipped = self.all_skipped + 1
   end
-
-  if self.ring_count < self.max then
-    self.ring_count = self.ring_count + 1
-    self.ring[self.ring_count] = line
-    if all_idx then
-      self.ring_map[self.ring_count] = all_idx
-    end
-  elseif self.keep == "head" or self.max == 0 then
-    self.skipped = self.skipped + 1
-    if not self.expanded then
-      return
-    end
-  else
-    self.ring[self.ring_start] = line
-    if all_idx then
-      self.ring_map[self.ring_start] = all_idx
-    end
-    self.ring_start = (self.ring_start % self.max) + 1
-    self.skipped = self.skipped + 1
+  if not self:ring_append(line, all_idx) then
+    return
   end
   self:flush()
 end
@@ -315,6 +326,10 @@ function ToolView.flush(self: ToolView)
 end
 
 function ToolView.update_line(self: ToolView, all_idx: number, line: Line)
+  -- Dropped by the finish-time shrink: the line is gone, don't resurrect it.
+  if all_idx > #self.all_lines then
+    return
+  end
   line = truncate_line(line, self.max_line_bytes)
   self.all_lines[all_idx] = line
   for ri = 1, self.ring_count do
@@ -325,8 +340,39 @@ function ToolView.update_line(self: ToolView, all_idx: number, line: Line)
   end
 end
 
+-- After a call finishes, keep only retain_lines of all_lines: a finished
+-- call is rarely expanded, and 2000 lines pinned per call add up over a
+-- session. Expansion past the shrink point shows what remains. Rebuilds the
+-- ring from the retained lines so ring_map has no holes.
+function ToolView.shrink(self: ToolView)
+  -- An expanded view is what the user asked for: keep all of it.
+  if self.expanded then
+    return
+  end
+  local n = #self.all_lines
+  if n <= self.retain_lines then
+    return
+  end
+  local start = self.keep == "head" and 1 or (n - self.retain_lines + 1)
+  local retained = {}
+  for i = 1, self.retain_lines do
+    retained[i] = self.all_lines[start + i - 1]
+  end
+  self.all_lines = retained
+  self.all_skipped = self.all_skipped + (n - self.retain_lines)
+  self.ring = {}
+  self.ring_start = 1
+  self.ring_count = 0
+  self.skipped = 0
+  self.ring_map = {}
+  for idx, line in ipairs(retained) do
+    self:ring_append(line, idx)
+  end
+end
+
 -- Call once after the last append so the collapsed notice renders.
 function ToolView.finish(self: ToolView)
+  self:shrink()
   if (self.keep == "head" or self.max == 0) and self.skipped > 0 then
     self:flush()
   end
