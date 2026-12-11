@@ -76,6 +76,10 @@ pub fn prune_duplicate_tool_outputs(session: &mut StoredSession) {
 /// session calls this; one-shot export reads deliberately do not, since
 /// an export is a faithful transcript.
 pub fn prune_diff_outputs(session: &mut StoredSession) {
+    // Duplicates before caps: capping first rewrites the text, after which it
+    // no longer equals the transcript's ToolResult and the redundant Out
+    // record survives at the cap instead of dropping entirely.
+    prune_duplicate_tool_outputs(session);
     for output in session.tool_outputs_mut().values_mut() {
         // Under-cap outputs keep their allocation: `Arc::make_mut` here would
         // deep-clone shared outputs (the UI writer's session Arc is shared
@@ -87,7 +91,6 @@ pub fn prune_diff_outputs(session: &mut StoredSession) {
         output.prune_diff_snapshots();
         output.prune_oversized_text();
     }
-    prune_duplicate_tool_outputs(session);
 }
 
 /// The one write funnel for a stored session: shrink any full diff
@@ -834,6 +837,31 @@ mod tests {
         assert!(loaded.messages().iter().flat_map(|m| &m.content).any(|b| {
             matches!(b, ContentBlock::ToolResult { content, .. } if content == "plain output")
         }));
+    }
+
+    /// An oversized duplicate must drop entirely, not survive at the cap:
+    /// capping first rewrites the text so it no longer equals the
+    /// transcript's ToolResult, defeating the duplicate prune.
+    #[test]
+    fn prune_drops_oversized_duplicates_before_capping() {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        let big = "d".repeat(crate::types::MAX_STORED_OUTPUT_BYTES * 2);
+        session.push_message(Message {
+            role: Role::User,
+            content: vec![ContentBlock::tool_result("toolu_big", big.clone(), false)],
+            ..Default::default()
+        });
+        session.insert_tool_output(
+            "toolu_big".into(),
+            Arc::new(ToolOutput::Plain(big.into())),
+        );
+
+        prune_diff_outputs(&mut session);
+
+        assert!(
+            !session.tool_outputs().contains_key("toolu_big"),
+            "oversized duplicate survived as a capped copy"
+        );
     }
 
     /// A subagent transcript carries the result text of its own calls too, and
