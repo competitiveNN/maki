@@ -553,7 +553,10 @@ impl BackgroundTasks {
     ) -> Result<ModelStop, String> {
         // Armed before the stop fires, so a call that ignores the stop is
         // abandoned (cancel + the same wait) only after this gives up.
-        let deadline = Instant::now() + wait;
+        // checked_add: a saturating/absurd wait must not panic on overflow.
+        let deadline = Instant::now()
+            .checked_add(wait)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
         let (reply, mut stopped) = self.begin_model_stop(mailbox, id)?;
         let Some(mut reply) = reply else {
             return Ok(stopped);
@@ -634,30 +637,41 @@ impl BackgroundTasks {
         if end.is_some() {
             return Err(WAIT_RACED_END.to_owned());
         }
-        match timeout_at(Instant::now() + wait, reply.changed()).await {
+        match timeout_at(
+            Instant::now()
+                .checked_add(wait)
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600)),
+            reply.changed(),
+        )
+        .await
+        {
             Ok(Ok(())) => match reply.output() {
                 Some(output) => Ok(WaitOutcome::Finished { name, output }),
                 None => Err(WAIT_RACED_END.to_owned()),
             },
             Ok(Err(_)) => Err(WAIT_RACED_END.to_owned()),
-            Err(_) => match reply.output() {
-                // Lost the race to `deliver` by nothing: the output is
-                // ours to return, and the receipt settled quietly.
-                Some(output) => Ok(WaitOutcome::Finished { name, output }),
-                None => {
-                    let end = self
-                        .locked()
-                        .iter()
-                        .find(|e| e.info.id == id)
-                        .and_then(|e| e.mailbox.as_ref())
-                        .and_then(|own| own.queued_end(id));
-                    if end.is_some() {
-                        Err(WAIT_RACED_END.to_owned())
-                    } else {
-                        Ok(WaitOutcome::StillRunning { name })
-                    }
+            Err(_) => {
+                // Re-check the reply under the entries lock: `deliver`
+                // settles untracked once it hands output to a parked
+                // waiter, so a vanished entry with no queued end means
+                // the reply landed in the gap and is published in the
+                // watch — never infer "still running" across that window
+                // or the output is dropped with the withdrew slot.
+                let entries = self.locked();
+                if let Some(output) = reply.output() {
+                    return Ok(WaitOutcome::Finished { name, output });
                 }
-            },
+                let end = entries
+                    .iter()
+                    .find(|e| e.info.id == id)
+                    .and_then(|e| e.mailbox.as_ref())
+                    .and_then(|own| own.queued_end(id));
+                if end.is_some() || !entries.iter().any(|e| e.info.id == id) {
+                    Err(WAIT_RACED_END.to_owned())
+                } else {
+                    Ok(WaitOutcome::StillRunning { name })
+                }
+            }
         }
     }
 
@@ -1394,6 +1408,32 @@ pub(crate) mod tests {
             Err(format!("{NO_RUNNING_TASK} {CALL_ID}; {NONE_RUNNING}"))
         );
         assert!(registry.contains(CALL_ID));
+    }
+
+    #[tokio::test]
+    async fn model_wait_reply_landing_on_the_timeout_deadline_is_not_lost() {
+        let session = MakiId::generate();
+        let (mailbox, _seed) = live(session);
+        let (registry, _token) = registry_with_call(session);
+
+        // Zero timeout races `deliver`: whichever lands first, the reply
+        // must reach the waiter exactly once — never a StillRunning with
+        // the output settled away and no notice queued.
+        let (waited, ()) = tokio::join!(
+            registry.wait_by_model(Some(session), CALL_ID, Duration::ZERO),
+            async { registry.deliver(CALL_ID, done(OUTPUT, false), None) },
+        );
+
+        match waited {
+            Ok(WaitOutcome::Finished { output, .. }) => {
+                assert_eq!(output, OUTPUT);
+                assert!(mailbox.drain().is_empty());
+            }
+            Ok(WaitOutcome::StillRunning { .. }) => {
+                assert_eq!(mailbox.drain().len(), 1);
+            }
+            other => panic!("unexpected wait outcome: {other:?}"),
+        }
     }
 
     #[tokio::test]
