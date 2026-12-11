@@ -355,14 +355,15 @@ impl ToolOutput {
         }
     }
 
-    /// Truncate oversized Plain/Markdown/ReadDir/Batch text to
-    /// [`MAX_STORED_OUTPUT_BYTES`], keeping a short marker. Returns whether
-    /// anything was pruned. Idempotent.
+    /// Truncate oversized text to [`MAX_STORED_OUTPUT_BYTES`], keeping a short
+    /// marker. Returns whether anything was pruned. Idempotent.
     ///
+    /// Covers Plain/Markdown/ReadDir/Batch text and the line vectors of
+    /// ReadCode/WriteCode (whole lines from the front, plus the marker).
     /// The model only ever sees `max_output_bytes` (default 50KB,
     /// `maki-config DEFAULT_MAX_OUTPUT_BYTES`); the stored text is identical
-    /// to what the model saw, plus the marker. Skipped for ReadCode (already
-    /// line-capped) and GrepResult (structured).
+    /// to what the model saw, plus the marker. GrepResult is structured and
+    /// left alone.
     pub fn prune_oversized_text(&mut self) -> bool {
         fn truncate(text: &mut String) -> bool {
             if text.len() <= MAX_STORED_OUTPUT_BYTES {
@@ -376,9 +377,41 @@ impl ToolOutput {
             text.push_str(TRUNCATED_MARKER);
             true
         }
+        fn truncate_lines(lines: &mut Vec<String>) -> bool {
+            // +1 per line for the newline the join puts back.
+            let total: usize = lines.iter().map(|l| l.len() + 1).sum();
+            if total <= MAX_STORED_OUTPUT_BYTES {
+                return false;
+            }
+            let marker = TRUNCATED_MARKER.trim_start_matches('\n');
+            let budget = MAX_STORED_OUTPUT_BYTES - marker.len() - 1;
+            let mut kept = Vec::new();
+            let mut used = 0;
+            for line in lines.drain(..) {
+                if used + line.len() + 1 > budget {
+                    if kept.is_empty() {
+                        // Even the first line alone is too big: cut it. One
+                        // byte of the budget is its own newline.
+                        let mut end = budget.saturating_sub(1);
+                        while !line.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        kept.push(line[..end].to_string());
+                    }
+                    break;
+                }
+                used += line.len() + 1;
+                kept.push(line);
+            }
+            kept.push(marker.to_string());
+            *lines = kept;
+            true
+        }
         match self {
             Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => truncate(&mut t.text),
             Self::Batch { text } => truncate(text),
+            // total_lines/start_line describe the source file, not what is kept.
+            Self::ReadCode { lines, .. } | Self::WriteCode { lines, .. } => truncate_lines(lines),
             _ => false,
         }
     }
@@ -1768,6 +1801,88 @@ mod tests {
             text: "b".repeat(100_000),
         };
         assert!(batch.prune_oversized_text());
+    }
+
+    fn joined_lines(lines: &[String]) -> usize {
+        lines.iter().map(|l| l.len() + 1).sum()
+    }
+
+    #[test]
+    fn prune_oversized_text_caps_read_code_lines() {
+        let mut small = ToolOutput::ReadCode {
+            path: "a.rs".into(),
+            start_line: 1,
+            lines: vec!["fn a() {}".into(), "fn b() {}".into()],
+            total_lines: 2,
+            instructions: None,
+        };
+        assert!(!small.prune_oversized_text());
+        let ToolOutput::ReadCode { lines, .. } = &small else {
+            panic!("variant changed")
+        };
+        assert_eq!(lines.len(), 2);
+
+        let mut big = ToolOutput::ReadCode {
+            path: "a.rs".into(),
+            start_line: 1,
+            lines: (0..20_000)
+                .map(|i| format!("line {i} {}", "x".repeat(10)))
+                .collect(),
+            total_lines: 20_000,
+            instructions: None,
+        };
+        assert!(big.prune_oversized_text());
+        let ToolOutput::ReadCode {
+            lines, total_lines, ..
+        } = &big
+        else {
+            panic!("variant changed")
+        };
+        assert!(joined_lines(lines) <= MAX_STORED_OUTPUT_BYTES);
+        assert_eq!(lines.last().unwrap(), "[stored output truncated]");
+        assert_eq!(*total_lines, 20_000, "source-file count is untouched");
+        assert!(!big.prune_oversized_text(), "pruning is idempotent");
+
+        // One line over budget on its own still leaves a valid, capped shape.
+        let mut single = ToolOutput::ReadCode {
+            path: "a.rs".into(),
+            start_line: 1,
+            lines: vec!["y".repeat(200_000)],
+            total_lines: 1,
+            instructions: None,
+        };
+        assert!(single.prune_oversized_text());
+        let ToolOutput::ReadCode { lines, .. } = &single else {
+            panic!("variant changed")
+        };
+        assert!(joined_lines(lines) <= MAX_STORED_OUTPUT_BYTES);
+        assert_eq!(lines.last().unwrap(), "[stored output truncated]");
+        assert!(!single.prune_oversized_text(), "pruning is idempotent");
+    }
+
+    #[test]
+    fn prune_oversized_text_caps_write_code_lines() {
+        let mut small = ToolOutput::WriteCode {
+            path: "a.rs".into(),
+            byte_count: 4,
+            lines: vec!["code".into()],
+        };
+        assert!(!small.prune_oversized_text());
+
+        let mut big = ToolOutput::WriteCode {
+            path: "a.rs".into(),
+            byte_count: 1_000_000,
+            lines: (0..20_000)
+                .map(|i| format!("line {i} {}", "w".repeat(10)))
+                .collect(),
+        };
+        assert!(big.prune_oversized_text());
+        let ToolOutput::WriteCode { lines, .. } = &big else {
+            panic!("variant changed")
+        };
+        assert!(joined_lines(lines) <= MAX_STORED_OUTPUT_BYTES);
+        assert_eq!(lines.last().unwrap(), "[stored output truncated]");
+        assert!(!big.prune_oversized_text(), "pruning is idempotent");
     }
 
     #[test]
