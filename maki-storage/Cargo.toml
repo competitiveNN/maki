@@ -25,6 +25,7 @@ test-case = { workspace = true }
 tempfile = { workspace = true }
 rusqlite = { workspace = true }
 serde_json = { workspace = true }
+serial_test = { workspace = true }
 
 [lints]
 workspace = true

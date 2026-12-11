@@ -925,6 +925,7 @@ pub enum LoginPickerAction {
 mod tests {
     use crossterm::event::KeyModifiers;
     use maki_providers::test_support::isolated_home;
+    use serial_test::serial;
     use test_case::test_case;
 
     use super::*;
@@ -1054,6 +1055,7 @@ mod tests {
     /// for a provider rebuild so the model switch does not reuse the cached
     /// one still pointing at the old address.
     #[test]
+    #[serial]
     fn setup_edits_only_the_endpoint_of_an_existing_entry() {
         let (_home, _, mut picker) = endpoint_picker(
             &format!(
@@ -1108,6 +1110,7 @@ mod tests {
     /// keeps the current endpoint instead of swallowing Enter, and the key
     /// step then leaves providers.toml byte-identical.
     #[test]
+    #[serial]
     fn empty_endpoint_field_keeps_the_current_endpoint() {
         let seeded = format!(
             "# keep this comment\n[{SETUP_SLUG}]\nprotocol = \"openai\"\napi_key_env = \"{PRESERVED_ENV}\"\n"
@@ -1135,6 +1138,7 @@ mod tests {
     /// Re-entering the endpoint that is already saved is not a change, so it
     /// must not rewrite providers.toml either.
     #[test]
+    #[serial]
     fn unchanged_endpoint_is_not_written_back() {
         let seeded = format!(
             "# keep this comment\n[{SETUP_SLUG}]\nprotocol = \"openai\"\nbase_url = \"{OLD_URL}\"\n"
@@ -1161,6 +1165,7 @@ mod tests {
     /// No storage credential exists: only the file's `api_key` can satisfy
     /// the check, so the test fails if the fix is reverted.
     #[test]
+    #[serial]
     fn inline_api_key_counts_as_saved_auth() {
         let (_home, _, mut picker) = picker_with_config(&format!(
             "[{SETUP_SLUG}]\nprotocol = \"openai\"\nbase_url = \"{OLD_URL}\"\napi_key = \"inline-secret\"\n"
@@ -1182,6 +1187,7 @@ mod tests {
     /// A hand-written entry with no `api_key_env` falls back to the
     /// documented `<SLUG>_API_KEY` name, so a blank key must be accepted.
     #[test]
+    #[serial]
     fn default_api_key_env_counts_as_saved_auth() {
         let (_home, _, mut picker) =
             picker_with_config(&format!("[{SETUP_SLUG}]\nprotocol = \"openai\"\n"));

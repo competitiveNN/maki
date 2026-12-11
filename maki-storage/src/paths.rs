@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::LazyLock;
 
 use etcetera::base_strategy::BaseStrategy;
 
@@ -16,7 +15,14 @@ const UNNAMED_PROJECT: &str = "root";
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 
-static STRATEGY: LazyLock<Option<Paths>> = LazyLock::new(resolve);
+// Resolved per call, not cached: `isolated_home` rewires HOME/XDG_* in
+// tests, and a once-per-process cache resolved before the rewire kept
+// pointing at the real dirs — a threaded `cargo test` run then wrote its
+// fixture providers.toml over the user's. These accessors already
+// create_dir_all per call; re-reading the env is the cheap part.
+fn strategy() -> Option<Paths> {
+    resolve()
+}
 
 struct Paths {
     config: PathBuf,
@@ -247,24 +253,24 @@ fn ensure(path: &Path) -> Result<PathBuf, std::io::Error> {
 }
 
 pub fn config_dir() -> Result<PathBuf, std::io::Error> {
-    let p = STRATEGY.as_ref().ok_or_else(err)?;
+    let p = strategy().ok_or_else(err)?;
     ensure(&p.config)
 }
 
 pub fn data_dir() -> Result<PathBuf, std::io::Error> {
-    let p = STRATEGY.as_ref().ok_or_else(err)?;
+    let p = strategy().ok_or_else(err)?;
     ensure(&p.data)
 }
 
 pub fn state_dir() -> Result<PathBuf, std::io::Error> {
-    let p = STRATEGY.as_ref().ok_or_else(err)?;
+    let p = strategy().ok_or_else(err)?;
     ensure(&p.state)
 }
 
 /// The root of the per-session plugin data dirs. Not created: callers only
 /// compare paths against it.
 pub fn sessions_data_dir() -> Result<PathBuf, std::io::Error> {
-    let p = STRATEGY.as_ref().ok_or_else(err)?;
+    let p = strategy().ok_or_else(err)?;
     Ok(p.state
         .join(crate::sessions::SESSIONS_DIR)
         .join(crate::sessions::DATA_DIR))
@@ -285,12 +291,12 @@ pub fn session_data_dir(state: &Path, session: MakiId) -> PathBuf {
 }
 
 pub fn logs_dir() -> Result<PathBuf, std::io::Error> {
-    let p = STRATEGY.as_ref().ok_or_else(err)?;
+    let p = strategy().ok_or_else(err)?;
     ensure(&p.logs)
 }
 
 pub fn cache_dir() -> Result<PathBuf, std::io::Error> {
-    let p = STRATEGY.as_ref().ok_or_else(err)?;
+    let p = strategy().ok_or_else(err)?;
     ensure(&p.cache)
 }
 
@@ -324,6 +330,7 @@ pub fn find_config_path(name: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use serial_test::serial;
     use test_case::test_case;
 
     use super::*;
@@ -446,6 +453,42 @@ mod tests {
         let input = Path::new(r"\\?\UNC\server\share\dir\file.txt");
         let result = strip_windows_extended_prefix(input);
         assert_eq!(result, PathBuf::from(r"\\server\share\dir\file.txt"));
+    }
+
+    #[test]
+    #[serial]
+    #[cfg(unix)]
+    fn config_dir_follows_a_rewired_home() {
+        // Regression: base dirs were a once-per-process LazyLock. A test
+        // binary that resolved them before `isolated_home` rewired
+        // HOME/XDG_* kept writing into the real dirs — the login_picker
+        // fixture overwrote the user's providers.toml under threaded
+        // `cargo test`. Resolution must follow the current env.
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = ["HOME", "XDG_CONFIG_HOME"]
+            .iter()
+            .map(|k| (*k, std::env::var_os(k)))
+            .collect();
+        // Resolve once under the ambient env first: the old LazyLock cached
+        // exactly this, and never re-read the env afterwards.
+        let _ = config_dir().unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg_home = tmp.path().join("config");
+        // SAFETY: #[serial] — no other test in this binary mutates env.
+        unsafe {
+            std::env::set_var("HOME", tmp.path());
+            std::env::set_var("XDG_CONFIG_HOME", &cfg_home);
+        }
+        let got = config_dir().unwrap();
+        assert_eq!(got, cfg_home.join(APP_NAME));
+        // SAFETY: #[serial]
+        unsafe {
+            for (k, v) in saved {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
     }
 
     #[test]
