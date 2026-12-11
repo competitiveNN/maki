@@ -27,6 +27,46 @@ pub const NOTHING_TO_STORE: &str = "session has no messages, nothing to store";
 /// maki-storage: [`ToolOutput`] is ours, and maki-storage must not depend on us.
 pub type StoredSession = Session<Message, TokenUsage, ToolOutput>;
 
+/// Drops text outputs the main transcript's `ToolResult` already carries
+/// verbatim. A structured output still needs its `Out` record: the result text
+/// cannot rebuild its display. A text output with plugin state, or one whose
+/// text is not the stored result, stays too. Subagent transcripts are not
+/// consulted: a task tab renders its rows from the Out records after a
+/// reload, so theirs stay. Idempotent.
+pub fn prune_duplicate_tool_outputs(session: &mut StoredSession) {
+    let mut duplicated = std::collections::HashSet::new();
+    for message in session.messages() {
+        for block in &message.content {
+            let maki_providers::ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                ..
+            } = block
+            else {
+                continue;
+            };
+            let Some(output) = session.tool_outputs().get(tool_use_id) else {
+                continue;
+            };
+            let text = match output.as_ref() {
+                ToolOutput::Plain(t) | ToolOutput::Markdown(t) | ToolOutput::ReadDir(t)
+                    if t.state.is_none() =>
+                {
+                    &t.text
+                }
+                ToolOutput::Batch { text } => text,
+                _ => continue,
+            };
+            if text == content {
+                duplicated.insert(tool_use_id.clone());
+            }
+        }
+    }
+    session
+        .tool_outputs_mut()
+        .retain(|id, _| !duplicated.contains(id));
+}
+
 /// Legacy session files carry full before/after snapshots in every diff
 /// output (hundreds of MB on the largest). Shrink each to its
 /// changed-region excerpt right after a load, so the stored session a
@@ -41,6 +81,7 @@ pub fn prune_diff_outputs(session: &mut StoredSession) {
         output.prune_diff_snapshots();
         output.prune_oversized_text();
     }
+    prune_duplicate_tool_outputs(session);
 }
 
 /// The one write funnel for a stored session: shrink any full diff
@@ -702,6 +743,98 @@ mod tests {
         );
     }
 
+    /// A tool result already carries its text, so the Out record beside it is
+    /// pure duplication. Structured outputs stay: their result text cannot
+    /// rebuild the display, and a text output with plugin state needs it too.
+    #[test]
+    fn save_funnel_skips_text_outputs_the_transcript_duplicates() {
+        let tmp = TempDir::new().unwrap();
+        let dir = state_dir(&tmp);
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.id = session_id();
+        let mut stateful = crate::types::TextOutput::from("stateful output");
+        stateful.state = Some(serde_json::json!({ "cursor": 1 }));
+        let outputs = [
+            ("toolu_plain", ToolOutput::Plain("plain output".into())),
+            (
+                "toolu_read",
+                ToolOutput::ReadCode {
+                    path: "a.rs".into(),
+                    start_line: 1,
+                    lines: vec!["fn a() {}".into()],
+                    total_lines: 1,
+                    instructions: None,
+                },
+            ),
+            ("toolu_state", ToolOutput::Plain(stateful)),
+        ];
+        for (id, output) in outputs {
+            session.push_message(Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result(id, output.as_text(), false)],
+                ..Default::default()
+            });
+            session.insert_tool_output(id.into(), Arc::new(output));
+        }
+
+        // A subagent's transcript also carries the result text, but its Out
+        // record is what the task tab renders after a reload, so it stays.
+        session.set_subagent_messages(
+            BACKGROUND_TASK_ID.into(),
+            vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result(
+                    "toolu_plain",
+                    "plain output",
+                    false,
+                )],
+                ..Default::default()
+            }],
+            |m| m.tool_uses().map(|(id, _, _)| id.to_owned()).collect(),
+        );
+
+        let claim = SessionClaim::acquire(session_id(), &dir).expect("claim the session");
+        persist_stored(&mut session, &claim).expect("save writes the log");
+
+        let loaded = StoredSession::load(session_id(), &dir).expect("reload");
+        assert!(!loaded.tool_outputs().contains_key("toolu_plain"));
+        assert!(loaded.tool_outputs().contains_key("toolu_read"));
+        assert!(loaded.tool_outputs().contains_key("toolu_state"));
+        assert!(loaded.messages().iter().flat_map(|m| &m.content).any(|b| {
+            matches!(b, ContentBlock::ToolResult { content, .. } if content == "plain output")
+        }));
+    }
+
+    /// A subagent transcript carries the result text of its own calls too, and
+    /// the task tab's row after a reload reads the Out record beside it.
+    #[test]
+    fn save_funnel_keeps_outputs_only_a_subagent_transcript_carries() {
+        let tmp = TempDir::new().unwrap();
+        let dir = state_dir(&tmp);
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.id = session_id();
+        session.push_message(Message::user(PROMPT.into()));
+        session.insert_tool_output(
+            "toolu_sub".into(),
+            Arc::new(ToolOutput::Plain("sub output".into())),
+        );
+        session.set_subagent_messages(
+            BACKGROUND_TASK_ID.into(),
+            vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result("toolu_sub", "sub output", false)],
+                ..Default::default()
+            }],
+            |m| m.tool_uses().map(|(id, _, _)| id.to_owned()).collect(),
+        );
+
+        let claim = SessionClaim::acquire(session_id(), &dir).expect("claim the session");
+        persist_stored(&mut session, &claim).expect("save writes the log");
+
+        let loaded = StoredSession::load(session_id(), &dir).expect("reload");
+        assert!(loaded.tool_outputs().contains_key("toolu_sub"));
+    }
+
     /// A giant diff output reaches disk only as an excerpt: the save funnel
     /// prunes before the first (full-rewrite) write, and a second persist on
     /// the append cursor leaves the file pruned and byte-unchanged. The raw
@@ -919,6 +1052,15 @@ mod tests {
         let mut track = track_on(&tmp);
         Arc::make_mut(&mut track.store.session)
             .insert_tool_output("live".into(), Arc::new(ToolOutput::Plain("x".into())));
+        Arc::make_mut(&mut track.store.session).set_subagent_messages(
+            BACKGROUND_TASK_ID.into(),
+            vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result("live", "x", false)],
+                ..Default::default()
+            }],
+            |m| m.tool_uses().map(|(id, _, _)| id.to_owned()).collect(),
+        );
 
         track
             .store
