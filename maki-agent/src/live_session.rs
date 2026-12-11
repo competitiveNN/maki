@@ -36,12 +36,15 @@ static LIVE_SESSIONS: LazyLock<Mutex<HashMap<MakiId, Weak<LiveSession>>>> =
 
 /// Subagent mailboxes by task id, so a plugin that only sees the id in an
 /// event can reach one. The session that opened the task guards it.
+/// Weak like LIVE_SESSIONS: a strong entry would keep the mailbox (and its
+/// queued notices) alive until someone untracks, and a task whose owner
+/// never untracks (panic, dropped handle) would leak one entry forever.
 static LIVE_TASKS: LazyLock<Mutex<HashMap<String, TaskEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 struct TaskEntry {
     parent: MakiId,
-    mailbox: SessionMailbox,
+    live: Weak<LiveSession>,
 }
 
 /// Global state for whether the computer is "in use" by the user.
@@ -404,14 +407,18 @@ impl SessionMailbox {
         display: Option<&str>,
         wake: bool,
     ) -> Result<(), MailboxError> {
-        let tasks = lock(&LIVE_TASKS);
+        let mut tasks = lock(&LIVE_TASKS);
+        tasks.retain(|_, entry| entry.live.strong_count() > 0);
         let entry = tasks
             .get(task_id)
             .filter(|entry| entry.parent == session_id)
             .ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
-        entry
-            .mailbox
-            .change(|state| state.push(observation(text, display), wake));
+        let live = entry.live.upgrade().ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
+        SessionMailbox {
+            session_id: entry.parent,
+            live,
+        }
+        .change(|state| state.push(observation(text, display), wake));
         Ok(())
     }
 
@@ -421,7 +428,7 @@ impl SessionMailbox {
             task_id.to_owned(),
             TaskEntry {
                 parent,
-                mailbox: self.clone(),
+                live: Arc::downgrade(&self.live),
             },
         );
     }
@@ -431,7 +438,7 @@ impl SessionMailbox {
         let mut tasks = lock(&LIVE_TASKS);
         if tasks
             .get(task_id)
-            .is_some_and(|entry| Arc::ptr_eq(&entry.mailbox.live, &self.live))
+            .is_some_and(|entry| entry.live.ptr_eq(&Arc::downgrade(&self.live)))
         {
             tasks.remove(task_id);
         }
@@ -454,12 +461,18 @@ impl SessionMailbox {
         task_id: &str,
         instructions: Option<String>,
     ) -> Result<(), MailboxError> {
-        let tasks = lock(&LIVE_TASKS);
+        let mut tasks = lock(&LIVE_TASKS);
+        tasks.retain(|_, entry| entry.live.strong_count() > 0);
         let entry = tasks
             .get(task_id)
             .filter(|entry| entry.parent == session_id)
             .ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
-        entry.mailbox.queue_compact(CompactRequest { instructions })
+        let live = entry.live.upgrade().ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
+        SessionMailbox {
+            session_id: entry.parent,
+            live,
+        }
+        .queue_compact(CompactRequest { instructions })
     }
 
     fn queue_compact(&self, request: CompactRequest) -> Result<(), MailboxError> {
@@ -1418,6 +1431,25 @@ mod tests {
         assert!(stranger.is_err());
         assert!(subagent.drain().is_empty());
         subagent.untrack_task(&task_id);
+    }
+
+    /// The registry holds only a Weak: once the owner drops every mailbox,
+    /// the task is unreachable and its entry is reaped on the next lookup,
+    /// instead of pinning the mailbox alive until someone untracks.
+    #[test]
+    fn a_dropped_mailbox_leaves_no_live_task_entry() {
+        let parent = MakiId::generate();
+        let task_id = MakiId::generate().to_string();
+        {
+            let subagent = SessionMailbox::register(MakiId::generate());
+            subagent.track_task(&task_id, parent);
+        }
+        assert!(lock(&LIVE_TASKS).contains_key(&task_id) == false
+            || lock(&LIVE_TASKS)[&task_id].live.strong_count() == 0);
+        let error = SessionMailbox::notify_task(parent, &task_id, NOTICE_BODY.into(), None, false)
+            .unwrap_err();
+        assert!(matches!(error, MailboxError::Task(id) if id == task_id));
+        assert!(!lock(&LIVE_TASKS).contains_key(&task_id), "dead entry reaped");
     }
 
     #[test]
