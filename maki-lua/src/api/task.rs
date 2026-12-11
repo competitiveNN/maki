@@ -226,8 +226,15 @@ async fn wait(
         .and_then(|opts| opts.opt::<f64>(TIMEOUT_KEY).ok().flatten());
     let asker = try_pair!(asker(&ctx, "maki.task.wait"));
     drop(ctx);
+    // Saturating: the timeout is model-controlled, so huge or infinite
+    // values must clamp, never panic in from_secs_f64 or Instant + wait.
     let wait = timeout.map_or(WAIT_INDEFINITE, |secs| {
-        Duration::from_secs_f64(secs.max(0.0))
+        let secs = secs.max(0.0);
+        if secs.is_finite() && secs <= Duration::MAX.as_secs_f64() {
+            Duration::from_secs_f64(secs)
+        } else {
+            Duration::MAX
+        }
     });
     let outcome = try_pair!(
         BackgroundTasks::of(&lua)
