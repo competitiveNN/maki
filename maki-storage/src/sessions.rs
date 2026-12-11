@@ -2358,7 +2358,12 @@ where
         if history.is_none() && this.meta == meta && this.token_usage == token_usage {
             return;
         }
+        // Only a snapshot from another run, or one that shrank, can have
+        // dropped a turn: `rewrite` mints a new epoch before the log shrinks.
+        // A checkpoint every frame of a streaming turn is a pure append, so
+        // skipping the scan keeps it from walking the transcript twice.
         let dropped = history
+            .filter(|h| h.epoch != this.epoch || h.messages.len() < this.messages.len())
             .map(|h| this.dropped_tool_ids(&h.messages, &tool_ids))
             .unwrap_or_default();
         let session = Arc::make_mut(this);
@@ -2846,6 +2851,7 @@ mod tests {
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -5463,6 +5469,62 @@ mod tests {
         log.append(&claim_for(dir, &session), &session).unwrap();
         let loaded = TestSession::load_from(session.id, dir).unwrap();
         assert_same_session(&loaded, &session);
+    }
+
+    /// A checkpoint runs every frame while a turn streams, and only a
+    /// snapshot from another run (or one that shrank) can have dropped a
+    /// turn. The lost-id scan walks both transcripts, so an append from the
+    /// run this session already holds must skip it, while a rewritten log
+    /// still loses the state its dropped turns held.
+    #[test]
+    fn an_append_from_the_same_run_scans_for_no_lost_ids() {
+        let scans = Arc::new(AtomicUsize::new(0));
+        // Test messages are {role, content:[{type:text,text}]} objects, so the
+        // counting extractor reads the text block as the stand-in tool id.
+        let counting = {
+            let scans = Arc::clone(&scans);
+            move |m: &Value| -> Vec<String> {
+                scans.fetch_add(1, Ordering::Relaxed);
+                m.get("content")
+                    .and_then(|c| c.as_array())
+                    .and_then(|blocks| blocks.first())
+                    .and_then(|b| b.get("text"))
+                    .and_then(|t| t.as_str())
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            }
+        };
+        let mut produced = HistorySnapshot::new(vec![user_message("turn-one")]);
+        let mut session: Arc<TestSession> = Arc::new(Session::new("m", "/project"));
+        let meta = session.meta.clone();
+
+        Session::checkpoint(&mut session, Some(&produced), meta.clone(), Value::Null, &counting);
+        assert_eq!(
+            scans.load(Ordering::Relaxed),
+            1,
+            "the first adoption compares against an empty log"
+        );
+
+        for step in 0..3 {
+            Arc::make_mut(&mut produced.messages).push(assistant_message(&format!("reply-{step}")));
+            Session::checkpoint(&mut session, Some(&produced), meta.clone(), Value::Null, &counting);
+            assert_eq!(session.messages().len(), 2 + step, "the append did land");
+        }
+        assert_eq!(
+            scans.load(Ordering::Relaxed),
+            1,
+            "an append from the same run cannot drop an id, so it scans for none"
+        );
+
+        Arc::make_mut(&mut session).insert_tool_output("turn-one".into(), Arc::new(Value::Null));
+        Arc::make_mut(&mut session).insert_tool_output("reply-0".into(), Arc::new(Value::Null));
+        let rewritten = HistorySnapshot::new(vec![user_message("turn-one")]);
+        let before = scans.load(Ordering::Relaxed);
+        Session::checkpoint(&mut session, Some(&rewritten), meta, Value::Null, &counting);
+        assert!(scans.load(Ordering::Relaxed) > before, "a rewritten log did scan");
+        assert!(!session.tool_outputs().contains_key("reply-0"));
+        assert!(session.tool_outputs().contains_key("turn-one"));
     }
 
     /// Every frame checkpoints, so a checkpoint that only grew the message list
