@@ -2615,10 +2615,13 @@ where
         if stale.is_empty() {
             return;
         }
+        // Keep every run still listed in `subagents`, plugin or not: a
+        // background run's transcript is unreachable from the log while it
+        // runs, so filtering to plugin runs here drops live state on any
+        // shrink. Listed ids that left the log were already dropped above.
         let mut keep: HashSet<String> = self
             .subagents
             .iter()
-            .filter(|sa| sa.plugin.is_some())
             .map(|sa| sa.tool_use_id.clone())
             .collect();
         keep.extend(self.messages.iter().flat_map(&tool_ids));
@@ -2751,18 +2754,13 @@ where
     /// point at calls that no longer exist. On restore that shows up as ghost
     /// subagent tabs and leaked tool outputs, and every later rewrite and
     /// archive would carry them again, so this drops everything not reachable
-    /// from `messages`. A plugin task is never reachable from them: its plugin
-    /// runs it beside the chat, so a rewind leaves it alone.
+    /// from `messages`. A run still listed in `subagents` stays: a background
+    /// run's transcript is unreachable from the log while it runs.
     ///
     /// If you add another field keyed by tool_use_id, prune it here too.
     pub fn prune_orphans(&mut self, tool_ids: impl Fn(&M) -> Vec<String>) {
         let mut kept: HashSet<String> = self.messages.iter().flat_map(&tool_ids).collect();
-        kept.extend(
-            self.subagents
-                .iter()
-                .filter(|sa| sa.plugin.is_some())
-                .map(|sa| sa.tool_use_id.clone()),
-        );
+        kept.extend(self.subagents.iter().map(|sa| sa.tool_use_id.clone()));
         self.subagent_messages.retain(|id, _| kept.contains(id));
         self.subagents.retain(|sa| kept.contains(&sa.tool_use_id));
 
@@ -3215,6 +3213,50 @@ mod tests {
         assert!(session.tool_outputs().contains_key("live-tool"));
     }
 
+    /// A shrink (compaction/rewind) must not drop a background run's
+    /// transcript while its tab is still listed: `retain_live_tool_ids` and
+    /// `prune_orphans` keep every listed subagent, not just plugin ones.
+    /// Regression: both filtered to `plugin.is_some()`, so a shrink silently
+    /// lost a live background transcript and orphaned its tool outputs.
+    #[test]
+    fn checkpoint_shrink_keeps_background_run_beside_the_chat() {
+        fn ids(m: &Value) -> Vec<String> {
+            m.as_str().into_iter().map(str::to_owned).collect()
+        }
+        let mut plain: TestSession = Session::new("model", "/p");
+        plain.push_message("turn-one".into());
+        plain.push_message("turn-two".into());
+        plain
+            .subagent_messages
+            .insert("live-task".into(), Arc::new(vec![Value::from("live-tool")]));
+        plain.subagents.push(StoredSubagent {
+            tool_use_id: "live-task".into(),
+            name: "live".into(),
+            model: None,
+            thinking: None,
+            fast: false,
+            plugin: None,
+            cost: None,
+            started_at: None,
+            ended_at: None,
+        });
+        plain.insert_tool_output("live-task".into(), Arc::new(Value::Null));
+        plain.insert_tool_output("live-tool".into(), Arc::new(Value::Null));
+        plain.insert_tool_output("orphan".into(), Arc::new(Value::Null));
+        let mut session = Arc::new(plain);
+        // Shrink while keeping the first turn; the background run is not in
+        // the log, so only the listed-subagent keep-set saves it.
+        let snapshot = HistorySnapshot::new(vec![Value::from("turn-one")]);
+        let meta = session.meta.clone();
+
+        Session::checkpoint(&mut session, Some(&snapshot), meta, Value::Null, ids);
+
+        assert!(session.subagent_messages.contains_key("live-task"));
+        assert!(session.tool_outputs().contains_key("live-task"));
+        assert!(session.tool_outputs().contains_key("live-tool"));
+        assert!(!session.tool_outputs().contains_key("orphan"));
+    }
+
     /// A subagent that compacts on its own replaces its transcript, and
     /// nothing reads a replaced copy again, so the outputs only it used go
     /// with it instead of riding every later archive.
@@ -3269,6 +3311,7 @@ mod tests {
             ("task-live", "sub-tool"),
             ("task-stale", "stale-sub-tool"),
             ("session-monitor", "monitor-tool"),
+            ("ghost", "ghost-tool"),
         ] {
             session
                 .subagent_messages
@@ -3282,8 +3325,11 @@ mod tests {
         for id in [
             "task-live",
             "sub-tool",
+            "task-stale",
             "stale-sub-tool",
             "monitor-tool",
+            "ghost",
+            "ghost-tool",
             "orphan",
         ] {
             session.insert_tool_output(id.into(), Arc::new(Value::Null));
@@ -3291,18 +3337,23 @@ mod tests {
 
         session.prune_orphans(ids);
 
+        // Listed runs stay (live, stale, plugin monitor); the unlisted
+        // `ghost` transcript and its tool output are unreachable and drop.
         let mut transcripts: Vec<_> = session.subagent_messages().keys().collect();
         transcripts.sort();
-        assert_eq!(transcripts, ["session-monitor", "task-live"]);
+        assert_eq!(transcripts, ["session-monitor", "task-live", "task-stale"]);
         let subagent_ids: Vec<_> = session
             .subagents()
             .iter()
             .map(|sa| sa.tool_use_id.as_str())
             .collect();
-        assert_eq!(subagent_ids, ["task-live", "session-monitor"]);
+        assert_eq!(subagent_ids, ["task-live", "task-stale", "session-monitor"]);
         let mut outputs: Vec<_> = session.tool_outputs().keys().cloned().collect();
         outputs.sort();
-        assert_eq!(outputs, ["monitor-tool", "sub-tool", "task-live"]);
+        assert_eq!(
+            outputs,
+            ["monitor-tool", "stale-sub-tool", "sub-tool", "task-live", "task-stale"]
+        );
     }
 
     #[test]
