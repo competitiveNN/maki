@@ -172,7 +172,11 @@ fn writer_gone() -> SessionError {
 fn persist_pruned(session: &mut Arc<AppSession>, claim: &SessionClaim) -> Result<(), SessionError> {
     let session = Arc::make_mut(session);
     prune_diff_outputs(session);
-    claim.persist(&*session)
+    // Force the meta record: the writer only ever lands settled UI state,
+    // and a shutdown flush after a settled turn must not leave the
+    // throttle's lagged counters (token usage) as the on-disk bill. This
+    // is the TUI twin of the agent funnel's persist_flush_meta at turn end.
+    claim.persist_flush_meta(&*session)
 }
 
 /// Everything the writer task owns. One flush has it at a time, so nothing
@@ -486,7 +490,10 @@ mod tests {
             !raw.contains(giant_tail),
             "the persisted log must not carry the full before snapshot"
         );
-        assert!(raw.contains("CHANGED"), "the excerpt keeps the changed line");
+        assert!(
+            raw.contains("CHANGED"),
+            "the excerpt keeps the changed line"
+        );
 
         let loaded = AppSession::load(id, &dir).expect("reload");
         let output = loaded

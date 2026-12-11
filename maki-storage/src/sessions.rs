@@ -307,7 +307,10 @@ impl SessionClaim {
         Ok(())
     }
 
-    pub fn persist_flush_meta<M, U, T>(&self, session: &Session<M, U, T>) -> Result<(), SessionError>
+    pub fn persist_flush_meta<M, U, T>(
+        &self,
+        session: &Session<M, U, T>,
+    ) -> Result<(), SessionError>
     where
         M: Serialize + DeserializeOwned,
         U: Serialize,
@@ -4452,6 +4455,33 @@ mod tests {
         SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
         let loaded = TestSession::load_from(session.id, dir).unwrap();
         assert_eq!(loaded.token_usage, session.token_usage);
+    }
+
+    /// Regression: `persist` throttles counter-only meta, so a settled
+    /// turn's bill can lag on disk; `persist_flush_meta` must force it out
+    /// even inside the throttle window (the TUI writer and agent funnel
+    /// both route settled state through it).
+    #[test]
+    fn persist_flush_meta_forces_counters_inside_throttle_window() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        let claim = claim_for(dir, &session);
+        session.push_message(user_message("start"));
+        claim.persist(&session).unwrap();
+
+        // One frame-appending checkpoint inside the throttle window:
+        // counters change, no structural field does.
+        session.token_usage = json!({ "input": 99, "output": 99 });
+        session.push_message(assistant_message("turn"));
+        claim.persist(&session).unwrap();
+
+        let lagged = TestSession::load_from(session.id, dir).unwrap();
+        assert_ne!(lagged.token_usage, session.token_usage);
+
+        claim.persist_flush_meta(&session).unwrap();
+        let flushed = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(flushed.token_usage, session.token_usage);
     }
 
     #[test]
