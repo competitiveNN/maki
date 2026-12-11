@@ -4,7 +4,6 @@ use maki_storage::sqlite::DatabasePool;
 use maki_storage::StorageError;
 use mlua::{Lua, Result as LuaResult, Table, Value};
 
-#[derive(Clone)]
 struct DbHandle {
     /// Taken on `close()`: releasing this handle's strong ref is what lets
     /// the pool entry actually evict (registry holds one ref, so a close
