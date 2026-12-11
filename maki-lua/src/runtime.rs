@@ -78,7 +78,7 @@ use crate::api::util::command::{
     LuaCommandReader, LuaCommandWriter, PlanActionOutcome, PlanFormRow, PlanMenu, UiAction,
     as_plugin_load, ui_send,
 };
-use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json_within};
+use crate::api::util::convert::{TableExt, json_to_lua, json_to_lua_bounded, lua_to_json_within};
 use crate::api::util::ctx::{DeadlineExpire, LuaCtx, RestoreCtx};
 use crate::api::util::pair::{Pair, err_pair};
 use crate::api::util::setup::ConfigStore;
@@ -4770,7 +4770,7 @@ fn plugin_fn(
             }
         }
     };
-    match json_to_lua(lua, input) {
+    match json_to_lua_bounded(lua, input) {
         Ok(v) => Some((func, v)),
         Err(e) => {
             tracing::warn!(plugin, tool, callback, error = %e, "callback input conversion failed");
@@ -5440,7 +5440,10 @@ async fn run_hook(
     let Some(&slot) = names.first() else {
         return Verdict::Unchanged;
     };
-    let args = match (json_to_lua(lua, &value), json_to_lua(lua, &call)) {
+    let args = match (
+        json_to_lua_bounded(lua, &value),
+        json_to_lua_bounded(lua, &call),
+    ) {
         (Ok(value), Ok(call)) => MultiValue::from_vec(vec![value, call]),
         _ => return Verdict::Unchanged,
     };
