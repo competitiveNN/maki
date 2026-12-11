@@ -28,7 +28,9 @@ impl Database {
             "PRAGMA journal_mode = WAL; \
              PRAGMA synchronous = NORMAL; \
              PRAGMA foreign_keys = ON; \
-             PRAGMA cache_size = -2048; \
+             PRAGMA cache_size = -512; \
+             PRAGMA journal_size_limit = 4194304; \
+             PRAGMA wal_autocheckpoint = 1000; \
              PRAGMA temp_store = file; PRAGMA busy_timeout = 5000;",
         )?;
         debug!(path = %path.display(), "opened sqlite database in WAL mode");
@@ -281,6 +283,11 @@ mod tests {
         let path = tmp.path().join("test.db");
         let db = Database::open(&path).unwrap();
         assert_eq!(db.journal_mode().unwrap().to_lowercase(), "wal");
+        let cache: i64 = db
+            .query_one("PRAGMA cache_size", &[], |r| r.get(0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cache, -512);
     }
 
     #[test]

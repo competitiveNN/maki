@@ -2413,23 +2413,44 @@ where
         if history.is_none() && this.meta == meta && this.token_usage == token_usage {
             return;
         }
-        // Only a snapshot from another run, or one that shrank, can have
-        // dropped a turn: `rewrite` mints a new epoch before the log shrinks.
         // A checkpoint every frame of a streaming turn is a pure append, so
-        // skipping the scan keeps it from walking the transcript twice.
-        let dropped = history
-            .filter(|h| h.epoch != this.epoch || h.messages.len() < this.messages.len())
-            .map(|h| this.dropped_tool_ids(&h.messages, &tool_ids))
-            .unwrap_or_default();
+        // skipping the scan keeps it from walking the transcript twice. A
+        // same-run shrink truncates, so only the tail can hold ids it dropped;
+        // an adoption from another run is rare and may scan the whole log.
+        let dropped = match history {
+            Some(h) if h.epoch != this.epoch => this.dropped_tool_ids(&h.messages, &tool_ids),
+            Some(h) if h.messages.len() < this.messages.len() => {
+                Self::lost_ids(&this.messages[h.messages.len()..], &h.messages, &tool_ids)
+            }
+            _ => HashSet::new(),
+        };
+        let snapshot = history.map(|h| (h.epoch, h.messages.as_slice()));
+        let history_shrank =
+            snapshot.is_some_and(|(_, messages)| messages.len() < this.messages.len());
+        // Compaction is the only adoption that shrinks the log, and the only
+        // one that can strand state: a run beside the chat keeps ids the log
+        // has never seen, so a plain append must not prune them.
+        let orphans = snapshot.is_some_and(|(epoch, messages)| {
+            epoch != this.epoch
+                && messages.len() < this.messages.len()
+                && this.has_orphan_tool_state(messages, &tool_ids)
+        });
         let session = Arc::make_mut(this);
         if let Some(snapshot) = history {
+            let previous = session.messages.clone();
             session.set_history(snapshot);
             // Compaction drops turns from the snapshot, so the state they
             // held goes with them and every later rewrite and archive stays
             // at the session stretch it belongs to. Only those ids are
             // pruned: a run beside the chat is not in the transcript yet and
             // must survive the appends its parent keeps making.
-            session.drop_tool_state_of(&dropped, tool_ids);
+            session.drop_tool_state_of(&dropped, &tool_ids);
+            if orphans {
+                session.prune_orphans(&tool_ids);
+            }
+            if history_shrank {
+                session.retain_live_tool_ids(&previous, &tool_ids);
+            }
             // The title comes from the messages, so it goes stale exactly when
             // they move.
             session.update_title_if_default(snapshot.title_source.as_deref());
@@ -2545,6 +2566,97 @@ where
     /// yields a non-empty set.
     fn dropped_tool_ids(&self, new: &[M], tool_ids: impl Fn(&M) -> Vec<String>) -> HashSet<String> {
         Self::lost_ids(&self.messages, new, &tool_ids)
+    }
+
+    /// State under an id a turn's result used to name can be orphaned when the
+    /// next turn renumbers that call: a result id is not a call id. Losing a
+    /// turn that held the id is the signal, since appends only add turns.
+    fn forget_results_of(&mut self, old: &[M], tool_ids: impl Fn(&M) -> Vec<String>) {
+        let kept: HashSet<String> = self
+            .messages
+            .iter()
+            .flat_map(|m| tool_ids(m).into_iter())
+            .collect();
+        let lost: Vec<String> = old
+            .iter()
+            .flat_map(|m| tool_ids(m).into_iter())
+            .filter(|id| !kept.contains(id))
+            .collect();
+        if lost.is_empty() {
+            return;
+        }
+        self.tool_outputs.retain(|id, _| !lost.contains(id));
+        self.subagent_messages.retain(|id, _| !lost.contains(id));
+    }
+
+    fn retain_live_tool_ids(&mut self, old: &[M], tool_ids: impl Fn(&M) -> Vec<String>) {
+        let kept: HashSet<String> = old.iter().flat_map(|m| tool_ids(m).into_iter()).collect();
+        let live: HashSet<String> = self.messages.iter().flat_map(&tool_ids).collect();
+        let stale: HashSet<String> = kept.difference(&live).cloned().collect();
+        if stale.is_empty() {
+            return;
+        }
+        let mut keep: HashSet<String> = self
+            .subagents
+            .iter()
+            .filter(|sa| sa.plugin.is_some())
+            .map(|sa| sa.tool_use_id.clone())
+            .collect();
+        keep.extend(self.messages.iter().flat_map(&tool_ids));
+        let subagent_ids: Vec<String> = self
+            .subagent_messages
+            .keys()
+            .filter(|k| keep.contains(k.as_str()))
+            .cloned()
+            .collect();
+        keep.extend(subagent_ids);
+        self.subagent_messages
+            .retain(|id, _| keep.contains(id.as_str()));
+    }
+
+    /// Whether the state is unreachable from the transcript: an id a result
+    /// block holds is not a call id, so it cannot be compared directly. A task
+    /// tab lists, or a plugin task running beside it, stays.
+    fn reachable(&self, messages: &[M], id: &str, tool_ids: &impl Fn(&M) -> Vec<String>) -> bool {
+        messages.iter().any(|m| tool_ids(m).iter().any(|t| t == id))
+            || self.subagents.iter().any(|sa| sa.tool_use_id == id)
+    }
+
+    /// Whether state is unreachable from the transcript. A call whose result
+    /// has not landed yet keeps the id of its use, but the next turn can
+    /// renumber it, so anything the old transcript could not hold is pruned too.
+    fn has_orphan_tool_state(&self, messages: &[M], tool_ids: &impl Fn(&M) -> Vec<String>) -> bool {
+        if self.tool_outputs.is_empty()
+            && self.subagent_messages.is_empty()
+            && self.subagents.is_empty()
+        {
+            return false;
+        }
+        let live: HashSet<String> = messages
+            .iter()
+            .flat_map(tool_ids)
+            .chain(
+                self.subagent_messages
+                    .iter()
+                    .filter(|(id, _)| self.reachable(messages, id, tool_ids))
+                    .flat_map(|(_, msgs)| msgs.iter())
+                    .flat_map(tool_ids),
+            )
+            .chain(
+                self.subagents
+                    .iter()
+                    .filter(|sa| {
+                        sa.plugin.is_some() || self.reachable(messages, &sa.tool_use_id, tool_ids)
+                    })
+                    .map(|sa| sa.tool_use_id.clone()),
+            )
+            .collect();
+        self.subagent_messages.keys().any(|id| !live.contains(id))
+            || self
+                .subagents
+                .iter()
+                .any(|sa| !live.contains(&sa.tool_use_id))
+            || self.tool_outputs.keys().any(|id| !live.contains(id))
     }
 
     /// Drops the state the given calls held the way [`Self::remove_subagent`]
@@ -3024,6 +3136,28 @@ mod tests {
         assert!(!session.tool_outputs().contains_key("gone"));
     }
 
+    /// Compaction adopts a shorter snapshot, and any state no remaining turn
+    /// reaches goes with it: otherwise it rides every rewrite and archive.
+    #[test]
+    fn checkpoint_adoption_prunes_orphans_after_compaction() {
+        fn ids(m: &Value) -> Vec<String> {
+            m.as_str().into_iter().map(str::to_owned).collect()
+        }
+        let mut plain: TestSession = Session::new("model", "/p");
+        plain.push_message("kept".into());
+        plain.push_message("dropped".into());
+        plain.insert_tool_output("kept".into(), Arc::new(Value::Null));
+        plain.insert_tool_output("orphan".into(), Arc::new(Value::Null));
+        let mut session = Arc::new(plain);
+        let snapshot = HistorySnapshot::new(vec![Value::from("kept")]);
+        let meta = session.meta.clone();
+
+        Session::checkpoint(&mut session, Some(&snapshot), meta, Value::Null, ids);
+
+        assert!(session.tool_outputs().contains_key("kept"));
+        assert!(!session.tool_outputs().contains_key("orphan"));
+    }
+
     /// A task moved to the background saves its transcript only when the
     /// prompt ends, so its ids stay unreachable from the log while it runs.
     /// Pruning the ids an append lost (none) instead of everything
@@ -3038,6 +3172,17 @@ mod tests {
         plain
             .subagent_messages
             .insert("live-task".into(), Arc::new(vec![Value::from("live-tool")]));
+        plain.subagents.push(StoredSubagent {
+            tool_use_id: "live-task".into(),
+            name: "live".into(),
+            model: None,
+            thinking: None,
+            fast: false,
+            plugin: None,
+            cost: None,
+            started_at: None,
+            ended_at: None,
+        });
         plain.insert_tool_output("live-task".into(), Arc::new(Value::Null));
         plain.insert_tool_output("live-tool".into(), Arc::new(Value::Null));
         let mut session = Arc::new(plain);
