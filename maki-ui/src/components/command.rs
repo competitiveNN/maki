@@ -440,6 +440,15 @@ impl CommandPalette {
     }
 
     fn sync(&mut self, input: &str) {
+        // Check for a command before touching the snapshots: building or
+        // restarting nucleo for plain text would resurrect the worker pools
+        // `close` dropped, on every keystroke outside a command.
+        let Some(stripped) = sent_text(input).strip_prefix(COMMAND_PREFIX) else {
+            self.filtered.clear();
+            self.current_arg_count = 0;
+            self.current_bang = false;
+            return;
+        };
         let mcp_snap = self.mcp_reader.load();
         let lua_snap = self.lua_reader.load();
         if self.nucleo.is_none()
@@ -467,13 +476,6 @@ impl CommandPalette {
                 }
             }
         }
-        let Some(stripped) = sent_text(input).strip_prefix(COMMAND_PREFIX) else {
-            self.filtered.clear();
-            self.current_arg_count = 0;
-            self.current_bang = false;
-            return;
-        };
-
         let parts: Vec<&str> = stripped.split_whitespace().collect();
         let raw_word = parts.first().copied().unwrap_or(stripped);
         let (cmd_word, bang) = raw_word
@@ -1431,6 +1433,22 @@ mod tests {
         assert_eq!(updated_lua, 2);
         assert!(p.find_lua_command("/old").is_none());
         assert!(p.find_lua_command("/new1").is_some());
+    }
+
+    #[test]
+    fn close_keeps_pools_dropped_until_a_slash_opens() {
+        let mut p = synced("/");
+        assert!(p.nucleo.is_some());
+        p.close();
+        assert!(p.nucleo.is_none());
+
+        // Plain typing after close must not resurrect the pools.
+        p.sync("hello");
+        assert!(p.nucleo.is_none(), "plain text rebuilt the pool after close");
+
+        // Typing a slash reopens and rebuilds.
+        p.sync("/he");
+        assert!(p.nucleo.is_some());
     }
 
     #[test]
