@@ -17,6 +17,9 @@ use clap::Parser;
 use cli::Cli;
 
 // CountingAllocator wraps mimalloc to feed monty's max_memory counters.
+// The `no_thp` mimalloc feature keeps the allocator from advising huge pages
+// so RSS tracks touched pages; `mimalloc_allow_thp=0` in the environment also
+// prctl-disable's THP process-wide, for kernels set to THP=always.
 #[global_allocator]
 static GLOBAL: maki_interpreter::CountingAllocator<mimalloc::MiMalloc> =
     maki_interpreter::CountingAllocator(mimalloc::MiMalloc);
@@ -78,4 +81,32 @@ fn print_error(e: &color_eyre::Report) {
         eprintln!("{DIM}{branch}{RESET} {RED}{cause}{RESET}");
     }
     eprintln!();
+}
+
+#[cfg(test)]
+mod tests {
+    /// mimalloc advises MADV_HUGEPAGE on its arena reserve (see the
+    /// `CountingAllocator` call site); under THP=madvise the kernel then
+    /// answers a single 4KiB fault with a full 2MiB huge page, so RSS stops
+    /// tracking what the process actually touched. Fault spread-out blocks
+    /// through the global allocator and insist no huge pages appeared.
+    /// Only meaningful on a kernel in madvise mode (always would build THPs
+    /// whatever mimalloc does; never has none to observe).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn faults_do_not_become_anonymous_huge_pages() {
+        let mode = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled").unwrap_or_default();
+        if !mode.contains("[madvise]") {
+            return;
+        }
+        let held: Vec<Box<[u8; 512]>> = (0..4096).map(|i| Box::new([i as u8; 512])).collect();
+        let huge: usize = std::fs::read_to_string("/proc/self/smaps")
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.strip_prefix("AnonHugePages:"))
+            .map(|v| v.split_whitespace().next().unwrap_or("0").parse().unwrap_or(0))
+            .sum();
+        drop(held);
+        assert_eq!(huge, 0, "global allocator backed a fault with a huge page");
+    }
 }
