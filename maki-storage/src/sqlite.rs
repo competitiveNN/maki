@@ -218,11 +218,27 @@ fn registry() -> &'static Mutex<HashMap<String, RegistryEntry>> {
 
 /// Get or create a shared database pool for the given path.
 pub fn get_pool(path: &Path) -> Result<DatabasePool, StorageError> {
-    let key = path
-        .canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .to_string();
+    // Canonicalize so equivalent spellings of one file share a pool. A
+    // not-yet-created database cannot canonicalize; its parent can (the open
+    // below creates both anyway), so key by canonical parent + file name
+    // rather than by the raw spelling.
+    let key_path = match path.canonicalize() {
+        Ok(p) => p,
+        Err(_) => {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            match std::fs::create_dir_all(parent).and_then(|()| parent.canonicalize()) {
+                Ok(canon) => match path.file_name() {
+                    Some(name) => canon.join(name),
+                    None => path.to_path_buf(),
+                },
+                Err(_) => path.to_path_buf(),
+            }
+        }
+    };
+    let key = key_path.to_string_lossy().to_string();
     let mut reg = registry()
         .lock()
         .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?;
@@ -309,6 +325,23 @@ mod tests {
         let pool1 = get_pool(&path).unwrap();
         let pool2 = get_pool(&path).unwrap();
         // Same pool instance returned
+        assert!(std::ptr::eq(&*pool1.inner, &*pool2.inner));
+    }
+
+    #[test]
+    fn pool_key_canonicalizes_not_yet_created_databases() {
+        // The pool key must not depend on whether the file existed at
+        // first open: a relative spelling of a not-yet-created database
+        // and the absolute path after creation are one database, so they
+        // must share one pool (otherwise the registry cap is bypassed).
+        let tmp = TempDir::new().unwrap();
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(tmp.path()).unwrap();
+        let rel = Path::new("sub").join("db.sqlite");
+        let abs = tmp.path().join("sub").join("db.sqlite");
+        let pool1 = get_pool(&rel).unwrap();
+        let pool2 = get_pool(&abs).unwrap();
+        std::env::set_current_dir(prev_cwd).unwrap();
         assert!(std::ptr::eq(&*pool1.inner, &*pool2.inner));
     }
 
