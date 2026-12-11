@@ -85,8 +85,29 @@ impl InputHistory {
             )?;
             let conn = db.connection_mut();
             let tx = conn.transaction()?;
-            tx.execute("DELETE FROM entries", [])?;
-            for entry in &self.entries {
+            let existing: Vec<String> = {
+                let mut stmt = tx.prepare("SELECT value FROM entries ORDER BY seq")?;
+                let rows = stmt.query_map([], |row| row.get(0))?;
+                rows.collect::<Result<_, _>>()?
+            };
+            // The in-memory history is the tail of what was stored, so only
+            // the suffix can match. A mismatch means another writer changed
+            // the history: start the table over rather than stack a second copy.
+            let kept = existing.len().min(self.entries.len());
+            let suffix_matches = existing[existing.len() - kept..]
+                .iter()
+                .eq(self.entries.iter().take(kept));
+            if !suffix_matches {
+                tx.execute("DELETE FROM entries", [])?;
+            } else if kept > 0 {
+                tx.execute(
+                    "DELETE FROM entries WHERE seq NOT IN \
+                     (SELECT seq FROM entries ORDER BY seq DESC LIMIT ?1)",
+                    rusqlite::params![kept as i64],
+                )?;
+            }
+            let start = if suffix_matches { kept } else { 0 };
+            for entry in self.entries.iter().skip(start) {
                 tx.execute("INSERT INTO entries (value) VALUES (?1)", rusqlite::params![entry])?;
             }
             tx.commit()?;
@@ -224,6 +245,26 @@ mod tests {
         let loaded = InputHistory::load(&dir, &cwd, MAX);
         assert_eq!(loaded.len(), MAX);
         assert_eq!(loaded.get(0), Some("entry3"));
+    }
+
+    #[test]
+    fn saving_twice_after_one_push_keeps_order_without_duplicates() {
+        let (tmp, dir) = tmp_dir();
+        let cwd = project(&tmp, "one");
+        let mut history = InputHistory::load(&dir, &cwd, MAX_ENTRIES);
+        for entry in ["a", "b", "c"] {
+            history.push(entry.into());
+        }
+        history.save().unwrap();
+
+        history.push("d".into());
+        history.save().unwrap();
+
+        let loaded = InputHistory::load(&dir, &cwd, MAX_ENTRIES);
+        let expected: Vec<&str> = history.entries.iter().map(String::as_str).collect();
+        let actual: Vec<&str> = (0..loaded.len()).map(|i| loaded.get(i).unwrap()).collect();
+        assert_eq!(actual, expected);
+        assert_eq!(actual, ["a", "b", "c", "d"]);
     }
 
     #[test]
