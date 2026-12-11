@@ -346,6 +346,72 @@ case("tool_view_expand_cap_overflow_shows_omitted", function()
   eq(buf.lines[cap + 1][1][1], "5 lines omitted")
 end)
 
+case("tool_view_finish_shrinks_to_retain_lines", function()
+  for _, keep in ipairs({ "head", "tail" }) do
+    local buf = mock_buf()
+    local view = ToolView.new(buf, { max_lines = 3, keep = keep, retain_lines = 10 })
+    for i = 1, 50 do
+      view:append("line" .. i)
+    end
+    eq(#view.all_lines, 50, keep .. ": live call keeps all lines")
+    view:finish()
+    eq(#view.all_lines, 10, keep .. ": finished call retains retain_lines")
+    eq(view.all_lines[1], keep == "head" and "line1" or "line41", keep)
+    eq(view.all_lines[10], keep == "head" and "line10" or "line50", keep)
+  end
+end)
+
+case("tool_view_finish_shrink_keeps_expansion_fidelity", function()
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 3, keep = "head", retain_lines = 10 })
+  for i = 1, 50 do
+    view:append("line" .. i)
+  end
+  view:finish()
+  view:toggle()
+  eq(buf.lines[1], "line1")
+  eq(buf.lines[10], "line10")
+  eq(buf.lines[11][1][1], "40 lines omitted")
+end)
+
+case("tool_view_finish_shrink_keeps_ring_dense", function()
+  for _, keep in ipairs({ "head", "tail" }) do
+    local buf = mock_buf()
+    local view = ToolView.new(buf, { max_lines = 4, keep = keep, retain_lines = 10 })
+    for i = 1, 50 do
+      view:append("line" .. i)
+    end
+    view:finish()
+    for i = 1, view.ring_count do
+      assert(view.ring[i] ~= nil, keep .. ": ring hole at " .. i)
+      assert(view.ring_map[i] ~= nil, keep .. ": ring_map hole at " .. i)
+    end
+  end
+end)
+
+case("tool_view_finish_keeps_expanded_view_whole", function()
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 3, keep = "head", retain_lines = 10 })
+  for i = 1, 50 do
+    view:append("line" .. i)
+  end
+  view:toggle()
+  view:finish()
+  eq(#view.all_lines, 50)
+end)
+
+case("tool_view_update_line_past_shrink_is_noop", function()
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 3, keep = "head", retain_lines = 10 })
+  for i = 1, 50 do
+    view:append("line" .. i)
+  end
+  view:finish()
+  view:update_line(50, "resurrected")
+  eq(view.all_lines[50], nil)
+  eq(#view.all_lines, 10)
+end)
+
 case("tool_view_no_collapse_link_when_within_max", function()
   local buf = mock_buf()
   local view = ToolView.new(buf, { max_lines = 10, keep = "tail" })

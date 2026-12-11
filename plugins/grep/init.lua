@@ -108,8 +108,10 @@ local function apply_grep_highlights(hl_tasks, view)
     if highlighted then
       for i, fl in ipairs(task.lines) do
         local hl_spans = highlighted[i]
-        if hl_spans then
-          local nr_span = view.all_lines[fl.idx][1]
+        -- Past the finish-time retention shrink: the line is gone.
+        local plain = view.all_lines[fl.idx]
+        if hl_spans and plain then
+          local nr_span = plain[1]
           local spans = fl.is_match and hl_spans or dim_spans(hl_spans)
           view:update_line(fl.idx, { nr_span, table.unpack(spans) })
         end
