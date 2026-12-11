@@ -226,9 +226,18 @@ impl History {
     /// has nothing left worth keeping, so the next request builds a fresh one.
     /// Context updates go too: they were changes against the old prompt, and
     /// the fresh one states them, or they are told again before the next
-    /// request.
+    /// request. Thinking older than the last turn goes as well: its signatures
+    /// are bound to the summarized-away prefix, and nothing re-sends it
+    /// usefully. The last turn's stays, as the next request may still bind to
+    /// it. Compaction already strips its own copy this way; the tail now
+    /// matches, so the persisted session does not keep MBs of dead reasoning.
     pub(crate) fn restart(&mut self, mut messages: Vec<Message>) {
         messages.retain(|m| !m.is_context_update());
+        let last_turn = messages
+            .iter()
+            .rposition(|m| matches!(m.role, Role::User))
+            .unwrap_or(0);
+        strip_thinking(&mut messages[..last_turn]);
         self.live = None;
         self.snapshot.frame = None;
         self.replace(messages);
@@ -992,6 +1001,91 @@ mod tests {
             &history.as_slice()[1].content[..],
             [ContentBlock::ToolUse { thought_signature, .. }] if thought_signature.is_some() == signature_kept
         ));
+    }
+
+    fn thinking_msg(text: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Thinking {
+                    thinking: text.into(),
+                    signature: Some(SIGNATURE.into()),
+                    reasoning_id: None,
+                },
+                ContentBlock::Text { text: text.into() },
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn has_thinking(msg: &Message) -> bool {
+        msg.content.iter().any(ContentBlock::is_thinking)
+    }
+
+    #[test]
+    fn restart_strips_thinking_outside_last_turn() {
+        let mut history = History::new(vec![]);
+
+        history.restart(vec![
+            Message::user(GO.into()),
+            thinking_msg(FIRST),
+            make_tool_result_msg(&["t1"]),
+            thinking_msg(SECOND),
+        ]);
+
+        let msgs = history.as_slice();
+        assert_eq!(msgs.len(), 4);
+        assert!(!has_thinking(&msgs[1]), "old turn's thinking is dropped");
+        assert!(has_thinking(&msgs[3]), "the last turn's thinking stays");
+    }
+
+    #[test]
+    fn restart_keeps_last_turns_thinking() {
+        let mut history = History::new(vec![]);
+
+        history.restart(vec![
+            Message::user(GO.into()),
+            thinking_msg(FIRST),
+            make_tool_result_msg(&["t1"]),
+            thinking_msg(SECOND),
+            Message::user("next".into()),
+            thinking_msg("latest"),
+        ]);
+
+        let msgs = history.as_slice();
+        assert!(
+            !has_thinking(&msgs[1]),
+            "thinking before the last user goes"
+        );
+        assert!(!has_thinking(&msgs[3]), "earlier turn's reply goes too");
+        assert!(has_thinking(&msgs[5]), "the open turn's thinking stays");
+    }
+
+    #[test]
+    fn restart_keeps_everything_when_no_thinking() {
+        let mut history = History::new(vec![]);
+
+        history.restart(vec![
+            Message::user(GO.into()),
+            text_msg(Role::Assistant, "done"),
+            make_tool_result_msg(&["t1"]),
+            text_msg(Role::Assistant, "more"),
+        ]);
+
+        let msgs = history.as_slice();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(
+            msgs[1].content,
+            [ContentBlock::Text {
+                text: "done".into()
+            }]
+        );
+        assert_eq!(
+            msgs[3].content,
+            [ContentBlock::Text {
+                text: "more".into()
+            }]
+        );
     }
 
     #[test]
