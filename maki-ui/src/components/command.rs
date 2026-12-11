@@ -582,7 +582,16 @@ impl CommandPalette {
 
     pub fn close(&mut self) {
         // Drop nucleo so its worker pools die with the open palette; the next
-        // sync rebuilds it.
+        // sync rebuilds it. Drain first: nucleo's Drop panics if a worker is
+        // still busy past its internal timeout.
+        if let Some(nucleo) = self.nucleo.as_mut() {
+            nucleo.restart(true);
+            for _ in 0..100 {
+                if !nucleo.tick(TICK_TIMEOUT_MS).running {
+                    break;
+                }
+            }
+        }
         self.nucleo = None;
         self.filtered.clear();
         self.scroll_offset = 0;
