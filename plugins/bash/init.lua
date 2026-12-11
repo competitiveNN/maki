@@ -30,6 +30,10 @@ local FALLBACK_TAIL_LINES = 2000
 local FALLBACK_TAIL_BYTES = 50 * 1024
 local LOG_MAX_BYTES = 32 * 1024 * 1024
 local LOG_MAX_BYTES_CEILING = 1024 * 1024 * 1024
+-- Rotation caps one log; this caps the session's whole log dir, swept down
+-- to the newest this many files every Nth open to amortize the stats.
+local LOG_RETAIN_FILES = 64
+local LOG_SWEEP_EVERY_OPENS = 16
 local FOREGROUND_NOTE = "[Could not start in the background (%s). Ran in the foreground.]"
 local EARLIER_IN_LOG = "[%d earlier lines are in the full output log]"
 local EARLIER_ROTATED = "[%d earlier lines are in the full output log or %s; the oldest may be gone]"
@@ -101,6 +105,8 @@ local FILE_TOOL_ITEM = "the %s tool instead of %s"
 
 local rtk_available
 local fallback_log_seq = 0
+local log_open_count = 0
+local sweep_failures = 0
 
 -- A leading `cd` names a workdir only when the argument is a plain word.
 -- Redirects (`cd x 2>/dev/null && y` used to yield a cwd of `x 2>/dev/null`),
@@ -235,6 +241,51 @@ local function log_path(ctx, session)
     return nil, dir_err
   end
   return maki.fs.joinpath(dir, call_id:gsub("[^%w_%-]", "_") .. LOG_EXT)
+end
+
+-- The log dir {dir} beyond the newest LOG_RETAIN_FILES logs goes, so a session
+-- that logs forever does not fill the disk. Best effort: a failure only warns
+-- and never the bash call that opened the log.
+local function sweep_log_dir(dir, keep_path)
+  local entries, list_err = maki.fs.dir(dir)
+  if not entries then
+    return list_err or "cannot list the log directory"
+  end
+  local keep_name = maki.fs.basename(keep_path)
+  local protected = { [keep_name] = true, [keep_name .. ".1"] = true }
+  local files = {}
+  for _, entry in ipairs(entries) do
+    local name = entry[1]
+    if not protected[name] and (name:find("%.log$") or name:find("%.log%.1$")) then
+      local meta, meta_err = maki.fs.metadata(maki.fs.joinpath(dir, name))
+      if meta then
+        -- A symlink to a regular file is still a file; anything else stays.
+        if meta.is_file then
+          files[#files + 1] = { name = name, size = meta.size, mtime = meta.mtime }
+        end
+      elseif meta_err then
+        return meta_err
+      end
+      -- no meta and no err: gone between the listing and the stat
+    end
+  end
+  local rm_err
+  for _, name in ipairs(bash_log.files_to_delete(files, LOG_RETAIN_FILES)) do
+    local removed, err = maki.fs.rm(maki.fs.joinpath(dir, name), { force = true })
+    if not removed and not rm_err then
+      rm_err = err
+    end
+  end
+  return rm_err
+end
+
+-- A failed sweep warns at most once per hundred calls' worth, since a broken
+-- dir would otherwise warn on every 16th call.
+local function warn_sweep_failed(msg)
+  sweep_failures = sweep_failures + 1
+  if sweep_failures == 1 or sweep_failures % 100 == 0 then
+    maki.log.warn("bash: retention sweep failed: " .. msg)
+  end
 end
 
 -- Says where the lines the tail pushed out can still be found.
@@ -689,6 +740,13 @@ maki.api.register_tool({
           local opened, open_err = bash_log.open(path, math.min(opts.background_log_bytes, LOG_MAX_BYTES_CEILING))
           if opened then
             log = opened
+            log_open_count = log_open_count + 1
+            if log_open_count % LOG_SWEEP_EVERY_OPENS == 0 then
+              local _, sweep_err = pcall(sweep_log_dir, maki.fs.dirname(path), path)
+              if sweep_err then
+                warn_sweep_failed(tostring(sweep_err))
+              end
+            end
             local lines = collected:newest()
             if #lines > 0 then
               log:push(table.concat(lines, "\n") .. "\n")
