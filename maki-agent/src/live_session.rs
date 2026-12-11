@@ -413,7 +413,10 @@ impl SessionMailbox {
             .get(task_id)
             .filter(|entry| entry.parent == session_id)
             .ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
-        let live = entry.live.upgrade().ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
+        let live = entry
+            .live
+            .upgrade()
+            .ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
         SessionMailbox {
             session_id: entry.parent,
             live,
@@ -467,7 +470,10 @@ impl SessionMailbox {
             .get(task_id)
             .filter(|entry| entry.parent == session_id)
             .ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
-        let live = entry.live.upgrade().ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
+        let live = entry
+            .live
+            .upgrade()
+            .ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
         SessionMailbox {
             session_id: entry.parent,
             live,
@@ -1444,12 +1450,17 @@ mod tests {
             let subagent = SessionMailbox::register(MakiId::generate());
             subagent.track_task(&task_id, parent);
         }
-        assert!(lock(&LIVE_TASKS).contains_key(&task_id) == false
-            || lock(&LIVE_TASKS)[&task_id].live.strong_count() == 0);
+        assert!(
+            lock(&LIVE_TASKS).contains_key(&task_id) == false
+                || lock(&LIVE_TASKS)[&task_id].live.strong_count() == 0
+        );
         let error = SessionMailbox::notify_task(parent, &task_id, NOTICE_BODY.into(), None, false)
             .unwrap_err();
         assert!(matches!(error, MailboxError::Task(id) if id == task_id));
-        assert!(!lock(&LIVE_TASKS).contains_key(&task_id), "dead entry reaped");
+        assert!(
+            !lock(&LIVE_TASKS).contains_key(&task_id),
+            "dead entry reaped"
+        );
     }
 
     #[test]
