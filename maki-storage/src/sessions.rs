@@ -65,6 +65,11 @@ const ARCHIVE_META_EXT: &str = "meta";
 /// log they replace, and past this the oldest windows are the oldest
 /// history: every rewrite would otherwise park another full copy forever.
 const MAX_ARCHIVES_PER_SESSION: usize = 3;
+/// Byte budget for one session's archives. A count alone cannot bound a
+/// session whose windows are huge: three pruned windows plus a legacy one
+/// were measured at 49MB. The newest window is the one recovery needs, so
+/// it stays even when it alone exceeds this.
+const MAX_ARCHIVE_BYTES_PER_SESSION: u64 = 64 * 1024 * 1024;
 /// Where plugins keep session-scoped data, as `data/<id>/<plugin>/`, swept on
 /// delete without knowing the contents, installed plugin or not.
 pub const DATA_DIR: &str = "data";
@@ -1138,15 +1143,18 @@ fn write_archive_meta(archive: &Path, sealed_by: SealedBy, sealed_at: u64) {
     }
 }
 
-/// Keep the newest [`MAX_ARCHIVES_PER_SESSION`] archives of one session, and
-/// drop `<seq>.meta` sidecars without their log. Called once a new archive
-/// lands, so retention costs one directory scan per archive, never per
-/// rewrite. A sidecar of a pruned log goes with it.
+/// Keep the newest [`MAX_ARCHIVES_PER_SESSION`] archives of one session under
+/// [`MAX_ARCHIVE_BYTES_PER_SESSION`], and drop `<seq>.meta` sidecars without
+/// their log. Called once a new archive lands, so retention costs one
+/// directory scan per archive, never per rewrite. A sidecar of a pruned log
+/// goes with it. The newest archive always stays: it holds the turns the
+/// live session no longer has.
 fn prune_archives(archive_dir: &Path) {
     let Ok(entries) = fs::read_dir(archive_dir) else {
         return;
     };
-    let mut seqs: Vec<u64> = Vec::new();
+    // (seq, bytes), oldest first.
+    let mut archives: Vec<(u64, u64)> = Vec::new();
     let mut metas: Vec<u64> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -1158,14 +1166,21 @@ fn prune_archives(archive_dir: &Path) {
             continue;
         };
         if is_jsonl(&path) {
-            seqs.push(seq);
+            let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            archives.push((seq, bytes));
         } else if path.extension().is_some_and(|e| e == ARCHIVE_META_EXT) {
             metas.push(seq);
         }
     }
-    seqs.sort_unstable();
-    let keep_from = seqs.len().saturating_sub(MAX_ARCHIVES_PER_SESSION);
-    for seq in &seqs[..keep_from] {
+    archives.sort_unstable_by_key(|(seq, _)| *seq);
+    // Count cap, then byte cap: both only ever drop from the oldest end.
+    let mut keep_from = archives.len().saturating_sub(MAX_ARCHIVES_PER_SESSION);
+    let mut total: u64 = archives[keep_from..].iter().map(|(_, bytes)| bytes).sum();
+    while keep_from + 1 < archives.len() && total > MAX_ARCHIVE_BYTES_PER_SESSION {
+        total -= archives[keep_from].1;
+        keep_from += 1;
+    }
+    for (seq, _) in &archives[..keep_from] {
         for path in [
             archive_dir.join(format!("{seq}.jsonl")),
             archive_dir.join(format!("{seq}.{ARCHIVE_META_EXT}")),
@@ -1177,7 +1192,7 @@ fn prune_archives(archive_dir: &Path) {
             }
         }
     }
-    let kept: HashSet<u64> = seqs[keep_from..].iter().copied().collect();
+    let kept: HashSet<u64> = archives[keep_from..].iter().map(|(seq, _)| *seq).collect();
     for seq in &metas {
         if kept.contains(seq) {
             continue;
@@ -2811,9 +2826,10 @@ mod tests {
     use super::canonical_key;
     use super::{
         ARCHIVE_DIR, CWD_INDEX_FILE, DATA_DIR, DEFAULT_TITLE, LOG_BLOATED, MAX_APPENDS,
-        MAX_ARCHIVES_PER_SESSION, MAX_TITLE_LEN, MSG_PREFIX, SESSION_VERSION, SESSIONS_DIR,
-        SealedBy, StoredSubagent, TAIL_BUF, generate_title, is_jsonl, jsonl_path, load_cwd_index,
-        lock_path, locks_dir, next_epoch, update_cwd_index, write_full_session,
+        MAX_ARCHIVES_PER_SESSION, MAX_ARCHIVE_BYTES_PER_SESSION, MAX_TITLE_LEN, MSG_PREFIX,
+        SESSION_VERSION, SESSIONS_DIR, SealedBy, StoredSubagent, TAIL_BUF, generate_title, is_jsonl,
+        jsonl_path, load_cwd_index, lock_path, locks_dir, next_epoch, update_cwd_index,
+        write_full_session,
     };
     use super::{
         ArchiveWindow, HistorySnapshot, LOG_FORMAT_VERSION, NEWER_LOG_FORMAT,
@@ -3892,6 +3908,66 @@ mod tests {
                 window.seq
             );
         }
+    }
+
+    /// A count alone cannot bound a session whose windows are huge. Past the
+    /// byte budget the oldest archives go too, but never the newest: it holds
+    /// the turns the live session no longer has.
+    #[test]
+    fn archive_retention_caps_total_bytes_but_keeps_the_newest() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("model", "/p");
+        session.push_message(user_message("seed"));
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let archive_round = |session: &mut TestSession, round: usize| {
+            session.push_message(user_message(&format!("turn {round}")));
+            session.save_to(&claim_for(dir, session), dir).unwrap();
+            session.replace_messages(vec![user_message(&format!("summary {round}"))]);
+            session.save_to(&claim_for(dir, session), dir).unwrap();
+        };
+        for round in 0..MAX_ARCHIVES_PER_SESSION {
+            archive_round(&mut session, round);
+        }
+        let archive_dir = archive_dir_for(dir, session.id);
+        let archives = archive_paths(dir, session.id);
+        assert_eq!(archives.len(), MAX_ARCHIVES_PER_SESSION);
+
+        // Push the set over the budget with sparse files: their apparent size
+        // counts, no bytes are actually written.
+        let pad = |path: &Path, len: u64| {
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_len(len)
+                .unwrap();
+        };
+        for path in &archives {
+            pad(path, MAX_ARCHIVE_BYTES_PER_SESSION / 2 + 1);
+        }
+        archive_round(&mut session, 9);
+
+        let kept = archive_paths(dir, session.id);
+        assert_eq!(
+            kept,
+            vec![
+                archive_dir.join("3.jsonl"),
+                archive_dir.join("4.jsonl")
+            ],
+            "the oldest window goes past the byte budget"
+        );
+        assert!(!archive_dir.join("2.meta").exists(), "pruned sidecar");
+        assert!(archive_dir.join("3.meta").exists(), "kept sidecar");
+        assert!(archive_dir.join("4.meta").exists(), "kept sidecar");
+
+        // The newest may alone exceed the budget: recovery needs it, so it
+        // stays and the ones before it go.
+        pad(&kept[1], MAX_ARCHIVE_BYTES_PER_SESSION + 1);
+        archive_round(&mut session, 10);
+
+        let kept = archive_paths(dir, session.id);
+        assert_eq!(kept, vec![archive_dir.join("5.jsonl")]);
     }
 
     /// A new name has to beat every name already there, or a fresh archive
