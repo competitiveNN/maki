@@ -2,6 +2,7 @@
 //! to list the tasks and show one.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use maki_agent::SessionMailbox;
 use maki_lua_macro::{lua_fn, lua_table};
@@ -16,7 +17,7 @@ use crate::api::util::command::{TaskRequest, UiAction, ui_json_roundtrip};
 use crate::api::util::convert::TableExt;
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
-use crate::background::BackgroundTasks;
+use crate::background::{BackgroundTasks, WaitOutcome};
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::{CANCEL_ABANDON_AFTER, is_user_action};
 
@@ -26,6 +27,14 @@ const STOP_OPTS_ERR: &str = "stop(id, opts): opts must be a table";
 const LAST_KEY: &str = "last";
 const NAME_KEY: &str = "name";
 const NAMES_SEP: &str = ", ";
+const TIMEOUT_KEY: &str = "timeout";
+const KIND_KEY: &str = "kind";
+const OUTPUT_KEY: &str = "output";
+const FINISHED_KIND: &str = "finished";
+const STILL_RUNNING_KIND: &str = "still_running";
+/// No `timeout` option: the call's own deadline decides, which a moved call
+/// has none of, so this only bounds a wait nobody can end.
+const WAIT_INDEFINITE: Duration = Duration::from_secs(3600);
 
 async fn roundtrip(
     lua: Lua,
@@ -178,6 +187,68 @@ fn asker(ctx: &LuaCtx, method: &str) -> Result<Option<MakiId>, String> {
     Ok(agent.mailbox.as_ref().map(SessionMailbox::session_id))
 }
 
+/// Waits for a background call the calling agent moved to finish, as if it
+/// had never moved: this call blocks until the moved call's final reply
+/// exists and returns it, and the run gets no notice of the end. This is
+/// how a model that moved a call with `ctx:background()` (a batch, say)
+/// puts itself back into wait mode once it has nothing else to do. With
+/// `timeout` (seconds) the wait gives up after that long, the call keeps
+/// running, and its result still arrives as a message.
+///
+/// Only a moved call can be waited for: a subagent nested in one, like a
+/// `task` in a `batch`, has no final reply of its own, and its result
+/// arrives with the call's. A call another agent moved, a stopped or
+/// finished call, or an unknown id returns an error that lists the agent's
+/// running tasks.
+///
+/// @param ctx LuaCtx The tool handler's ctx.
+/// @param id string Task id, from its receipt.
+/// @param opts table? Optional fields:
+///   `timeout` (number?) seconds to wait before giving up. Default: none,
+///   the call's own deadline decides.
+/// @return (table|nil, string|nil) `{kind = "finished", name, output}` with
+///   the call's final reply, `{kind = "still_running", name}` when the
+///   timeout hit, or nil and an error.
+/// @example
+/// local waited, err = maki.task.wait(ctx, input.id)
+/// if waited and waited.kind == "finished" then
+///   return waited.output
+/// end
+#[lua_fn]
+async fn wait(
+    lua: Lua,
+    ctx: UserDataRef<LuaCtx>,
+    id: String,
+    opts: Option<Table>,
+) -> LuaResult<Pair<Table>> {
+    let timeout = opts
+        .as_ref()
+        .and_then(|opts| opts.opt::<f64>(TIMEOUT_KEY).ok().flatten());
+    let asker = try_pair!(asker(&ctx, "maki.task.wait"));
+    drop(ctx);
+    let wait = timeout.map_or(WAIT_INDEFINITE, |secs| {
+        Duration::from_secs_f64(secs.max(0.0))
+    });
+    let outcome = try_pair!(
+        BackgroundTasks::of(&lua)
+            .wait_by_model(asker, &id, wait)
+            .await
+    );
+    let waited = lua.create_table()?;
+    match outcome {
+        WaitOutcome::Finished { name, output } => {
+            waited.set(KIND_KEY, FINISHED_KIND)?;
+            waited.set(NAME_KEY, name)?;
+            waited.set(OUTPUT_KEY, output)?;
+        }
+        WaitOutcome::StillRunning { name } => {
+            waited.set(KIND_KEY, STILL_RUNNING_KIND)?;
+            waited.set(NAME_KEY, name)?;
+        }
+    }
+    Ok((Some(waited), None))
+}
+
 /// Messages a background subagent that the calling agent moved, the way the
 /// `task_message` tool does. The subagent reads it as an interrupt from its
 /// parent once its current turn ends, and one still waiting for a slot reads
@@ -271,7 +342,7 @@ lua_table! {
         tx: Option<UnboundedSender<UiAction>>,
         perms: &PluginPermissions,
     ),
-    DOCS [list(tx), focus(tx), remove(perms, tx), stop(tx), send, messages(perms)]
+    DOCS [list(tx), focus(tx), remove(perms, tx), stop(tx), wait, send, messages(perms)]
 }
 
 #[cfg(test)]

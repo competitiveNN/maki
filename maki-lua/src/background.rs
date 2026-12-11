@@ -22,7 +22,7 @@ use maki_storage::id::MakiId;
 use mlua::Lua;
 use serde::Serialize;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
 use crate::api::session::not_live;
@@ -30,6 +30,9 @@ use crate::api::util::command::UiAction;
 
 pub(crate) const NONE_RUNNING: &str = "none running";
 pub(crate) const NO_RUNNING_TASK: &str = "no running background task";
+/// The model waited a moved call back into its turn and it finished while
+/// the wait was being set up, so there is no final reply left to take.
+pub(crate) const WAIT_RACED_END: &str = "already finished; its result arrives as a message";
 pub(crate) const NO_RUNNING_SUBAGENT: &str = "no running background subagent with id";
 const RUNNING_LIST: &str = "running:";
 pub(crate) const RUN_ENDED: &str = "the run this call reports to has ended";
@@ -187,6 +190,15 @@ impl BackgroundTask {
             }
     }
 
+    /// What `asker` may wait for with `task_wait`: a moved call that has not
+    /// been stopped and whose final reply is not in yet.
+    fn waitable_by(&self, asker: Option<MakiId>) -> bool {
+        self.answers(asker)
+            && matches!(self.info.kind, Kind::Call { .. })
+            && self.stopped.is_none()
+            && !self.replied
+    }
+
     /// The notice text the model reads, the line the transcript shows, and
     /// how the task ended.
     fn notice(&self, done: &ToolDoneEvent, output: &str) -> (String, String, TaskEnd) {
@@ -216,6 +228,16 @@ pub(crate) struct ModelStop {
     /// the session did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) parent: Option<String>,
+}
+
+/// What `maki.task.wait(ctx)` hands Lua. `Finished` takes the final reply
+/// instead of the run's notice; `StillRunning` is the deadline case, where
+/// the call keeps running and its result still arrives as a message.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum WaitOutcome {
+    Finished { name: String, output: String },
+    StillRunning { name: String },
 }
 
 /// What `maki.agent.list()` and `/tasks` show.
@@ -290,10 +312,44 @@ impl Drop for MovedEnd {
 #[derive(Clone, Default)]
 pub(crate) struct BackgroundTasks {
     entries: Arc<Mutex<Vec<BackgroundTask>>>,
-    /// The model's `task_stop`, parked until the final reply of the call it
-    /// stopped. Whoever removes the sender decides who gets the output.
-    /// Locked after `entries` when both are, never the other way round.
-    waiters: Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>,
+    /// A model's `task_stop`/`task_wait` parked on a call's final reply:
+    /// one `watch` per call, so a stop and a wait on the same call both
+    /// see the reply, and a counter of the receivers still parked on it,
+    /// so a timed-out stop/wait withdraws its slot and the late reply
+    /// reaches the run as a notice again. Locked after `entries` when
+    /// both are, never otherwise.
+    waiters: Arc<Mutex<HashMap<String, ParkedWait>>>,
+}
+
+/// One call's reply slot: the `watch` its parked stop/wait receivers read,
+/// and how many are still parked on it.
+struct ParkedWait {
+    tx: watch::Sender<Option<String>>,
+    parked: usize,
+}
+
+/// A model's stop/wait receiver on a moved call's final reply. Dropping it
+/// withdraws the park: the last receiver out drops the slot.
+struct Waiter {
+    registry: BackgroundTasks,
+    id: String,
+    rx: watch::Receiver<Option<String>>,
+}
+
+impl Waiter {
+    fn output(&self) -> Option<String> {
+        self.rx.borrow().clone()
+    }
+
+    async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        self.rx.changed().await
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        self.registry.withdraw(&self.id);
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -325,6 +381,37 @@ fn not_found<'a>(
 fn subagent_not_found(entries: &[BackgroundTask], asker: Option<MakiId>, id: &str) -> String {
     let running = entries.iter().filter(|e| e.session_for(asker).is_some());
     not_found(NO_RUNNING_SUBAGENT, id, running)
+}
+
+impl BackgroundTasks {
+    /// Parks on `id`'s final reply, creating the `watch` when none is
+    /// parked yet. Later parkers subscribe to the same slot.
+    fn park(&self, id: &str) -> Waiter {
+        let mut waiters = lock(&self.waiters);
+        let parked = waiters.entry(id.to_owned()).or_insert_with(|| ParkedWait {
+            tx: watch::channel(None).0,
+            parked: 0,
+        });
+        parked.parked += 1;
+        Waiter {
+            registry: self.clone(),
+            id: id.to_owned(),
+            rx: parked.tx.subscribe(),
+        }
+    }
+
+    /// One parked receiver of `id` left: the last out drops the slot, so
+    /// its late reply reaches the run as a notice again.
+    fn withdraw(&self, id: &str) {
+        let mut waiters = lock(&self.waiters);
+        let Some(parked) = waiters.get_mut(id) else {
+            return;
+        };
+        parked.parked -= 1;
+        if parked.parked == 0 {
+            waiters.remove(id);
+        }
+    }
 }
 
 impl BackgroundTasks {
@@ -471,24 +558,115 @@ impl BackgroundTasks {
         let Some(mut reply) = reply else {
             return Ok(stopped);
         };
-        let arrived = timeout_at(deadline, &mut reply)
+        let arrived = timeout_at(deadline, reply.changed())
             .await
             .ok()
-            .and_then(Result::ok);
-        stopped.output = arrived.or_else(|| {
-            lock(&self.waiters).remove(id);
-            reply.try_recv().ok()
-        });
+            .and_then(|_| reply.output());
+        // Dropping `reply` here withdraws the park, so a late reply still
+        // reaches the run as a quiet notice.
+        stopped.output = arrived.or_else(|| reply.output());
         Ok(stopped)
     }
 
-    /// The final reply to wait on, which only a call has, and the stop so
-    /// far.
+    /// The final reply of a moved call `mailbox` moved: the model blocks in
+    /// its turn until the call ends, as if it had never moved, and returns
+    /// its final reply. This call takes that reply instead of the run's
+    /// notice, under the same lock `deliver` uses, so exactly one side
+    /// gets it. `WaitOutcome::StillRunning` is the deadline case: the
+    /// call keeps running and its result still arrives as a message.
+    pub(crate) async fn wait_by_model(
+        &self,
+        mailbox: Option<MakiId>,
+        id: &str,
+        wait: Duration,
+    ) -> Result<WaitOutcome, String> {
+        let (mut reply, name, end) = {
+            let entries = self.locked();
+            let waitable = || entries.iter().filter(|e| e.waitable_by(mailbox));
+            let Some(target) = entries
+                .iter()
+                .filter(|e| e.info.id == id)
+                .find(|e| matches!(e.info.kind, Kind::Call { .. }))
+            else {
+                let named = waitable().find(|e| e.info.id == id);
+                if named.is_some() {
+                    return Err(format!(
+                        "{id} is not a moved call to wait for; its result arrives as a message"
+                    ));
+                }
+                // The entry is gone: either `deliver` already settled its
+                // receipt — the wait raced the end and its answer is still
+                // queued — or the id never was this run's moved call.
+                if mailbox
+                    .map(SessionMailbox::register)
+                    .is_some_and(|own| own.queued_end(id).is_some())
+                {
+                    return Err(WAIT_RACED_END.to_owned());
+                }
+                return Err(not_found(NO_RUNNING_TASK, id, waitable()));
+            };
+            if !target.answers(mailbox) {
+                return Err(not_found(
+                    NO_RUNNING_TASK,
+                    id,
+                    entries.iter().filter(|e| e.waitable_by(mailbox)),
+                ));
+            }
+            if target.replied {
+                return Err(WAIT_RACED_END.to_owned());
+            }
+            if target.stopped.is_some() {
+                return Err(format!(
+                    "{id} was already stopped; its result arrives as a message"
+                ));
+            }
+            let reply = self.park(id);
+            let end = target.mailbox.as_ref().and_then(|own| own.queued_end(id));
+            (reply, target.info.name.clone(), end)
+        };
+        // The reply may have landed between the lookup and parking, in
+        // which case `deliver` settled the receipt already and sent us
+        // nothing: a queued answer is the only copy left, and it belongs
+        // to the mailbox, not to this wait.
+        if let Some(output) = reply.output() {
+            return Ok(WaitOutcome::Finished { name, output });
+        }
+        if end.is_some() {
+            return Err(WAIT_RACED_END.to_owned());
+        }
+        match timeout_at(Instant::now() + wait, reply.changed()).await {
+            Ok(Ok(())) => match reply.output() {
+                Some(output) => Ok(WaitOutcome::Finished { name, output }),
+                None => Err(WAIT_RACED_END.to_owned()),
+            },
+            Ok(Err(_)) => Err(WAIT_RACED_END.to_owned()),
+            Err(_) => match reply.output() {
+                // Lost the race to `deliver` by nothing: the output is
+                // ours to return, and the receipt settled quietly.
+                Some(output) => Ok(WaitOutcome::Finished { name, output }),
+                None => {
+                    let end = self
+                        .locked()
+                        .iter()
+                        .find(|e| e.info.id == id)
+                        .and_then(|e| e.mailbox.as_ref())
+                        .and_then(|own| own.queued_end(id));
+                    if end.is_some() {
+                        Err(WAIT_RACED_END.to_owned())
+                    } else {
+                        Ok(WaitOutcome::StillRunning { name })
+                    }
+                }
+            },
+        }
+    }
+
+    /// A parked model's stop/wait receiver on a moved call's final reply.
     fn begin_model_stop(
         &self,
         mailbox: Option<MakiId>,
         id: &str,
-    ) -> Result<(Option<oneshot::Receiver<String>>, ModelStop), String> {
+    ) -> Result<(Option<Waiter>, ModelStop), String> {
         let (reply, stopped) = {
             let entries = self.locked();
             let stoppable = || entries.iter().filter(|e| e.stoppable_by(mailbox));
@@ -497,11 +675,7 @@ impl BackgroundTasks {
             };
             // `deliver` needs this lock too. Parking the waiter before we let
             // go means a final reply can't land in the gap and go unseen.
-            let reply = target.is_call().then(|| {
-                let (waiter, reply) = oneshot::channel();
-                lock(&self.waiters).insert(id.to_owned(), waiter);
-                reply
-            });
+            let reply = target.is_call().then(|| self.park(id));
             let stopped = ModelStop {
                 output: None,
                 name: target.info.name.clone(),
@@ -628,12 +802,16 @@ impl BackgroundTasks {
         Some(entries.remove(at))
     }
 
-    /// Under the lock the timeout path takes to withdraw, so the output goes to
-    /// exactly one of the stop and the run's mailbox.
+    /// Publishes the final reply to whoever parked on `id` — stop, wait, or
+    /// both — and reports whether anyone was listening, so the run gets no
+    /// notice of the end then.
     fn hand_to_waiter(&self, id: &str, output: &str) -> bool {
-        lock(&self.waiters)
-            .remove(id)
-            .is_some_and(|waiter| waiter.send(output.to_owned()).is_ok())
+        let waiters = lock(&self.waiters);
+        let Some(parked) = waiters.get(id) else {
+            return false;
+        };
+        let _ = parked.tx.send(Some(output.to_owned()));
+        true
     }
 
     /// A moved call whose receipt never reached the model: the dispatcher
@@ -1149,6 +1327,90 @@ pub(crate) mod tests {
         registry.deliver(CALL_ID, done(OUTPUT, false), None);
 
         assert_eq!(mailbox.drain().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn model_wait_takes_the_final_reply_and_leaves_the_chat_no_notice() {
+        let session = MakiId::generate();
+        let (mailbox, _seed) = live(session);
+        let (registry, _token) = registry_with_call(session);
+
+        let (waited, ()) = tokio::join!(
+            registry.wait_by_model(Some(session), CALL_ID, FOREVER),
+            async { registry.deliver(CALL_ID, done(OUTPUT, false), None) },
+        );
+
+        assert_eq!(
+            waited,
+            Ok(WaitOutcome::Finished {
+                name: SUMMARY.to_owned(),
+                output: OUTPUT.to_owned(),
+            })
+        );
+        assert!(!registry.contains(CALL_ID));
+        assert!(mailbox.unsettled().is_empty());
+        assert!(mailbox.drain().is_empty());
+    }
+
+    #[tokio::test]
+    async fn model_wait_that_times_out_leaves_the_call_running_for_its_notice() {
+        let session = MakiId::generate();
+        let (mailbox, _seed) = live(session);
+        let (registry, _token) = registry_with_call(session);
+
+        let waited = registry
+            .wait_by_model(Some(session), CALL_ID, Duration::ZERO)
+            .await;
+
+        assert_eq!(
+            waited,
+            Ok(WaitOutcome::StillRunning {
+                name: SUMMARY.to_owned(),
+            })
+        );
+        assert!(registry.contains(CALL_ID));
+
+        registry.deliver(CALL_ID, done(OUTPUT, false), None);
+
+        assert_eq!(mailbox.drain().len(), 1);
+        assert!(mailbox.unsettled().is_empty());
+    }
+
+    #[tokio::test]
+    async fn model_wait_refuses_what_the_callers_run_did_not_move() {
+        let chat = MakiId::generate();
+        let _live = live(chat);
+        let subagent = SessionMailbox::register(MakiId::generate());
+        let registry = BackgroundTasks::default();
+        let (call, _token) = call_entry(chat, CALL_ID);
+        registry.register(call).unwrap();
+
+        let refused = registry
+            .wait_by_model(Some(subagent.session_id()), CALL_ID, FOREVER)
+            .await;
+
+        assert_eq!(
+            refused,
+            Err(format!("{NO_RUNNING_TASK} {CALL_ID}; {NONE_RUNNING}"))
+        );
+        assert!(registry.contains(CALL_ID));
+    }
+
+    #[tokio::test]
+    async fn model_wait_of_a_finished_call_reports_the_race() {
+        let session = MakiId::generate();
+        let (mailbox, _seed) = live(session);
+        let (registry, _token) = registry_with_call(session);
+        registry.deliver(CALL_ID, done(OUTPUT, false), None);
+        // The notice is still queued: the wait raced the end instead of
+        // taking the reply.
+        assert_eq!(mailbox.queued_end(CALL_ID), Some(TaskEnd::Finished));
+
+        let waited = registry
+            .wait_by_model(Some(session), CALL_ID, FOREVER)
+            .await;
+
+        assert_eq!(waited, Err(WAIT_RACED_END.to_owned()));
     }
 
     enum Asker {
