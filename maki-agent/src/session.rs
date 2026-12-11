@@ -30,10 +30,29 @@ pub type StoredSession = Session<Message, TokenUsage, ToolOutput>;
 /// Drops text outputs the main transcript's `ToolResult` already carries
 /// verbatim. A structured output still needs its `Out` record: the result text
 /// cannot rebuild its display. A text output with plugin state, or one whose
-/// text is not the stored result, stays too. Subagent transcripts are not
-/// consulted: a task tab renders its rows from the Out records after a
-/// reload, so theirs stay. Idempotent.
+/// text is not the stored result, stays too. An id that also appears in a
+/// subagent transcript stays regardless: a task tab renders its rows from the
+/// Out records after a reload, so a shared id must not lose its record just
+/// because the main transcript duplicates it. Idempotent.
 pub fn prune_duplicate_tool_outputs(session: &mut StoredSession) {
+    // Ids a subagent transcript carries: their Out records are the task
+    // tab's display source, so the main transcript's duplicate never drops
+    // them. (Ids are unique per call in practice; this guards the mixed
+    // case the doc above promises.) Both call and result blocks count: a
+    // transcript row renders from the record either way.
+    let subagent_ids: std::collections::HashSet<&str> = session
+        .subagent_messages()
+        .values()
+        .flat_map(|msgs| msgs.iter())
+        .flat_map(|m| &m.content)
+        .filter_map(|block| match block {
+            maki_providers::ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+            maki_providers::ContentBlock::ToolResult { tool_use_id, .. } => {
+                Some(tool_use_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
     let mut duplicated = std::collections::HashSet::new();
     for message in session.messages() {
         for block in &message.content {
@@ -57,7 +76,7 @@ pub fn prune_duplicate_tool_outputs(session: &mut StoredSession) {
                 ToolOutput::Batch { text } => text,
                 _ => continue,
             };
-            if text == content {
+            if text == content && !subagent_ids.contains(tool_use_id.as_str()) {
                 duplicated.insert(tool_use_id.clone());
             }
         }
@@ -811,22 +830,6 @@ mod tests {
             session.insert_tool_output(id.into(), Arc::new(output));
         }
 
-        // A subagent's transcript also carries the result text, but its Out
-        // record is what the task tab renders after a reload, so it stays.
-        session.set_subagent_messages(
-            BACKGROUND_TASK_ID.into(),
-            vec![Message {
-                role: Role::User,
-                content: vec![ContentBlock::tool_result(
-                    "toolu_plain",
-                    "plain output",
-                    false,
-                )],
-                ..Default::default()
-            }],
-            |m| m.tool_uses().map(|(id, _, _)| id.to_owned()).collect(),
-        );
-
         let claim = SessionClaim::acquire(session_id(), &dir).expect("claim the session");
         persist_stored(&mut session, &claim).expect("save writes the log");
 
@@ -861,6 +864,46 @@ mod tests {
         assert!(
             !session.tool_outputs().contains_key("toolu_big"),
             "oversized duplicate survived as a capped copy"
+        );
+    }
+
+    /// An id the main transcript duplicates but a subagent transcript also
+    /// carries keeps its Out record: the task tab renders from it.
+    #[test]
+    fn prune_keeps_outputs_a_subagent_transcript_also_carries() {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.push_message(Message {
+            role: Role::User,
+            content: vec![ContentBlock::tool_result(
+                "toolu_shared",
+                "shared output",
+                false,
+            )],
+            ..Default::default()
+        });
+        session.insert_tool_output(
+            "toolu_shared".into(),
+            Arc::new(ToolOutput::Plain("shared output".into())),
+        );
+        session.set_subagent_messages(
+            BACKGROUND_TASK_ID.into(),
+            vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result(
+                    "toolu_shared",
+                    "shared output",
+                    false,
+                )],
+                ..Default::default()
+            }],
+            |m| m.tool_uses().map(|(id, _, _)| id.to_owned()).collect(),
+        );
+
+        prune_diff_outputs(&mut session);
+
+        assert!(
+            session.tool_outputs().contains_key("toolu_shared"),
+            "subagent-carried output was dropped as a main-transcript duplicate"
         );
     }
 
