@@ -77,6 +77,12 @@ pub fn prune_duplicate_tool_outputs(session: &mut StoredSession) {
 /// an export is a faithful transcript.
 pub fn prune_diff_outputs(session: &mut StoredSession) {
     for output in session.tool_outputs_mut().values_mut() {
+        // Under-cap outputs keep their allocation: `Arc::make_mut` here would
+        // deep-clone shared outputs (the UI writer's session Arc is shared
+        // with the live tab) on every persist, for zero change.
+        if !output.needs_prune() {
+            continue;
+        }
         let output = Arc::make_mut(output);
         output.prune_diff_snapshots();
         output.prune_oversized_text();
@@ -745,6 +751,27 @@ mod tests {
             ptr,
             "pruning a pruned session is a no-op"
         );
+    }
+
+    /// An under-cap output shared with another holder (the UI writer's
+    /// session Arc is shared with the live tab) must keep its allocation on
+    /// the FIRST prune pass too: `Arc::make_mut` before the cap check cloned
+    /// every tool output on every flush for zero change.
+    #[test]
+    fn prune_leaves_shared_under_cap_outputs_untouched() {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.insert_tool_output(
+            "toolu_small".into(),
+            Arc::new(ToolOutput::Plain("small output".into())),
+        );
+        let shared = Arc::clone(session.tool_outputs().get("toolu_small").unwrap());
+        let ptr = Arc::as_ptr(&shared);
+
+        prune_diff_outputs(&mut session);
+
+        let after = session.tool_outputs().get("toolu_small").unwrap();
+        assert_eq!(Arc::as_ptr(after), ptr, "under-cap output was cloned");
+        assert!(Arc::ptr_eq(after, &shared), "session no longer shares it");
     }
 
     /// A tool result already carries its text, so the Out record beside it is

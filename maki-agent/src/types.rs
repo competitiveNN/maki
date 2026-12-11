@@ -355,6 +355,26 @@ impl ToolOutput {
         }
     }
 
+    /// Whether [`Self::prune_oversized_text`] or [`Self::prune_diff_snapshots`]
+    /// would change this value. Callers holding shared `Arc<ToolOutput>`s
+    /// test this first, so an under-cap output keeps its allocation instead
+    /// of paying an `Arc::make_mut` deep clone on every persist pass.
+    pub fn needs_prune(&self) -> bool {
+        match self {
+            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => {
+                t.text.len() > MAX_STORED_OUTPUT_BYTES
+            }
+            Self::Batch { text } => text.len() > MAX_STORED_OUTPUT_BYTES,
+            Self::ReadCode { lines, .. } | Self::WriteCode { lines, .. } => {
+                lines.iter().map(|l| l.len() + 1).sum::<usize>() > MAX_STORED_OUTPUT_BYTES
+            }
+            Self::Diff { before, after, .. } => {
+                before.len() + after.len() > crate::diff::MAX_SNAPSHOT_BYTES
+            }
+            _ => false,
+        }
+    }
+
     /// Truncate oversized text to [`MAX_STORED_OUTPUT_BYTES`], keeping a short
     /// marker. Returns whether anything was pruned. Idempotent.
     ///
