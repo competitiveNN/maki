@@ -57,6 +57,12 @@ const LOG_BLOATED: &str = "too many stale meta records";
 /// Every append leaves a whole meta record behind and only the last one is ever
 /// read. Past this many, the log is rewritten and they all go away at once.
 const MAX_APPENDS: usize = 512;
+
+/// Frame appends between meta records when meta's structural fields are
+/// unchanged. A meta record carries the whole history (subagents, per-model
+/// usage), so writing it every append multiplies the log; the loader keeps
+/// only the last one.
+const META_EVERY_APPENDS: usize = 8;
 /// Where a rewrite that drops turns parks the log first, as `archive/<id>/`.
 const ARCHIVE_DIR: &str = "archive";
 /// Beside `<seq>.jsonl`, what sealed that window.
@@ -889,7 +895,34 @@ pub struct SessionLog {
     /// Serialized trailing meta record; lets `append` persist meta-only
     /// changes (title, draft, updated_at) instead of dropping them.
     saved_meta: Vec<u8>,
+    /// Structural meta at the last meta write, to tell a real change from a
+    /// counter bump.
+    saved_structural: StructuralMeta,
+    /// Frame appends since the last meta record.
+    appends_since_meta: usize,
     saved_frame: Option<Arc<StoredFrame>>,
+}
+
+/// The meta fields whose change must reach disk on the next append. Token
+/// usage and timestamps are left out: they move every turn, and the last meta
+/// record (or the next rewrite) carries them.
+#[derive(Clone, PartialEq)]
+struct StructuralMeta {
+    title: String,
+    subagents: Vec<StoredSubagent>,
+    usage_by_model: HashMap<String, StoredTokenUsage>,
+    meta: SessionMeta,
+}
+
+impl StructuralMeta {
+    fn of<M, U, T>(session: &Session<M, U, T>) -> Self {
+        Self {
+            title: session.title.clone(),
+            subagents: session.subagents.clone(),
+            usage_by_model: session.usage_by_model.clone(),
+            meta: session.meta.clone(),
+        }
+    }
 }
 
 fn sub_msg_snapshot<M>(map: &HashMap<String, Arc<Vec<M>>>) -> HashMap<String, usize> {
@@ -1350,10 +1383,22 @@ impl SessionLog {
         }
 
         let meta = meta_record(session)?;
-        if buf.is_empty() && meta == self.saved_meta {
+        let structural = StructuralMeta::of(session);
+        let frames_written = !buf.is_empty();
+        // Meta-only appends keep the old rule: write iff the bytes changed.
+        // With frames written, meta goes out on a structural change or every
+        // META_EVERY_APPENDS appends, so counters may lag by that much.
+        let write_meta = if frames_written {
+            structural != self.saved_structural || self.appends_since_meta >= META_EVERY_APPENDS
+        } else {
+            meta != self.saved_meta
+        };
+        if !frames_written && !write_meta {
             return Ok(());
         }
-        buf.extend_from_slice(&meta);
+        if write_meta {
+            buf.extend_from_slice(&meta);
+        }
 
         if let Err(e) = self
             .file
@@ -1374,7 +1419,13 @@ impl SessionLog {
         for (sub_id, count) in new_sub_counts {
             self.saved_sub_msg_counts.insert(sub_id, count);
         }
-        self.saved_meta = meta;
+        if write_meta {
+            self.saved_meta = meta;
+            self.saved_structural = structural;
+            self.appends_since_meta = 0;
+        } else if frames_written {
+            self.appends_since_meta += 1;
+        }
         if frame_changed {
             self.saved_frame = session.frame.clone();
         }
@@ -1400,6 +1451,8 @@ impl SessionLog {
             saved_tool_ids: session.tool_outputs.keys().cloned().collect(),
             saved_sub_msg_counts: sub_msg_snapshot(&session.subagent_messages),
             saved_meta: meta_record(session).unwrap_or_default(),
+            saved_structural: StructuralMeta::of(session),
+            appends_since_meta: 0,
             saved_frame: session.frame.clone(),
         }
     }
@@ -1616,7 +1669,9 @@ where
 
     loop {
         line.clear();
-        let n = reader.read_until(b'\n', &mut line).map_err(StorageError::from)?;
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .map_err(StorageError::from)?;
         if n == 0 {
             break;
         }
@@ -2831,9 +2886,9 @@ mod tests {
     use super::canonical_key;
     use super::{
         ARCHIVE_DIR, CWD_INDEX_FILE, DATA_DIR, DEFAULT_TITLE, LOG_BLOATED, MAX_APPENDS,
-        MAX_ARCHIVES_PER_SESSION, MAX_ARCHIVE_BYTES_PER_SESSION, MAX_TITLE_LEN, MSG_PREFIX,
-        SESSION_VERSION, SESSIONS_DIR, SealedBy, StoredSubagent, TAIL_BUF, generate_title, is_jsonl,
-        jsonl_path, load_cwd_index, lock_path, locks_dir, next_epoch, update_cwd_index,
+        MAX_ARCHIVE_BYTES_PER_SESSION, MAX_ARCHIVES_PER_SESSION, MAX_TITLE_LEN, MSG_PREFIX,
+        SESSION_VERSION, SESSIONS_DIR, SealedBy, StoredSubagent, TAIL_BUF, generate_title,
+        is_jsonl, jsonl_path, load_cwd_index, lock_path, locks_dir, next_epoch, update_cwd_index,
         write_full_session,
     };
     use super::{
@@ -3957,10 +4012,7 @@ mod tests {
         let kept = archive_paths(dir, session.id);
         assert_eq!(
             kept,
-            vec![
-                archive_dir.join("3.jsonl"),
-                archive_dir.join("4.jsonl")
-            ],
+            vec![archive_dir.join("3.jsonl"), archive_dir.join("4.jsonl")],
             "the oldest window goes past the byte budget"
         );
         assert!(!archive_dir.join("2.meta").exists(), "pruned sidecar");
@@ -4208,6 +4260,37 @@ mod tests {
         let loaded = TestSession::load_from(session.id, dir).unwrap();
         assert_eq!(loaded.title, "renamed");
         assert_eq!(loaded.updated_at, 42);
+    }
+
+    /// A meta record repeats the whole history, so one per append bloats the
+    /// log. Counter-only changes must ride along with the cadence instead.
+    #[test]
+    fn append_throttles_meta_when_only_counters_change() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.push_message(user_message("start"));
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+
+        let appends = 40;
+        for i in 0..appends {
+            session.token_usage = json!({ "input": i, "output": i });
+            session.push_message(assistant_message(&format!("turn {i}")));
+            log.append(&claim_for(dir, &session), &session).unwrap();
+        }
+
+        let path = jsonl_path(dir, session.id);
+        let text = fs::read_to_string(&path).unwrap();
+        let meta_lines = text.lines().filter(|l| l.contains(r#""t":"meta""#)).count();
+        assert!(
+            meta_lines <= appends / 4,
+            "{meta_lines} meta lines for {appends} appends"
+        );
+
+        // A rewrite writes the full meta, so the last counters survive.
+        SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.token_usage, session.token_usage);
     }
 
     #[test]
@@ -5499,7 +5582,13 @@ mod tests {
         let mut session: Arc<TestSession> = Arc::new(Session::new("m", "/project"));
         let meta = session.meta.clone();
 
-        Session::checkpoint(&mut session, Some(&produced), meta.clone(), Value::Null, &counting);
+        Session::checkpoint(
+            &mut session,
+            Some(&produced),
+            meta.clone(),
+            Value::Null,
+            &counting,
+        );
         assert_eq!(
             scans.load(Ordering::Relaxed),
             1,
@@ -5508,7 +5597,13 @@ mod tests {
 
         for step in 0..3 {
             Arc::make_mut(&mut produced.messages).push(assistant_message(&format!("reply-{step}")));
-            Session::checkpoint(&mut session, Some(&produced), meta.clone(), Value::Null, &counting);
+            Session::checkpoint(
+                &mut session,
+                Some(&produced),
+                meta.clone(),
+                Value::Null,
+                &counting,
+            );
             assert_eq!(session.messages().len(), 2 + step, "the append did land");
         }
         assert_eq!(
@@ -5522,7 +5617,10 @@ mod tests {
         let rewritten = HistorySnapshot::new(vec![user_message("turn-one")]);
         let before = scans.load(Ordering::Relaxed);
         Session::checkpoint(&mut session, Some(&rewritten), meta, Value::Null, &counting);
-        assert!(scans.load(Ordering::Relaxed) > before, "a rewritten log did scan");
+        assert!(
+            scans.load(Ordering::Relaxed) > before,
+            "a rewritten log did scan"
+        );
         assert!(!session.tool_outputs().contains_key("reply-0"));
         assert!(session.tool_outputs().contains_key("turn-one"));
     }
