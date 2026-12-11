@@ -279,8 +279,9 @@ pub struct CommandPalette {
     lua_reader: LuaCommandReader,
     lua_commands: Vec<LuaCommandInfo>,
     lua_generation: u64,
-    /// Built on first sync (typing `/`); a palette per session tab
-    /// otherwise keeps nucleo's per-core worker pools resident.
+    /// Built on first sync (typing `/`), dropped by `close`. Keeping it alive
+    /// between opens would leave nucleo's per-core worker pools resident for
+    /// the tab's whole lifetime.
     nucleo: Option<Nucleo<CommandItem>>,
     matcher: Matcher,
     current_arg_count: usize,
@@ -592,6 +593,9 @@ impl CommandPalette {
     }
 
     pub fn close(&mut self) {
+        // Drop nucleo so its worker pools die with the open palette; the next
+        // sync rebuilds it.
+        self.nucleo = None;
         self.filtered.clear();
         self.scroll_offset = 0;
         self.current_arg_count = 0;
