@@ -370,9 +370,12 @@ pub(crate) mod transport {
 /// Points every per-user directory at a fresh temp dir and clears every
 /// `<SLUG>_BASE_URL` override, so a test reads none of this machine's
 /// `providers.toml` or stored credentials and writes its own. Other variables
-/// stay, API keys and host overrides like `OLLAMA_HOST` included. Call it
-/// first, since the base dirs are resolved once per process, and keep the
-/// guard for the whole test.
+/// stay, API keys and host overrides like `OLLAMA_HOST` included. Base-dir
+/// resolution follows the current env per call (see `paths::strategy`), so a
+/// late call cannot strand the test in the real dirs — but concurrent tests
+/// in one threaded binary still share the env, so env-mutating tests must
+/// also be `#[serial]` (and nextest's per-process isolation is the only
+/// supported full-suite path regardless). Keep the guard for the whole test.
 pub fn isolated_home() -> TempDir {
     assert!(std::env::var_os(NEXTEST_VAR).is_some(), "{NOT_NEXTEST}");
     let home = TempDir::new().expect(TEMPDIR_FAILED);
