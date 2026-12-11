@@ -365,14 +365,17 @@ impl InputBox {
 
     /// A recall opens the command palette on a `/` text with nobody holding
     /// it to the plugins that wrote it, and the palette matches loosely, so
-    /// a `/yol` a plugin wrote would come back as the user's `/yolo`.
+    /// a `/yol` a plugin wrote would come back as the user's `/yolo`. Such a
+    /// text stays out of history.
     pub fn submit(&mut self) -> Option<Submission> {
         let text = sent_text(self.buffer.value()).to_string();
         let images = mem::take(&mut self.pending_images);
         if text.is_empty() && images.is_empty() {
             return None;
         }
-        self.history.push(text.clone());
+        if !(text.starts_with(COMMAND_PREFIX) && !self.buffer.writers().is_empty()) {
+            self.history.push(text.clone());
+        }
         self.discard();
         Some(Submission { text, images })
     }
@@ -948,6 +951,24 @@ mod tests {
         input.buffer.add_line();
         type_text(&mut input, "line2");
         assert_eq!(input.submit().unwrap().text, "line1\nline2");
+    }
+
+    /// A plugin-written `/` text stays out of history (recall would open
+    /// the palette with nobody holding it to that plugin); the user's own
+    /// typed slash command is kept.
+    #[test]
+    fn submit_keeps_typed_slash_out_of_history_when_a_plugin_wrote_it() {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        type_text(&mut input, "/yol");
+        input.buffer.add_writer(&maki_lua::PluginReach::new(
+            maki_lua::PluginPermissions::trusted(),
+        ));
+        assert_eq!(input.submit().unwrap().text, "/yol");
+        assert!(input.history().is_empty(), "plugin-written slash text kept out");
+
+        type_text(&mut input, "/yol");
+        assert_eq!(input.submit().unwrap().text, "/yol");
+        assert!(!input.history().is_empty(), "user-typed slash text kept");
     }
 
     #[test_case("hello\\",  0, false => "hello\n"  ; "at_the_end")]
