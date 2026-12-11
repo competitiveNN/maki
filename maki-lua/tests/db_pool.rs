@@ -95,7 +95,7 @@ maki.api.register_tool({{
     db:execute("CREATE TABLE t (x INTEGER)")
     db:execute("INSERT INTO t VALUES (1)")
     db:close()
-    os.remove({path_lua})
+    maki.fs.rm({path_lua})
     local db2 = maki.db.open({path_lua})
     db2:execute("CREATE TABLE t (x INTEGER)")
     db2:execute("INSERT INTO t VALUES (2)")
