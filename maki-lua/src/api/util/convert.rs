@@ -188,11 +188,13 @@ pub(crate) fn json_to_lua(lua: &Lua, value: &JsonValue) -> LuaResult<Value> {
 /// [`json_to_lua`] for a payload a plugin reads once, like tool input or hook
 /// values, with at most [`MAX_CONVERT_BYTES`] of string content. Past the
 /// budget strings are cut at a char boundary and containers stop adding
-/// elements; any container that lost content gains `truncated = true`
+/// elements; every container that lost content gains `truncated = true`
 /// (the same flag `maki.fn`/`maki.fs` use for an incomplete listing), so a
 /// handler can tell a short payload from a cut one instead of guessing.
 /// The flag is only ever added over budget — an exact conversion that fits
-/// keeps its shape, so round-trips stay exact.
+/// keeps its shape, so round-trips stay exact. On the way back through
+/// [`lua_to_json_within`] a synthetic flag is dropped again, so a
+/// pass-through layer returns the original JSON, not `{"truncated": true}`.
 pub(crate) fn json_to_lua_bounded(lua: &Lua, value: &JsonValue) -> LuaResult<Value> {
     json_to_lua_budgeted(lua, value, &Luanil::ALL, MAX_CONVERT_BYTES)
 }
@@ -217,14 +219,7 @@ fn json_to_lua_budgeted(
 ) -> LuaResult<Value> {
     let mut budget = Some(budget);
     let mut cut = false;
-    let result = json_to_lua_inner(lua, value, luanil, &mut budget, &mut cut)?;
-    if cut && let Value::Table(table) = &result {
-        // Free: the flag is set after the budget is spent, so it costs no
-        // payload bytes. Only containers can carry it; a top-level cut
-        // string stays bare (its handler sees a shorter string).
-        table.set("truncated", true)?;
-    }
-    Ok(result)
+    json_to_lua_inner(lua, value, luanil, &mut budget, &mut cut)
 }
 
 /// `budget` is the string bytes left for this conversion, shared by every
@@ -253,31 +248,61 @@ fn json_to_lua_inner(
         }
         JsonValue::Array(items) => {
             let table = lua.create_table_with_capacity(items.len(), 0)?;
+            let mut local_cut = false;
             for (idx, item) in items.iter().enumerate() {
                 if spent(budget) {
+                    local_cut = true;
                     *cut = true;
                     break;
                 }
-                table.set(
-                    idx + 1,
-                    element(lua, item, luanil.array, luanil, budget, cut)?,
+                let mut child_cut = false;
+                let value = element(
+                    lua,
+                    item,
+                    luanil.array,
+                    luanil,
+                    budget,
+                    &mut child_cut,
                 )?;
+                if child_cut {
+                    local_cut = true;
+                    *cut = true;
+                }
+                table.set(idx + 1, value)?;
             }
             table.set_metatable(Some(lua.array_metatable()))?;
+            if local_cut {
+                table.set("truncated", true)?;
+            }
             Value::Table(table)
         }
         JsonValue::Object(map) => {
             let table = lua.create_table_with_capacity(0, map.len())?;
+            let mut local_cut = false;
             for (key, val) in map {
                 if spent(budget) {
+                    local_cut = true;
                     *cut = true;
                     break;
                 }
                 charge_key(budget, key);
-                table.set(
-                    key.as_str(),
-                    element(lua, val, luanil.object, luanil, budget, cut)?,
+                let mut child_cut = false;
+                let value = element(
+                    lua,
+                    val,
+                    luanil.object,
+                    luanil,
+                    budget,
+                    &mut child_cut,
                 )?;
+                if child_cut {
+                    local_cut = true;
+                    *cut = true;
+                }
+                table.set(key.as_str(), value)?;
+            }
+            if local_cut {
+                table.set("truncated", true)?;
             }
             Value::Table(table)
         }
@@ -481,12 +506,28 @@ fn table_to_json(
     // encoding, which keeps all of them. A fresh `{}` cannot say which
     // it is, so the template decides: a layer emptying a list with
     // `value.paths = {}` must not hand back an object.
+    // `truncated` is host metadata from a bounded conversion, not payload:
+    // drop it here unless the template really carried the key, so a
+    // pass-through layer hands the original JSON back unchanged (and a
+    // flagged array still encodes as an array, not an object). Without a
+    // template there is nothing to round-trip against, so keep the key.
+    let synthetic_truncated = template.is_some_and(|t| match t {
+        JsonValue::Object(map) => !map.contains_key("truncated"),
+        JsonValue::Array(_) => true,
+        _ => false,
+    });
     let mut has_non_int = false;
     let mut int_count = 0;
     let mut max_int = 0;
     let mut entries = Vec::new();
     for pair in tbl.pairs::<Value, Value>() {
         let (k, v) = pair?;
+        if synthetic_truncated
+            && let Value::String(s) = &k
+            && s.to_str().is_ok_and(|s| s == "truncated")
+        {
+            continue;
+        }
         match k {
             Value::Integer(i) if i > 0 => {
                 int_count += 1;
@@ -1013,6 +1054,39 @@ mod tests {
         let value = json_to_lua_bounded(&lua, &small).unwrap();
         let table = value.as_table().unwrap();
         assert!(table.raw_get::<mlua::Value>("truncated").unwrap().is_nil());
+    }
+
+    /// Every container that lost content flags itself, not just the root: a
+    /// handler reading a nested cut string must see the signal locally. And
+    /// the synthetic flag never survives a template-guided round trip, so a
+    /// pass-through layer returns the original JSON unchanged.
+    #[test]
+    fn bounded_conversion_flags_nested_containers_and_strips_on_round_trip() {
+        let lua = Lua::new();
+        let big = serde_json::json!({
+            "files": [{ "content": "x".repeat(MAX_CONVERT_BYTES) }],
+        });
+        let value = json_to_lua_bounded(&lua, &big).unwrap();
+        let root = value.as_table().unwrap();
+        assert_eq!(root.raw_get::<bool>("truncated").unwrap(), true);
+        let files: mlua::Table = root.raw_get("files").unwrap();
+        let first: mlua::Table = files.raw_get(1).unwrap();
+        assert_eq!(first.raw_get::<bool>("truncated").unwrap(), true);
+
+        let back = lua_to_json_within(&lua, &value, &big).unwrap();
+        let obj = back.as_object().unwrap();
+        assert!(!obj.contains_key("truncated"), "synthetic flag leaked: {back}");
+        let files = obj["files"].as_array().unwrap();
+        assert!(
+            !files[0].as_object().unwrap().contains_key("truncated"),
+            "nested synthetic flag leaked: {back}"
+        );
+
+        // A template that really had the key keeps the layer's value.
+        let real = serde_json::json!({ "truncated": false, "a": 1 });
+        let value = json_to_lua(&lua, &real).unwrap();
+        let back = lua_to_json_within(&lua, &value, &real).unwrap();
+        assert_eq!(back, real);
     }
 
     /// The exact path everywhere else relies on has no budget at all.
