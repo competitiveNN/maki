@@ -6,8 +6,21 @@ use mlua::{Lua, Result as LuaResult, Table, Value};
 
 #[derive(Clone)]
 struct DbHandle {
-    pool: DatabasePool,
+    /// Taken on `close()`: releasing this handle's strong ref is what lets
+    /// the pool entry actually evict (registry holds one ref, so a close
+    /// that keeps its own clone can never satisfy `strong_count() <= 1`).
+    pool: std::sync::Mutex<Option<DatabasePool>>,
     path: String,
+}
+
+impl DbHandle {
+    fn pool(&self) -> LuaResult<DatabasePool> {
+        self.pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| mlua::Error::runtime("database handle is closed"))
+    }
 }
 
 impl mlua::UserData for DbHandle {
@@ -19,7 +32,7 @@ impl mlua::UserData for DbHandle {
                 let params_ref: Vec<&dyn rusqlite::ToSql> =
                     values.iter().map(|b| b.as_ref()).collect();
                 let n = this
-                    .pool
+                    .pool()?
                     .with_conn(|db| db.execute(&sql, &params_ref))
                     .map_err(storage_err)?;
                 Ok(n)
@@ -36,7 +49,7 @@ impl mlua::UserData for DbHandle {
                 // after it: create_string can fail, and the lock must not
                 // be held across a Lua allocation that could re-enter.
                 let rows: Vec<Vec<rusqlite::types::Value>> = this
-                    .pool
+                    .pool()?
                     .with_conn(|db| {
                         let mut stmt = db.connection_mut().prepare(&sql)?;
                         let rows = stmt
@@ -70,10 +83,16 @@ impl mlua::UserData for DbHandle {
         );
 
         methods.add_method("close", |_lua, this, ()| {
-            // Evict the shared pool entry so a close-then-replace-file
-            // pattern reopens the replacement. While another live handle
-            // still holds the pool it stays registered (no split state);
-            // this handle keeps its connection until dropped.
+            // Release this handle's ref, then evict: the entry only goes
+            // when this was the last live handle, so a close-then-replace
+            // reopens the replacement but a sibling handle never splits
+            // state. Further use of this handle errors.
+            let taken = this
+                .pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            drop(taken);
             maki_storage::sqlite::evict_pool(std::path::Path::new(&this.path))
                 .map_err(storage_err)?;
             Ok(())
@@ -129,7 +148,7 @@ fn open(lua: &Lua, path: String) -> LuaResult<Value> {
     // at MAX_POOLS registry-wide with idle eviction (sqlite::get_pool).
     let pool = maki_storage::sqlite::get_pool(std::path::Path::new(&path)).map_err(storage_err)?;
     let handle = DbHandle {
-        pool,
+        pool: std::sync::Mutex::new(Some(pool)),
         path: path.clone(),
     };
     Ok(Value::UserData(lua.create_userdata(handle)?))

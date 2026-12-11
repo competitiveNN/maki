@@ -74,3 +74,46 @@ maki.api.register_tool({{
     })
     .unwrap();
 }
+
+/// `close()` releases the handle's own ref before evicting, so a
+/// close-then-replace-file pattern reopens the replacement — and using the
+/// closed handle errors instead of writing through a kept connection.
+#[test]
+fn db_close_then_replace_reopens_the_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("probe.db");
+    let path_lua = format!("{:?}", path.to_string_lossy());
+    let src = format!(
+        r#"
+maki.api.register_tool({{
+  name = "db_close_probe",
+  description = "close, replace the file, reopen",
+  schema = {{ type = "object", properties = {{}}, additionalProperties = false }},
+  audiences = {{ "main" }},
+  handler = function()
+    local db = maki.db.open({path_lua})
+    db:execute("CREATE TABLE t (x INTEGER)")
+    db:execute("INSERT INTO t VALUES (1)")
+    db:close()
+    os.remove({path_lua})
+    local db2 = maki.db.open({path_lua})
+    db2:execute("CREATE TABLE t (x INTEGER)")
+    db2:execute("INSERT INTO t VALUES (2)")
+    local rows = db2:query("SELECT x FROM t")
+    local err = ""
+    local ok = pcall(function() db:execute("INSERT INTO t VALUES (3)") end)
+    if not ok then err = "closed" end
+    db2:close()
+    return tostring(rows[1][1]) .. "/" .. err
+  end,
+}})
+"#
+    );
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source("db_close_probe_plugin", &src)
+        .unwrap_or_else(|e| panic!("plugin failed:\n{e}"));
+
+    let out = run_tool(&reg, "db_close_probe");
+    assert_eq!(out, "2/closed", "close-then-replace must reopen: {out}");
+}
