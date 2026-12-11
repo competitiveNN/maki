@@ -71,8 +71,9 @@ impl mlua::UserData for DbHandle {
 
         methods.add_method("close", |_lua, this, ()| {
             // Evict the shared pool entry so a close-then-replace-file
-            // pattern reopens the replacement; other live handles keep
-            // their connection until the pool's own idle/LRU eviction.
+            // pattern reopens the replacement. While another live handle
+            // still holds the pool it stays registered (no split state);
+            // this handle keeps its connection until dropped.
             maki_storage::sqlite::evict_pool(std::path::Path::new(&this.path))
                 .map_err(storage_err)?;
             Ok(())

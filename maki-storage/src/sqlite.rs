@@ -166,6 +166,11 @@ impl DatabasePool {
         })
     }
 
+    /// Number of live `DatabasePool` clones sharing this connection.
+    fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.inner)
+    }
+
     /// Execute a read/write operation with exclusive access.
     pub fn with_conn<F, T>(&self, f: F) -> Result<T, StorageError>
     where
@@ -243,16 +248,22 @@ pub fn get_pool(path: &Path) -> Result<DatabasePool, StorageError> {
         .lock()
         .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?;
     let now = Instant::now();
-    // Evict idle entries.
-    reg.retain(|_, entry| now.duration_since(entry.last_access) < POOL_IDLE_TIMEOUT);
+    // Evict idle entries, but never one a live handle still holds: dropping
+    // the registry entry while a handle keeps the connection would let the
+    // next open create a second connection to the same file (split state).
+    reg.retain(|_, entry| {
+        now.duration_since(entry.last_access) < POOL_IDLE_TIMEOUT || entry.pool.strong_count() > 1
+    });
     if let Some(entry) = reg.get_mut(&key) {
         entry.last_access = now;
         return Ok(entry.pool.clone());
     }
-    // Evict least-recently-used if at capacity.
+    // Evict least-recently-used if at capacity, skipping entries a live
+    // handle still holds (same split-state hazard as idle eviction).
     if reg.len() >= MAX_POOLS
         && let Some(lru_key) = reg
             .iter()
+            .filter(|(_, e)| e.pool.strong_count() <= 1)
             .min_by_key(|(_, e)| e.last_access)
             .map(|(k, _)| k.clone())
     {
@@ -271,8 +282,12 @@ pub fn get_pool(path: &Path) -> Result<DatabasePool, StorageError> {
 
 /// Evict the pooled connection for `path`, so a close-then-replace-file
 /// plugin pattern reopens the replacement instead of writing to the
-/// unlinked inode the pooled connection still holds.
-pub fn evict_pool(path: &Path) -> Result<(), StorageError> {
+/// unlinked inode the pooled connection still holds. A pool another live
+/// handle still holds cannot be evicted: dropping it would let a reopen
+/// create a second connection to the same file (split state), so it stays
+/// registered; when the last handle drops the connection simply dies.
+/// Returns whether an entry was removed.
+pub fn evict_pool(path: &Path) -> Result<bool, StorageError> {
     let key_path = match path.canonicalize() {
         Ok(p) => p,
         Err(_) => {
@@ -293,8 +308,13 @@ pub fn evict_pool(path: &Path) -> Result<(), StorageError> {
     let mut reg = registry()
         .lock()
         .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?;
-    reg.remove(&key);
-    Ok(())
+    let evictable = reg
+        .get(&key)
+        .is_some_and(|entry| entry.pool.strong_count() <= 1);
+    if evictable {
+        reg.remove(&key);
+    }
+    Ok(evictable)
 }
 
 /// Clear all pools (for testing).
@@ -302,6 +322,34 @@ pub fn evict_pool(path: &Path) -> Result<(), StorageError> {
 pub fn clear_pools() {
     if let Some(reg) = POOL_REGISTRY.get() {
         reg.lock().unwrap().clear();
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    /// Regression: evicting a pool a live handle still holds let the next
+    /// `get_pool` open a second connection to the same file (split state).
+    /// Eviction must skip held pools and succeed once the last holder drops.
+    #[test]
+    fn evict_pool_skips_held_pools_until_last_holder_drops() {
+        clear_pools();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("held.db");
+
+        let held = get_pool(&path).unwrap();
+        assert!(!evict_pool(&path).unwrap(), "held pool must not evict");
+        let again = get_pool(&path).unwrap();
+        assert_eq!(
+            held.strong_count(),
+            again.strong_count(),
+            "reopen while held must return the same connection"
+        );
+        drop(again);
+
+        drop(held);
+        assert!(evict_pool(&path).unwrap(), "unheld pool must evict");
     }
 }
 
