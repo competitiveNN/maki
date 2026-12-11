@@ -2292,7 +2292,10 @@ mod tests {
             plugin: None,
             cost: None,
             started_at: None,
-            ended_at: None,
+            // These fixtures model finished tasks: a still-running listed
+            // subagent now survives compaction by design, a finished one
+            // whose call left the log prunes like any other orphan.
+            ended_at: Some(1),
         }
     }
 
