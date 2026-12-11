@@ -269,6 +269,34 @@ pub fn get_pool(path: &Path) -> Result<DatabasePool, StorageError> {
     Ok(pool)
 }
 
+/// Evict the pooled connection for `path`, so a close-then-replace-file
+/// plugin pattern reopens the replacement instead of writing to the
+/// unlinked inode the pooled connection still holds.
+pub fn evict_pool(path: &Path) -> Result<(), StorageError> {
+    let key_path = match path.canonicalize() {
+        Ok(p) => p,
+        Err(_) => {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            match std::fs::create_dir_all(parent).and_then(|()| parent.canonicalize()) {
+                Ok(canon) => match path.file_name() {
+                    Some(name) => canon.join(name),
+                    None => path.to_path_buf(),
+                },
+                Err(_) => path.to_path_buf(),
+            }
+        }
+    };
+    let key = key_path.to_string_lossy().to_string();
+    let mut reg = registry()
+        .lock()
+        .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?;
+    reg.remove(&key);
+    Ok(())
+}
+
 /// Clear all pools (for testing).
 #[cfg(test)]
 pub fn clear_pools() {

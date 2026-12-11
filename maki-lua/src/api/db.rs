@@ -1,11 +1,14 @@
 use crate::plugin_permissions::PluginPermissions;
 use maki_lua_macro::{lua_fn, lua_table};
-use maki_storage::StorageError;
 use maki_storage::sqlite::DatabasePool;
+use maki_storage::StorageError;
 use mlua::{Lua, Result as LuaResult, Table, Value};
 
 #[derive(Clone)]
-struct DbHandle(DatabasePool);
+struct DbHandle {
+    pool: DatabasePool,
+    path: String,
+}
 
 impl mlua::UserData for DbHandle {
     fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
@@ -16,7 +19,7 @@ impl mlua::UserData for DbHandle {
                 let params_ref: Vec<&dyn rusqlite::ToSql> =
                     values.iter().map(|b| b.as_ref()).collect();
                 let n = this
-                    .0
+                    .pool
                     .with_conn(|db| db.execute(&sql, &params_ref))
                     .map_err(storage_err)?;
                 Ok(n)
@@ -33,7 +36,7 @@ impl mlua::UserData for DbHandle {
                 // after it: create_string can fail, and the lock must not
                 // be held across a Lua allocation that could re-enter.
                 let rows: Vec<Vec<rusqlite::types::Value>> = this
-                    .0
+                    .pool
                     .with_conn(|db| {
                         let mut stmt = db.connection_mut().prepare(&sql)?;
                         let rows = stmt
@@ -66,9 +69,12 @@ impl mlua::UserData for DbHandle {
             },
         );
 
-        methods.add_method("close", |_lua, _this, ()| {
-            // The connection is pooled and shared; closing is a no-op
-            // marker. The pool evicts it when idle or over capacity.
+        methods.add_method("close", |_lua, this, ()| {
+            // Evict the shared pool entry so a close-then-replace-file
+            // pattern reopens the replacement; other live handles keep
+            // their connection until the pool's own idle/LRU eviction.
+            maki_storage::sqlite::evict_pool(std::path::Path::new(&this.path))
+                .map_err(storage_err)?;
             Ok(())
         });
     }
@@ -121,7 +127,10 @@ fn open(lua: &Lua, path: String) -> LuaResult<Value> {
     // Pooled: every open of the same path shares one connection, capped
     // at MAX_POOLS registry-wide with idle eviction (sqlite::get_pool).
     let pool = maki_storage::sqlite::get_pool(std::path::Path::new(&path)).map_err(storage_err)?;
-    let handle = DbHandle(pool);
+    let handle = DbHandle {
+        pool,
+        path: path.clone(),
+    };
     Ok(Value::UserData(lua.create_userdata(handle)?))
 }
 
