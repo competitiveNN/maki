@@ -61,7 +61,13 @@ fn tool_images_survive_snapshot_rebuilds(loaded: bool) {
     let segment = panel.cache.get(index).unwrap();
     assert_eq!(segment.images.len(), 1);
     assert!(
-        Arc::ptr_eq(&segment.images[0].source().data, &source.data),
+        Arc::ptr_eq(
+            &segment.images[0]
+                .source()
+                .expect("image was never released")
+                .data,
+            &source.data
+        ),
         "{SAME_IMAGE}"
     );
     assert_eq!(

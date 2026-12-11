@@ -69,7 +69,7 @@ enum ImageState {
 }
 
 pub(crate) struct InlineImage {
-    source: ImageSource,
+    source: Option<ImageSource>,
     state: ImageState,
     /// The line a terminal without graphics gets instead of the pixels, or
     /// `None` where the text around the image already names it. Both the row
@@ -80,7 +80,7 @@ pub(crate) struct InlineImage {
 impl InlineImage {
     pub fn new(source: ImageSource, fallback: Option<&'static str>) -> Self {
         Self {
-            source,
+            source: Some(source),
             state: ImageState::Idle { height: 0 },
             fallback,
         }
@@ -90,14 +90,18 @@ impl InlineImage {
     pub(crate) fn new_prepared(source: ImageSource, picker: &Picker, width: u16) -> Result<Self> {
         let protocol = encode(&source, picker, width)?;
         Ok(Self {
-            source,
+            source: Some(source),
             state: ImageState::Ready { width, protocol },
             fallback: None,
         })
     }
 
-    pub fn source(&self) -> &ImageSource {
-        &self.source
+    pub fn source(&self) -> Option<&ImageSource> {
+        self.source.as_ref()
+    }
+
+    pub fn adopt_source(&mut self, source: ImageSource) {
+        self.source = Some(source);
     }
 
     pub fn fallback(&self) -> Option<&'static str> {
@@ -114,6 +118,7 @@ impl InlineImage {
     }
 
     pub fn release(&mut self) {
+        self.source = None;
         if !matches!(self.state, ImageState::Failed) {
             self.state = ImageState::Idle {
                 height: self.height(),
@@ -133,8 +138,10 @@ impl InlineImage {
             } if *encoded_width == width => return,
             _ => {}
         }
+        let Some(source) = self.source.clone() else {
+            return;
+        };
         let (tx, result) = oneshot::channel();
-        let source = self.source.clone();
         let picker = picker.clone();
         self.state = ImageState::Pending {
             width,
@@ -231,6 +238,8 @@ mod tests {
     const EXPECTED_IDLE: &str = "nothing to encode with, so the image must stay idle";
     const EXPECTED_PENDING: &str = "image should be pending after prepare";
     const HEIGHT_KEPT: &str = "a released image keeps its height so the scroll does not jump";
+    const SOURCE_DROPPED: &str = "a released image drops its base64 source";
+    const NOOP_PREPARE: &str = "prepare without a source is a no-op";
     const MALFORMED_IMAGE: &[u8] = b"not an image";
     const IMAGE_WIDTH: u16 = 4;
     const IMAGE_HEIGHT: u16 = 6;
@@ -293,6 +302,14 @@ mod tests {
         image.release();
         assert_eq!(image.height(), IMAGE_HEIGHT, "{HEIGHT_KEPT}");
         assert!(image.protocol(IMAGE_WIDTH).is_none());
+        assert!(image.source().is_none(), "{SOURCE_DROPPED}");
+        image.prepare(&picker, IMAGE_WIDTH);
+        assert!(
+            matches!(image.state, ImageState::Idle { .. }),
+            "{NOOP_PREPARE}"
+        );
+        assert_eq!(image.height(), IMAGE_HEIGHT);
+        image.adopt_source(source.clone());
         image.prepare(&picker, IMAGE_WIDTH);
         assert!(
             matches!(image.state, ImageState::Pending { .. }),

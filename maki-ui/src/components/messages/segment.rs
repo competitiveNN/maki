@@ -156,10 +156,20 @@ impl Segment {
         let mut previous = mem::take(&mut self.images).into_iter();
         self.images = sources
             .map(|(source, fallback)| {
-                previous
-                    .next()
-                    .filter(|image| Arc::ptr_eq(&image.source().data, &source.data))
-                    .unwrap_or_else(|| InlineImage::new(source, fallback))
+                let Some(mut image) = previous.next() else {
+                    return InlineImage::new(source, fallback);
+                };
+                if image
+                    .source()
+                    .is_some_and(|s| Arc::ptr_eq(&s.data, &source.data))
+                {
+                    return image;
+                }
+                if image.source().is_none() {
+                    image.adopt_source(source);
+                    return image;
+                }
+                InlineImage::new(source, fallback)
             })
             .collect();
     }
