@@ -5479,11 +5479,20 @@ mod tests {
     #[test]
     fn an_append_from_the_same_run_scans_for_no_lost_ids() {
         let scans = Arc::new(AtomicUsize::new(0));
+        // Test messages are {role, content:[{type:text,text}]} objects, so the
+        // counting extractor reads the text block as the stand-in tool id.
         let counting = {
             let scans = Arc::clone(&scans);
             move |m: &Value| -> Vec<String> {
                 scans.fetch_add(1, Ordering::Relaxed);
-                m.as_str().into_iter().map(str::to_owned).collect()
+                m.get("content")
+                    .and_then(|c| c.as_array())
+                    .and_then(|blocks| blocks.first())
+                    .and_then(|b| b.get("text"))
+                    .and_then(|t| t.as_str())
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
             }
         };
         let mut produced = HistorySnapshot::new(vec![user_message("turn-one")]);
