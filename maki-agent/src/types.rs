@@ -396,11 +396,7 @@ impl ToolOutput {
         if before.len() + after.len() <= crate::diff::MAX_SNAPSHOT_BYTES {
             return false;
         }
-        let (b, a) = crate::diff::excerpt_snapshots(
-            before,
-            after,
-            crate::diff::MAX_SNAPSHOT_BYTES,
-        );
+        let (b, a) = crate::diff::excerpt_snapshots(before, after, crate::diff::MAX_SNAPSHOT_BYTES);
         *before = b;
         *after = a;
         true
@@ -1724,7 +1720,10 @@ mod tests {
         };
         assert!(big.prune_diff_snapshots());
         let ToolOutput::Diff {
-            before, after, summary, ..
+            before,
+            after,
+            summary,
+            ..
         } = &big
         else {
             panic!("variant changed")

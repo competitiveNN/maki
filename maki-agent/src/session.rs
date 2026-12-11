@@ -659,7 +659,11 @@ mod tests {
         assert!(changed);
         prune_diff_outputs(&mut session);
         let again = session.tool_outputs().get("toolu_diff").unwrap();
-        assert_eq!(Arc::as_ptr(again), ptr, "pruning a pruned session is a no-op");
+        assert_eq!(
+            Arc::as_ptr(again),
+            ptr,
+            "pruning a pruned session is a no-op"
+        );
     }
 
     /// Oversized plain text is capped by the same prune pass as diff
@@ -691,7 +695,11 @@ mod tests {
         assert!(marked);
         prune_diff_outputs(&mut session);
         let again = session.tool_outputs().get("toolu_plain").unwrap();
-        assert_eq!(Arc::as_ptr(again), ptr, "pruning a pruned session is a no-op");
+        assert_eq!(
+            Arc::as_ptr(again),
+            ptr,
+            "pruning a pruned session is a no-op"
+        );
     }
 
     /// A giant diff output reaches disk only as an excerpt: the save funnel
@@ -736,7 +744,10 @@ mod tests {
             !raw.contains(giant_tail),
             "the persisted log must not carry the full before snapshot"
         );
-        assert!(raw.contains("CHANGED"), "the excerpt keeps the changed line");
+        assert!(
+            raw.contains("CHANGED"),
+            "the excerpt keeps the changed line"
+        );
 
         // Read back through the public loader: the stored pair is within cap.
         let loaded = StoredSession::load(id, &dir).expect("reload");
