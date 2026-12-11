@@ -187,9 +187,12 @@ pub(crate) fn json_to_lua(lua: &Lua, value: &JsonValue) -> LuaResult<Value> {
 
 /// [`json_to_lua`] for a payload a plugin reads once, like tool input or hook
 /// values, with at most [`MAX_CONVERT_BYTES`] of string content. Past the
-/// budget strings are cut at a char boundary, with no marker, since a plugin
-/// may parse them, and containers stop adding elements, so the result is
-/// still a valid value with the prefix that fit.
+/// budget strings are cut at a char boundary and containers stop adding
+/// elements; any container that lost content gains `truncated = true`
+/// (the same flag `maki.fn`/`maki.fs` use for an incomplete listing), so a
+/// handler can tell a short payload from a cut one instead of guessing.
+/// The flag is only ever added over budget — an exact conversion that fits
+/// keeps its shape, so round-trips stay exact.
 pub(crate) fn json_to_lua_bounded(lua: &Lua, value: &JsonValue) -> LuaResult<Value> {
     json_to_lua_budgeted(lua, value, &Luanil::ALL, MAX_CONVERT_BYTES)
 }
@@ -203,7 +206,7 @@ pub(crate) fn json_to_lua_exact(lua: &Lua, value: &JsonValue) -> LuaResult<Value
 /// A top-level null stays `maki.NIL`, as in `vim.json.decode`, since there is
 /// no container for `luanil` to apply to.
 pub(crate) fn json_to_lua_with(lua: &Lua, value: &JsonValue, luanil: &Luanil) -> LuaResult<Value> {
-    json_to_lua_inner(lua, value, luanil, &mut None)
+    json_to_lua_inner(lua, value, luanil, &mut None, &mut false)
 }
 
 fn json_to_lua_budgeted(
@@ -212,16 +215,29 @@ fn json_to_lua_budgeted(
     luanil: &Luanil,
     budget: usize,
 ) -> LuaResult<Value> {
-    json_to_lua_inner(lua, value, luanil, &mut Some(budget))
+    let mut budget = Some(budget);
+    let mut cut = false;
+    let result = json_to_lua_inner(lua, value, luanil, &mut budget, &mut cut)?;
+    if cut && let Value::Table(table) = &result {
+        // Free: the flag is set after the budget is spent, so it costs no
+        // payload bytes. Only containers can carry it; a top-level cut
+        // string stays bare (its handler sees a shorter string).
+        table.set("truncated", true)?;
+    }
+    Ok(result)
 }
 
 /// `budget` is the string bytes left for this conversion, shared by every
-/// nested container; `None` converts the whole value.
+/// nested container; `None` converts the whole value. `cut` is set when any
+/// string was shortened or any element dropped to the budget — `charge` is
+/// the only spend and a nested container can spend it all, so the parent's
+/// flag comes from the child's `cut`, not from re-measuring `left`.
 fn json_to_lua_inner(
     lua: &Lua,
     value: &JsonValue,
     luanil: &Luanil,
     budget: &mut Option<usize>,
+    cut: &mut bool,
 ) -> LuaResult<Value> {
     Ok(match value {
         JsonValue::Null => Value::NULL,
@@ -231,14 +247,21 @@ fn json_to_lua_inner(
             (_, Some(f)) => Value::Number(f),
             _ => Value::Nil,
         },
-        JsonValue::String(s) => Value::String(lua.create_string(charge(budget, s))?),
+        JsonValue::String(s) => {
+            let kept = charge(budget, s, cut);
+            Value::String(lua.create_string(kept)?)
+        }
         JsonValue::Array(items) => {
             let table = lua.create_table_with_capacity(items.len(), 0)?;
             for (idx, item) in items.iter().enumerate() {
                 if spent(budget) {
+                    *cut = true;
                     break;
                 }
-                table.set(idx + 1, element(lua, item, luanil.array, luanil, budget)?)?;
+                table.set(
+                    idx + 1,
+                    element(lua, item, luanil.array, luanil, budget, cut)?,
+                )?;
             }
             table.set_metatable(Some(lua.array_metatable()))?;
             Value::Table(table)
@@ -247,12 +270,13 @@ fn json_to_lua_inner(
             let table = lua.create_table_with_capacity(0, map.len())?;
             for (key, val) in map {
                 if spent(budget) {
+                    *cut = true;
                     break;
                 }
                 charge_key(budget, key);
                 table.set(
                     key.as_str(),
-                    element(lua, val, luanil.object, luanil, budget)?,
+                    element(lua, val, luanil.object, luanil, budget, cut)?,
                 )?;
             }
             Value::Table(table)
@@ -266,11 +290,12 @@ fn element(
     null_is_nil: bool,
     luanil: &Luanil,
     budget: &mut Option<usize>,
+    cut: &mut bool,
 ) -> LuaResult<Value> {
     if null_is_nil && value.is_null() {
         return Ok(Value::Nil);
     }
-    json_to_lua_inner(lua, value, luanil, budget)
+    json_to_lua_inner(lua, value, luanil, budget, cut)
 }
 
 fn spent(budget: &Option<usize>) -> bool {
@@ -278,17 +303,21 @@ fn spent(budget: &Option<usize>) -> bool {
 }
 
 /// Takes {s}'s bytes from the budget and gives back what fit, cut at a char
-/// boundary so Lua always gets valid UTF-8.
-fn charge<'a>(budget: &mut Option<usize>, s: &'a str) -> &'a str {
+/// boundary so Lua always gets valid UTF-8. Sets `cut` when the string lost
+/// bytes to the budget.
+fn charge<'a>(budget: &mut Option<usize>, s: &'a str, cut: &mut bool) -> &'a str {
     let Some(left) = budget else {
         return s;
     };
-    let mut cut = s.len().min(*left);
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
+    let mut n = s.len().min(*left);
+    while n > 0 && !s.is_char_boundary(n) {
+        n -= 1;
     }
-    *left -= cut;
-    &s[..cut]
+    if n < s.len() {
+        *cut = true;
+    }
+    *left -= n;
+    &s[..n]
 }
 
 /// Keys stay whole, since a renamed key loses the field, but they still count.
@@ -963,6 +992,27 @@ mod tests {
         let table = value.as_table().unwrap();
         assert_eq!(table.raw_len(), MAX_CONVERT_BYTES / each);
         assert_eq!(table.raw_get::<String>(1).unwrap(), "x".repeat(each));
+        // Dropped elements are reported, not silent.
+        assert_eq!(table.raw_get::<bool>("truncated").unwrap(), true);
+    }
+
+    /// A cut over-budget object flags itself; a payload that fits does not,
+    /// so exact round-trips keep their shape.
+    #[test]
+    fn bounded_conversion_marks_a_cut_object_truncated() {
+        let lua = Lua::new();
+        let big = serde_json::json!({
+            "a": "x".repeat(MAX_CONVERT_BYTES),
+            "b": "y",
+        });
+        let value = json_to_lua_bounded(&lua, &big).unwrap();
+        let table = value.as_table().unwrap();
+        assert_eq!(table.raw_get::<bool>("truncated").unwrap(), true);
+
+        let small = serde_json::json!({ "a": "x", "b": 2 });
+        let value = json_to_lua_bounded(&lua, &small).unwrap();
+        let table = value.as_table().unwrap();
+        assert!(table.raw_get::<mlua::Value>("truncated").unwrap().is_nil());
     }
 
     /// The exact path everywhere else relies on has no budget at all.
