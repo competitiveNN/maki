@@ -76,8 +76,8 @@ pub const DEFAULT_MAX_TIMEOUT_RETRIES: u32 = 10;
 /// period.
 pub const DEFAULT_MAX_RETRIES: u32 = 5;
 
-pub const DEFAULT_MAX_LOG_BYTES_MB: u64 = 200;
-pub const DEFAULT_MAX_LOG_FILES: u32 = 10;
+pub const DEFAULT_MAX_LOG_BYTES_MB: u64 = 50;
+pub const DEFAULT_MAX_LOG_FILES: u32 = 3;
 pub const DEFAULT_INPUT_HISTORY_SIZE: usize = 100;
 
 pub const MIN_OUTPUT_BYTES: usize = 1024;
@@ -2812,6 +2812,12 @@ mod tests {
             serde_json::to_value(CompactionBuffer::Tokens(9_000)).unwrap(),
             serde_json::json!(9_000)
         );
+    }
+
+    #[test]
+    fn log_rotation_ceiling_stays_small() {
+        assert_eq!(DEFAULT_MAX_LOG_BYTES_MB, 50);
+        assert_eq!(DEFAULT_MAX_LOG_FILES, 3);
     }
 
     #[test]

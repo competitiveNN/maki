@@ -42,7 +42,7 @@ maki.setup({
     },
 
     storage = {
-        max_log_files = 5,
+        max_log_files = 1,
     },
     plugins = {
         bash = { timeout_secs = 180 },
@@ -172,8 +172,8 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
-| `max_log_bytes_mb` | u64 | `200` | 1 | Max total log size (MB) |
-| `max_log_files` | u32 | `10` | 1 | Max number of log files to keep |
+| `max_log_bytes_mb` | u64 | `50` | 1 | Max total log size (MB) |
+| `max_log_files` | u32 | `3` | 1 | Max number of log files to keep |
 | `input_history_size` | usize | `100` | 10 | Number of input history entries to retain |
 
 ### `net`
