@@ -100,6 +100,46 @@ function Log:rotate()
   self.size = 0
 end
 
+--- Newest `keep` files survive a retention sweep, so a session that logs
+--- forever keeps only the latest set on disk. The rest come back oldest
+--- first by mtime, with size then name when the filesystem reports no time.
+function M.files_to_delete(files, keep)
+  local n = #files
+  if n <= keep then
+    return {}
+  end
+  local sorted = {}
+  for i = 1, n do
+    sorted[i] = files[i]
+  end
+  table.sort(sorted, function(a, b)
+    if a.mtime and b.mtime then
+      if a.mtime ~= b.mtime then
+        return a.mtime > b.mtime
+      end
+    elseif a.mtime then
+      return true
+    elseif b.mtime then
+      return false
+    end
+    if a.size and b.size then
+      if a.size ~= b.size then
+        return a.size > b.size
+      end
+    elseif a.size then
+      return true
+    elseif b.size then
+      return false
+    end
+    return a.name > b.name
+  end)
+  local deletes = {}
+  for i = keep + 1, n do
+    deletes[#deletes + 1] = sorted[i].name
+  end
+  return deletes
+end
+
 --- Writes everything queued, returning once the file holds it all. Output
 --- stays queued until written, so a drain cut short by a reload loses none.
 function Log:drain()
