@@ -31,12 +31,15 @@ pub type StoredSession = Session<Message, TokenUsage, ToolOutput>;
 /// output (hundreds of MB on the largest). Shrink each to its
 /// changed-region excerpt right after a load, so the stored session a
 /// run continues stays small in RAM and on the next rewrite; the
-/// excerpt renders the same diff. Every loader that resumes or forks a
+/// excerpt renders the same diff. Also caps oversized plain-text outputs
+/// at [`crate::types::MAX_STORED_OUTPUT_BYTES`]. Every loader that resumes or forks a
 /// session calls this; one-shot export reads deliberately do not, since
 /// an export is a faithful transcript.
 pub fn prune_diff_outputs(session: &mut StoredSession) {
     for output in session.tool_outputs_mut().values_mut() {
-        Arc::make_mut(output).prune_diff_snapshots();
+        let output = Arc::make_mut(output);
+        output.prune_diff_snapshots();
+        output.prune_oversized_text();
     }
 }
 
@@ -656,6 +659,38 @@ mod tests {
         assert!(changed);
         prune_diff_outputs(&mut session);
         let again = session.tool_outputs().get("toolu_diff").unwrap();
+        assert_eq!(Arc::as_ptr(again), ptr, "pruning a pruned session is a no-op");
+    }
+
+    /// Oversized plain text is capped by the same prune pass as diff
+    /// snapshots, so a resumed session never keeps megabytes of output the
+    /// model only saw truncated.
+    #[test]
+    fn prune_diff_outputs_caps_oversized_plain_text() {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.insert_tool_output(
+            "toolu_plain".into(),
+            Arc::new(ToolOutput::Plain("p".repeat(1_000_000).into())),
+        );
+        prune_diff_outputs(&mut session);
+        let (ptr, len, marked) = {
+            let output = session.tool_outputs().get("toolu_plain").unwrap();
+            let ToolOutput::Plain(t) = output.as_ref() else {
+                panic!("variant changed")
+            };
+            (
+                Arc::as_ptr(output),
+                t.text.len(),
+                t.text.ends_with(crate::types::TRUNCATED_MARKER),
+            )
+        };
+        assert!(
+            len <= crate::types::MAX_STORED_OUTPUT_BYTES,
+            "a loaded session keeps no oversized plain text"
+        );
+        assert!(marked);
+        prune_diff_outputs(&mut session);
+        let again = session.tool_outputs().get("toolu_plain").unwrap();
         assert_eq!(Arc::as_ptr(again), ptr, "pruning a pruned session is a no-op");
     }
 
