@@ -140,9 +140,9 @@ struct SessionState {
 }
 
 pub struct FilePickerModal {
-    /// Built on first open and reused across opens. A picker per session
-    /// tab otherwise keeps nucleo's per-core worker pools (two pools)
-    /// resident for the tab's whole lifetime, opened or not.
+    /// Built on first open, dropped on close. Keeping it alive across opens
+    /// would leave nucleo's per-core worker pools (two pools) resident for
+    /// the tab's whole lifetime, and only the focused tab can use them.
     nucleo: Option<Nucleo<String>>,
     matcher: Matcher,
     /// Per-session state that is reset on each open.
@@ -186,7 +186,9 @@ impl FilePickerModal {
     }
 
     pub fn close(&mut self) {
-        // Keep nucleo and matcher alive for reuse; only clear session state.
+        // Drop nucleo so its worker pools die with the picker; `open` rebuilds
+        // it. The matcher is cheap and owns no threads, so it stays.
+        self.nucleo = None;
         self.session = None;
     }
 
