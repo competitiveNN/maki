@@ -331,7 +331,11 @@ impl History {
     }
 
     pub fn truncate(&mut self, len: usize) {
-        self.rewrite(|msgs| msgs.truncate(len));
+        // make_mut left `msgs` uniquely owned, so releasing the tail's capacity is safe.
+        self.rewrite(|msgs| {
+            msgs.truncate(len);
+            msgs.shrink_to_fit();
+        });
     }
 
     /// Drops every thinking block and thought signature, the one edit that
@@ -736,6 +740,23 @@ mod tests {
             4,
             "dangling tool_use is mirrored verbatim"
         );
+    }
+
+    /// A rewind drops the tail for good, so the slack it left behind goes
+    /// too instead of riding along for the rest of the session.
+    #[test]
+    fn truncate_releases_dropped_capacity() {
+        let mut messages = Vec::with_capacity(64);
+        for i in 0..10 {
+            messages.push(Message::user(format!("msg-{i}")));
+        }
+        let mut history = History::new(messages);
+
+        history.truncate(3);
+
+        let msgs = &history.snapshot.messages;
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs.capacity(), 3);
     }
 
     #[test]

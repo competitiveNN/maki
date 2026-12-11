@@ -2283,7 +2283,10 @@ where
         if len >= self.messages.len() {
             return;
         }
-        Arc::make_mut(&mut self.messages).truncate(len);
+        // make_mut left the Vec uniquely owned, so releasing the tail's capacity is safe.
+        let msgs = Arc::make_mut(&mut self.messages);
+        msgs.truncate(len);
+        msgs.shrink_to_fit();
         self.sealed_by = SealedBy::Rewind;
         self.touch_messages();
         self.rewrite_messages();
@@ -3979,6 +3982,25 @@ mod tests {
         TestSession::delete_from(&claim_id(dir, session.id), dir).unwrap();
         assert!(!data_dir.exists());
         assert!(foreign.join("notes/scratch.md").exists());
+    }
+
+    /// A rewind drops the tail for good, so the slack it left behind goes
+    /// too instead of riding along for the rest of the session.
+    #[test]
+    fn truncate_messages_releases_dropped_capacity() {
+        let mut messages: Vec<Value> = Vec::with_capacity(64);
+        for i in 0..10 {
+            messages.push(user_message(&format!("msg-{i}")));
+        }
+        let mut session: TestSession = Session::new("model", "/p");
+        session.replace_messages(messages);
+
+        session.truncate_messages(3);
+
+        assert_eq!(session.messages().len(), 3);
+        let msgs = &session.messages;
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs.capacity(), 3);
     }
 
     #[test]
