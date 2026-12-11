@@ -21,6 +21,14 @@ use tracing::warn;
 
 use crate::SessionControl;
 pub const NO_FILES_FOUND: &str = "No files found";
+
+/// Cap on the plain-text mass of one tool output persisted in a session
+/// `.jsonl`. The model only ever sees `max_output_bytes` (default 50KB);
+/// stored text is capped slightly above that so the persisted text is what
+/// the model saw, plus the truncation marker.
+pub const MAX_STORED_OUTPUT_BYTES: usize = 64 * 1024;
+
+pub(crate) const TRUNCATED_MARKER: &str = "\n[stored output truncated]";
 const UNPRICED_UNDER_CAP: &str =
     "maki has no price for this model, so --max-budget-usd does not count its turns";
 
@@ -344,6 +352,34 @@ impl ToolOutput {
         match self {
             Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => t.state.as_ref(),
             _ => None,
+        }
+    }
+
+    /// Truncate oversized Plain/Markdown/ReadDir/Batch text to
+    /// [`MAX_STORED_OUTPUT_BYTES`], keeping a short marker. Returns whether
+    /// anything was pruned. Idempotent.
+    ///
+    /// The model only ever sees `max_output_bytes` (default 50KB,
+    /// `maki-config DEFAULT_MAX_OUTPUT_BYTES`); the stored text is identical
+    /// to what the model saw, plus the marker. Skipped for ReadCode (already
+    /// line-capped) and GrepResult (structured).
+    pub fn prune_oversized_text(&mut self) -> bool {
+        fn truncate(text: &mut String) -> bool {
+            if text.len() <= MAX_STORED_OUTPUT_BYTES {
+                return false;
+            }
+            let mut end = MAX_STORED_OUTPUT_BYTES - TRUNCATED_MARKER.len();
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push_str(TRUNCATED_MARKER);
+            true
+        }
+        match self {
+            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => truncate(&mut t.text),
+            Self::Batch { text } => truncate(text),
+            _ => false,
         }
     }
 
@@ -1698,6 +1734,41 @@ mod tests {
         assert_eq!(summary, "edited big");
         assert_eq!(big.as_text(), "edited big");
         assert!(!big.prune_diff_snapshots(), "pruning is idempotent");
+    }
+
+    #[test]
+    fn prune_oversized_text_shrinks_large_text_and_leaves_small() {
+        let mut small = ToolOutput::Plain(TextOutput::from("short output"));
+        assert!(!small.prune_oversized_text());
+        let ToolOutput::Plain(t) = &small else {
+            panic!("variant changed")
+        };
+        assert_eq!(t.text, "short output");
+
+        let mut big = ToolOutput::Plain(TextOutput::from("x".repeat(1_000_000)));
+        assert!(big.prune_oversized_text());
+        let ToolOutput::Plain(t) = &big else {
+            panic!("variant changed")
+        };
+        assert!(t.text.len() <= MAX_STORED_OUTPUT_BYTES);
+        assert!(t.text.ends_with(TRUNCATED_MARKER));
+        assert!(!big.prune_oversized_text(), "pruning is idempotent");
+
+        // Multibyte text truncates on a char boundary, never mid-codepoint.
+        let mut wide = ToolOutput::Markdown(TextOutput::from("é".repeat(500_000)));
+        assert!(wide.prune_oversized_text());
+        let ToolOutput::Markdown(t) = &wide else {
+            panic!("variant changed")
+        };
+        assert!(t.text.len() <= MAX_STORED_OUTPUT_BYTES);
+        assert!(t.text.ends_with(TRUNCATED_MARKER));
+
+        let mut dir = ToolOutput::ReadDir(TextOutput::from("d".repeat(100_000)));
+        assert!(dir.prune_oversized_text());
+        let mut batch = ToolOutput::Batch {
+            text: "b".repeat(100_000),
+        };
+        assert!(batch.prune_oversized_text());
     }
 
     #[test]
