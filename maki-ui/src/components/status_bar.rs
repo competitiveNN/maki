@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -498,10 +498,7 @@ impl SharedBranchWatcher {
                     // Fan the tick out to every subscriber's channel, each
                     // bounded at one like the old per-bar watcher: a burst
                     // is a single wakeup, a tick already pending is dropped.
-                    let subs = subscribers.lock().unwrap();
-                    for tx in subs.iter() {
-                        let _ = tx.try_send(());
-                    }
+                    fan_out(&subscribers);
                 }
             }
         };
@@ -529,6 +526,14 @@ impl SharedBranchWatcher {
         self.subscribers.lock().unwrap().push(tx);
         rx
     }
+}
+
+/// Sends one tick to every subscriber, pruning the ones whose bar is gone
+/// (`Disconnected`). `Full` is a live bar with a tick already pending, so it
+/// stays. The lock is held for the send, as it always was.
+fn fan_out(subscribers: &Mutex<Vec<SyncSender<()>>>) {
+    let mut subs = subscribers.lock().unwrap();
+    subs.retain(|tx| !matches!(tx.try_send(()), Err(TrySendError::Disconnected(_))));
 }
 
 #[cfg(test)]
@@ -896,6 +901,25 @@ mod tests {
             "a full channel makes the watcher drop the next switch"
         );
         dirty
+    }
+
+    /// A closed tab drops its receiver, but the sender would stay in the vec
+    /// forever and every later event would keep trying it. The fan-out prunes
+    /// the dead ones, and keeps the live ones whose channel is merely full.
+    #[test]
+    fn the_fan_out_prunes_dead_subscribers() {
+        let subscribers = Mutex::new(Vec::new());
+        let (dead_tx, dead_rx) = sync_channel(1);
+        let (live_tx, _live_rx) = sync_channel(1);
+        subscribers.lock().unwrap().extend([dead_tx, live_tx]);
+        drop(dead_rx);
+
+        fan_out(&subscribers);
+        assert_eq!(subscribers.lock().unwrap().len(), 1, "the dead sender is gone");
+
+        // A pending tick fills the live channel; a burst is still one wakeup.
+        fan_out(&subscribers);
+        assert_eq!(subscribers.lock().unwrap().len(), 1, "a full channel is kept");
     }
 
     /// Sessions each build a bar, and every one of them used to put its own
