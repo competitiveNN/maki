@@ -118,7 +118,11 @@ impl InlineImage {
     }
 
     pub fn release(&mut self) {
-        self.source = None;
+        // Keep the source: it is `Arc`-shared with the message, so holding it
+        // costs a refcount, while dropping it strands the image — `prepare`
+        // has nothing to encode from and a scrolled-back image renders its
+        // fallback until a full rebuild re-adopts a source. Only the encoded
+        // protocol (the megabytes) is dropped here.
         if !matches!(self.state, ImageState::Failed) {
             self.state = ImageState::Idle {
                 height: self.height(),
