@@ -21,7 +21,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::{spawn_blocking, yield_now};
 
-use crate::api::util::convert::{TableExt, json_to_lua, lua_tool_result, required};
+use crate::api::util::convert::{TableExt, json_to_lua_bounded, lua_tool_result, required};
 use crate::api::util::pair::Pair;
 use crate::plugin_permissions::{Permission, PluginPermissions, denied_error};
 use crate::runtime::{TaskHandle, lock_cell};
@@ -80,7 +80,7 @@ async fn call_lua_tool(lua: Lua, f: Option<Function>, pc: &PendingCall) -> Resul
         return Err("unknown tool".to_owned());
     };
     let input = build_tool_input(&pc.args, &pc.kwargs)?;
-    let arg = json_to_lua(&lua, &input).map_err(|e| e.to_string())?;
+    let arg = json_to_lua_bounded(&lua, &input).map_err(|e| e.to_string())?;
     let values = f
         .call_async::<MultiValue>(arg)
         .await

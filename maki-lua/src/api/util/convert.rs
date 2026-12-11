@@ -28,6 +28,12 @@ const SPARSE_ARRAY_RATIO: usize = 2;
 /// How deep a JSON conversion follows nested tables, so a deep structure
 /// fails instead of overflowing the stack. Same as mlua's serde limit.
 const MAX_JSON_DEPTH: usize = 128;
+/// Bytes of string content one [`json_to_lua_bounded`] conversion may build.
+/// Tool payloads are read once by a handler or hook, and a multi-MB output
+/// becomes many small Lua strings inside the heap every plugin shares, so
+/// past this a payload is cut instead of copied whole. Well above the 50 KiB
+/// default tool output cap, so ordinary payloads stay exact.
+pub(crate) const MAX_CONVERT_BYTES: usize = 256 * 1024;
 
 /// An `Option<T>` that reads `maki.NIL` as `None`. mlua reads any non-nil
 /// value as `Some`, so a field from `maki.json.decode` that held null would
@@ -179,6 +185,15 @@ pub(crate) fn json_to_lua(lua: &Lua, value: &JsonValue) -> LuaResult<Value> {
     json_to_lua_with(lua, value, &Luanil::ALL)
 }
 
+/// [`json_to_lua`] for a payload a plugin reads once, like tool input or hook
+/// values, with at most [`MAX_CONVERT_BYTES`] of string content. Past the
+/// budget strings are cut at a char boundary, with no marker, since a plugin
+/// may parse them, and containers stop adding elements, so the result is
+/// still a valid value with the prefix that fit.
+pub(crate) fn json_to_lua_bounded(lua: &Lua, value: &JsonValue) -> LuaResult<Value> {
+    json_to_lua_budgeted(lua, value, &Luanil::ALL, MAX_CONVERT_BYTES)
+}
+
 /// [`json_to_lua`], except every null becomes `maki.NIL`, so a Lua → JSON
 /// round trip gives back the same JSON.
 pub(crate) fn json_to_lua_exact(lua: &Lua, value: &JsonValue) -> LuaResult<Value> {
@@ -188,6 +203,26 @@ pub(crate) fn json_to_lua_exact(lua: &Lua, value: &JsonValue) -> LuaResult<Value
 /// A top-level null stays `maki.NIL`, as in `vim.json.decode`, since there is
 /// no container for `luanil` to apply to.
 pub(crate) fn json_to_lua_with(lua: &Lua, value: &JsonValue, luanil: &Luanil) -> LuaResult<Value> {
+    json_to_lua_inner(lua, value, luanil, &mut None)
+}
+
+fn json_to_lua_budgeted(
+    lua: &Lua,
+    value: &JsonValue,
+    luanil: &Luanil,
+    budget: usize,
+) -> LuaResult<Value> {
+    json_to_lua_inner(lua, value, luanil, &mut Some(budget))
+}
+
+/// `budget` is the string bytes left for this conversion, shared by every
+/// nested container; `None` converts the whole value.
+fn json_to_lua_inner(
+    lua: &Lua,
+    value: &JsonValue,
+    luanil: &Luanil,
+    budget: &mut Option<usize>,
+) -> LuaResult<Value> {
     Ok(match value {
         JsonValue::Null => Value::NULL,
         JsonValue::Bool(b) => Value::Boolean(*b),
@@ -196,11 +231,14 @@ pub(crate) fn json_to_lua_with(lua: &Lua, value: &JsonValue, luanil: &Luanil) ->
             (_, Some(f)) => Value::Number(f),
             _ => Value::Nil,
         },
-        JsonValue::String(s) => Value::String(lua.create_string(s)?),
+        JsonValue::String(s) => Value::String(lua.create_string(charge(budget, s))?),
         JsonValue::Array(items) => {
             let table = lua.create_table_with_capacity(items.len(), 0)?;
             for (idx, item) in items.iter().enumerate() {
-                table.set(idx + 1, element(lua, item, luanil.array, luanil)?)?;
+                if spent(budget) {
+                    break;
+                }
+                table.set(idx + 1, element(lua, item, luanil.array, luanil, budget)?)?;
             }
             table.set_metatable(Some(lua.array_metatable()))?;
             Value::Table(table)
@@ -208,18 +246,56 @@ pub(crate) fn json_to_lua_with(lua: &Lua, value: &JsonValue, luanil: &Luanil) ->
         JsonValue::Object(map) => {
             let table = lua.create_table_with_capacity(0, map.len())?;
             for (key, val) in map {
-                table.set(key.as_str(), element(lua, val, luanil.object, luanil)?)?;
+                if spent(budget) {
+                    break;
+                }
+                charge_key(budget, key);
+                table.set(
+                    key.as_str(),
+                    element(lua, val, luanil.object, luanil, budget)?,
+                )?;
             }
             Value::Table(table)
         }
     })
 }
 
-fn element(lua: &Lua, value: &JsonValue, null_is_nil: bool, luanil: &Luanil) -> LuaResult<Value> {
+fn element(
+    lua: &Lua,
+    value: &JsonValue,
+    null_is_nil: bool,
+    luanil: &Luanil,
+    budget: &mut Option<usize>,
+) -> LuaResult<Value> {
     if null_is_nil && value.is_null() {
         return Ok(Value::Nil);
     }
-    json_to_lua_with(lua, value, luanil)
+    json_to_lua_inner(lua, value, luanil, budget)
+}
+
+fn spent(budget: &Option<usize>) -> bool {
+    budget.is_some_and(|left| left == 0)
+}
+
+/// Takes {s}'s bytes from the budget and gives back what fit, cut at a char
+/// boundary so Lua always gets valid UTF-8.
+fn charge<'a>(budget: &mut Option<usize>, s: &'a str) -> &'a str {
+    let Some(left) = budget else {
+        return s;
+    };
+    let mut cut = s.len().min(*left);
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    *left -= cut;
+    &s[..cut]
+}
+
+/// Keys stay whole, since a renamed key loses the field, but they still count.
+fn charge_key(budget: &mut Option<usize>, key: &str) {
+    if let Some(left) = budget {
+        *left = left.saturating_sub(key.len());
+    }
 }
 
 /// Convert a Lua value into a [`serde_json::Value`] by hand.
@@ -461,9 +537,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        MAX_ARRAY_HOLES, MAX_JSON_DEPTH, RECURSIVE_TABLE_ERR, TOO_DEEP_ERR, TableExt,
-        UNSUPPORTED_JSON_KEY_ERR, UNSUPPORTED_JSON_VALUE_ERR, json_to_lua, lua_to_json,
-        lua_to_json_within,
+        MAX_ARRAY_HOLES, MAX_CONVERT_BYTES, MAX_JSON_DEPTH, RECURSIVE_TABLE_ERR, TOO_DEEP_ERR,
+        TableExt, UNSUPPORTED_JSON_KEY_ERR, UNSUPPORTED_JSON_VALUE_ERR, json_to_lua,
+        json_to_lua_bounded, lua_to_json, lua_to_json_within,
     };
 
     const FLAG_KEY: &str = "flag";
@@ -863,6 +939,40 @@ mod tests {
         let list: mlua::Table = table.get("b").unwrap();
         assert_eq!(list.raw_len(), 1);
         assert!(json_to_lua(&lua, &JsonValue::Null).unwrap().is_nil());
+    }
+
+    /// A budget ending inside a multi-byte char backs off to the last whole
+    /// one, so Lua never gets invalid UTF-8.
+    #[test]
+    fn bounded_conversion_cuts_a_long_string_at_the_budget() {
+        let lua = Lua::new();
+        let long = format!("{}é{}", "a".repeat(MAX_CONVERT_BYTES - 1), "b".repeat(10));
+        let value = json_to_lua_bounded(&lua, &JsonValue::String(long.clone())).unwrap();
+        let kept: String = lua.unpack(value).unwrap();
+        assert_eq!(kept, "a".repeat(MAX_CONVERT_BYTES - 1));
+        assert!(long.starts_with(&kept));
+    }
+
+    /// Past the budget the array keeps its prefix and stays a valid array.
+    #[test]
+    fn bounded_conversion_stops_an_array_at_the_budget() {
+        let lua = Lua::new();
+        let each = 1024;
+        let items = vec!["x".repeat(each); MAX_CONVERT_BYTES / each + 4];
+        let value = json_to_lua_bounded(&lua, &serde_json::json!(items)).unwrap();
+        let table = value.as_table().unwrap();
+        assert_eq!(table.raw_len(), MAX_CONVERT_BYTES / each);
+        assert_eq!(table.raw_get::<String>(1).unwrap(), "x".repeat(each));
+    }
+
+    /// The exact path everywhere else relies on has no budget at all.
+    #[test]
+    fn exact_conversion_keeps_a_large_string_whole() {
+        let lua = Lua::new();
+        let long = "y".repeat(MAX_CONVERT_BYTES * 2);
+        let value = json_to_lua(&lua, &JsonValue::String(long.clone())).unwrap();
+        let kept: String = lua.unpack(value).unwrap();
+        assert_eq!(kept, long);
     }
 
     /// A layer sees no null at all, so a pass-through of any input has to come

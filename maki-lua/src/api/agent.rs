@@ -51,7 +51,9 @@ use crate::api::session::{not_live, required_session};
 use crate::api::tool::{audiences_to_lua, format_name, parse_audience};
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::command::UiAction;
-use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json, lua_tool_result};
+use crate::api::util::convert::{
+    TableExt, json_to_lua, json_to_lua_bounded, lua_to_json, lua_tool_result,
+};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::background::{BackgroundInfo, BackgroundTask, BackgroundTasks, Fire, Kind};
@@ -2231,7 +2233,7 @@ fn call_local_tool(
     input: &JsonValue,
 ) -> Result<String, String> {
     let lua = weak.try_upgrade().ok_or("Lua runtime shut down")?;
-    let arg = json_to_lua(&lua, input).map_err(|e| e.to_string())?;
+    let arg = json_to_lua_bounded(&lua, input).map_err(|e| e.to_string())?;
     let values = f.call::<mlua::MultiValue>(arg).map_err(|e| e.to_string())?;
     lua_tool_result(values)
 }
