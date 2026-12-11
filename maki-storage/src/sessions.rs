@@ -2615,13 +2615,15 @@ where
         if stale.is_empty() {
             return;
         }
-        // Keep every run still listed in `subagents`, plugin or not: a
-        // background run's transcript is unreachable from the log while it
-        // runs, so filtering to plugin runs here drops live state on any
-        // shrink. Listed ids that left the log were already dropped above.
+        // Keep every still-running run listed in `subagents`, plugin or not:
+        // its transcript is unreachable from the log while it runs, so
+        // filtering to plugin runs here drops live state on any shrink.
+        // A finished listed run whose call left the log is an orphan again,
+        // and ids `drop_tool_state_of` dropped are gone from the list.
         let mut keep: HashSet<String> = self
             .subagents
             .iter()
+            .filter(|sa| sa.ended_at.is_none())
             .map(|sa| sa.tool_use_id.clone())
             .collect();
         keep.extend(self.messages.iter().flat_map(&tool_ids));
@@ -2754,13 +2756,19 @@ where
     /// point at calls that no longer exist. On restore that shows up as ghost
     /// subagent tabs and leaked tool outputs, and every later rewrite and
     /// archive would carry them again, so this drops everything not reachable
-    /// from `messages`. A run still listed in `subagents` stays: a background
-    /// run's transcript is unreachable from the log while it runs.
+    /// from `messages`. A still-running run listed in `subagents` stays: its
+    /// transcript is unreachable from the log while it runs. A finished listed
+    /// run has ended, so with its call gone it is unreachable again.
     ///
     /// If you add another field keyed by tool_use_id, prune it here too.
     pub fn prune_orphans(&mut self, tool_ids: impl Fn(&M) -> Vec<String>) {
         let mut kept: HashSet<String> = self.messages.iter().flat_map(&tool_ids).collect();
-        kept.extend(self.subagents.iter().map(|sa| sa.tool_use_id.clone()));
+        kept.extend(
+            self.subagents
+                .iter()
+                .filter(|sa| sa.ended_at.is_none())
+                .map(|sa| sa.tool_use_id.clone()),
+        );
         self.subagent_messages.retain(|id, _| kept.contains(id));
         self.subagents.retain(|sa| kept.contains(&sa.tool_use_id));
 
@@ -3291,7 +3299,7 @@ mod tests {
         fn ids(m: &Value) -> Vec<String> {
             vec![m.as_str().unwrap().to_owned()]
         }
-        fn subagent(id: &str, plugin: Option<&str>) -> StoredSubagent {
+        fn subagent(id: &str, plugin: Option<&str>, ended_at: Option<u64>) -> StoredSubagent {
             StoredSubagent {
                 tool_use_id: id.into(),
                 name: "sub".into(),
@@ -3301,7 +3309,7 @@ mod tests {
                 plugin: plugin.map(Arc::from),
                 cost: None,
                 started_at: None,
-                ended_at: None,
+                ended_at,
             }
         }
 
@@ -3318,9 +3326,9 @@ mod tests {
                 .insert(task.into(), Arc::new(vec![tool.into()]));
         }
         session.set_subagents(vec![
-            subagent("task-live", None),
-            subagent("task-stale", None),
-            subagent("session-monitor", Some("ci")),
+            subagent("task-live", None, None),
+            subagent("task-stale", None, Some(1)),
+            subagent("session-monitor", Some("ci"), None),
         ]);
         for id in [
             "task-live",
@@ -3337,23 +3345,20 @@ mod tests {
 
         session.prune_orphans(ids);
 
-        // Listed runs stay (live, stale, plugin monitor); the unlisted
-        // `ghost` transcript and its tool output are unreachable and drop.
+        // Running listed runs stay (live, plugin monitor); a finished listed
+        // run whose call is gone, an unlisted `ghost`, and their outputs drop.
         let mut transcripts: Vec<_> = session.subagent_messages().keys().collect();
         transcripts.sort();
-        assert_eq!(transcripts, ["session-monitor", "task-live", "task-stale"]);
+        assert_eq!(transcripts, ["session-monitor", "task-live"]);
         let subagent_ids: Vec<_> = session
             .subagents()
             .iter()
             .map(|sa| sa.tool_use_id.as_str())
             .collect();
-        assert_eq!(subagent_ids, ["task-live", "task-stale", "session-monitor"]);
+        assert_eq!(subagent_ids, ["task-live", "session-monitor"]);
         let mut outputs: Vec<_> = session.tool_outputs().keys().cloned().collect();
         outputs.sort();
-        assert_eq!(
-            outputs,
-            ["monitor-tool", "stale-sub-tool", "sub-tool", "task-live", "task-stale"]
-        );
+        assert_eq!(outputs, ["monitor-tool", "sub-tool", "task-live"]);
     }
 
     #[test]
