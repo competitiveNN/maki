@@ -39,7 +39,9 @@ thiserror = { workspace = true }
 uuid = { workspace = true }
 open = { workspace = true }
 unicode-width = { workspace = true }
-mimalloc = { workspace = true }
+# no_thp: mimalloc otherwise madvises MADV_HUGEPAGE on its arena, and one
+# 4KiB fault then charges a whole 2MiB huge page to RSS.
+mimalloc = { workspace = true, features = ["no_thp"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
