@@ -67,6 +67,18 @@ local function web_view_opts(ctx)
   return { max_lines = (tol and tol.web) or 3, keep = "head" }
 end
 
+-- Coerce a possibly-nil response body to a string so callers can safely
+-- :sub/:gmatch/decode it. maki.net.request may return a 2xx response with a
+-- nil body (e.g. an empty 204), and nil:sub() / nil:gmatch() would raise
+-- inside the search handlers. Declared before fetch: a local declared after
+-- its caller resolves to the (nil) global at the call site.
+local function coerce_body(resp)
+  if resp and resp.body == nil then
+    resp.body = ""
+  end
+  return resp
+end
+
 -- Request gate: a failed request or a non-2xx answer becomes an error
 -- string, with the server's own reason: what `describe_error` reads out of
 -- the body, or failing that a body preview.
@@ -76,10 +88,11 @@ local function fetch(url, req_opts, describe_error)
     return nil, tostring(err)
   end
   if resp.status < 200 or resp.status >= 300 then
-    local reason = describe_error and describe_error(resp.body) or resp.body:sub(1, 200)
+    local body = resp.body or ""
+    local reason = (describe_error and describe_error(body)) or body:sub(1, 200)
     return nil, "HTTP " .. tostring(resp.status) .. ": " .. reason
   end
-  return resp
+  return coerce_body(resp)
 end
 
 local function search_mcp(query, num_results)
