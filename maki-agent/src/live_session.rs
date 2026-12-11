@@ -427,7 +427,11 @@ impl SessionMailbox {
 
     /// Makes `task_id` reachable through [`Self::notify_task`].
     pub fn track_task(&self, task_id: &str, parent: MakiId) {
-        lock(&LIVE_TASKS).insert(
+        let mut tasks = lock(&LIVE_TASKS);
+        // Reap dead entries here too: tracking is the hot path (one per
+        // spawned task), and without a sweep the map only grows.
+        tasks.retain(|_, entry| entry.live.strong_count() > 0);
+        tasks.insert(
             task_id.to_owned(),
             TaskEntry {
                 parent,
@@ -439,6 +443,7 @@ impl SessionMailbox {
     /// Drops the entry only while it is this mailbox's: siblings can share a task id.
     pub fn untrack_task(&self, task_id: &str) {
         let mut tasks = lock(&LIVE_TASKS);
+        tasks.retain(|_, entry| entry.live.strong_count() > 0);
         if tasks
             .get(task_id)
             .is_some_and(|entry| entry.live.ptr_eq(&Arc::downgrade(&self.live)))
