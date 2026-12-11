@@ -478,8 +478,12 @@ impl SessionStore {
         });
         // The save funnel: never persist full diff snapshots, whatever
         // reached RAM this turn. The Arc is unique after checkpoint's
-        // make_mut, so this copies nothing.
-        persist_stored(Arc::make_mut(&mut self.session), &self.claim)
+        // make_mut, so this copies nothing. Turn end flushes the meta
+        // record: intra-turn checkpoints may lag counters, a settled
+        // turn's bill must reach disk (throttle is in SessionLog::append).
+        prune_diff_outputs(Arc::make_mut(&mut self.session));
+        self.claim
+            .persist_flush_meta(Arc::make_mut(&mut self.session))
     }
 }
 
