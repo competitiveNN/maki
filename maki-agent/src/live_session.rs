@@ -377,6 +377,7 @@ impl SessionMailbox {
             return Self { session_id, live };
         }
 
+        sessions.retain(|_, weak| weak.strong_count() > 0);
         let live = Arc::new(LiveSession::default());
         sessions.insert(session_id, Arc::downgrade(&live));
         Self { session_id, live }
@@ -712,6 +713,9 @@ impl Drop for SessionMailbox {
         }
         let weak = Arc::downgrade(&self.live);
         let mut sessions = lock(&LIVE_SESSIONS);
+        // Dead entries under other ids go too: a vanished session's last
+        // mailbox may be dropped while the registry still lists it.
+        sessions.retain(|id, registered| *id == self.session_id || registered.strong_count() > 0);
         if Arc::strong_count(&self.live) == 1
             && sessions
                 .get(&self.session_id)
@@ -972,6 +976,31 @@ mod tests {
         SessionMailbox::notify(id, "built".into(), None, false).unwrap();
 
         assert_eq!(replacement.drain().len(), 1);
+    }
+
+    #[test]
+    fn dead_registrations_are_swept_on_register_and_drop() {
+        let dead: Vec<MakiId> = (0..8)
+            .map(|_| {
+                let id = MakiId::generate();
+                drop(SessionMailbox::register(id));
+                id
+            })
+            .collect();
+        {
+            let mut sessions = lock(&LIVE_SESSIONS);
+            for id in &dead {
+                sessions.insert(*id, Weak::new());
+            }
+        }
+
+        drop(SessionMailbox::register(MakiId::generate()));
+        for id in &dead {
+            assert!(
+                !lock(&LIVE_SESSIONS).contains_key(id),
+                "{id} outlived the sweep"
+            );
+        }
     }
 
     #[test]
