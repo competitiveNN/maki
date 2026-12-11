@@ -1524,11 +1524,18 @@ struct MovableBatch {
 
 impl MovableBatch {
     fn start(tool_calls: Value) -> (Self, JoinHandle<ToolDoneEvent>) {
-        Self::start_as(tool_calls, PluginPermissions::trusted())
+        Self::start_input(batch_input(tool_calls), PluginPermissions::trusted())
     }
 
     fn start_as(
         tool_calls: Value,
+        permissions: PluginPermissions,
+    ) -> (Self, JoinHandle<ToolDoneEvent>) {
+        Self::start_input(batch_input(tool_calls), permissions)
+    }
+
+    fn start_input(
+        input: Value,
         permissions: PluginPermissions,
     ) -> (Self, JoinHandle<ToolDoneEvent>) {
         let (reg, mut host) = load_batch_host_as(MOVABLE_CHILD_SRC, permissions);
@@ -1538,7 +1545,7 @@ impl MovableBatch {
         let (ctx, mut events) = call_ctx(&reg, id, &run_token, BATCH_ID);
         let call = thread::spawn({
             let reg = Arc::clone(&reg);
-            move || exec(&reg, BATCH_TOOL, batch_input(tool_calls), &ctx)
+            move || exec(&reg, BATCH_TOOL, input, &ctx)
         });
         let body = recv_live_buf(&mut events);
         let batch = Self {
@@ -1852,6 +1859,98 @@ fn a_batch_that_cannot_move_for_its_child_says_why() {
             "{}{}{}",
             section(HOOKED_TOOL, "hooked:slow"),
             section(EDIT_TOOL, "edit:quick"),
+            summary_all_ok(2)
+        )
+    );
+}
+
+/// The default: a batch with one subagent child moves itself as soon as a
+/// child finishes, carrying that result in its receipt, so the model can
+/// review finished work while the rest keep running. The subagent child
+/// itself reports on its own when it lands.
+#[test]
+fn a_subagent_batch_moves_on_the_first_finish_by_default() {
+    let (mut batch, call) = MovableBatch::start(json!([
+        { "tool": HOOKED_TOOL, "parameters": { "tag": "agent", "subagent": true } },
+        { "tool": HOOKED_TOOL, "parameters": { "tag": "slow" } },
+    ]));
+    batch.wait_parked("agent");
+    batch.wait_parked("slow");
+
+    batch.release("agent");
+
+    let result = call.join().expect("batch thread");
+    assert!(result.backgrounded);
+    let receipt = result.output.as_text();
+    let inline = format!(
+        "{}{MOVED_HEADER}\n- {HOOKED_TOOL}: slow",
+        section(HOOKED_TOOL, "hooked:agent")
+    );
+    assert!(receipt.starts_with(&inline), "{receipt}");
+    assert!(receipt.contains(MOVED_AS_ASKED), "{receipt}");
+
+    batch.release("slow");
+    assert_eq!(
+        batch.task_done().output.as_text(),
+        format!("{}{}", section(HOOKED_TOOL, "hooked:slow"), summary_all_ok(1))
+    );
+}
+
+/// Opting out with `background = false` keeps the whole batch in the
+/// foreground, like the old behaviour, even with a subagent child.
+#[test]
+fn an_opted_out_batch_stays_in_the_foreground() {
+    let (batch, call) = MovableBatch::start_input(
+        json!({
+            "tool_calls": [
+                { "tool": HOOKED_TOOL, "parameters": { "tag": "agent", "subagent": true } },
+                { "tool": HOOKED_TOOL, "parameters": { "tag": "slow" } },
+            ],
+            "background": false,
+        }),
+        PluginPermissions::trusted(),
+    );
+    batch.wait_parked("agent");
+    batch.wait_parked("slow");
+    batch.release("agent");
+    batch.release("slow");
+
+    let result = call.join().expect("batch thread");
+    assert!(!result.backgrounded);
+    let output = result.output.as_text();
+    assert_eq!(
+        output,
+        format!(
+            "{}{}{}",
+            section(HOOKED_TOOL, "hooked:agent"),
+            section(HOOKED_TOOL, "hooked:slow"),
+            summary_all_ok(2)
+        )
+    );
+}
+
+/// A batch of plain tools with no subagent and no background ask still runs
+/// in the foreground and joins everything at the end.
+#[test]
+fn a_plain_batch_stays_in_the_foreground_by_default() {
+    let (batch, call) = MovableBatch::start(json!([
+        { "tool": HOOKED_TOOL, "parameters": { "tag": "a" } },
+        { "tool": HOOKED_TOOL, "parameters": { "tag": "b" } },
+    ]));
+    batch.wait_parked("a");
+    batch.wait_parked("b");
+    batch.release("a");
+    batch.release("b");
+
+    let result = call.join().expect("batch thread");
+    assert!(!result.backgrounded);
+    let output = result.output.as_text();
+    assert_eq!(
+        output,
+        format!(
+            "{}{}{}",
+            section(HOOKED_TOOL, "hooked:a"),
+            section(HOOKED_TOOL, "hooked:b"),
             summary_all_ok(2)
         )
     );

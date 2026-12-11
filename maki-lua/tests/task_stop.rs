@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::iter;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use common::{
@@ -24,6 +25,7 @@ use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
 
 const STOP_TOOL: &str = "task_stop";
+const WAIT_TOOL: &str = "task_wait";
 const PARK_TOOL: &str = "park";
 const PARKER_PLUGIN: &str = "task_stop_parker";
 const REDACTOR_PLUGIN: &str = "redactor";
@@ -124,6 +126,23 @@ fn stop(reg: &Arc<ToolRegistry>, chat: &Chat, id: &str) -> Result<String, String
 
 fn stop_as(reg: &Arc<ToolRegistry>, ctx: &ToolContext, id: &str) -> Result<String, String> {
     done_result(&exec(reg, STOP_TOOL, json!({ "id": id }), ctx))
+}
+
+fn wait(reg: &Arc<ToolRegistry>, chat: &Chat, id: &str) -> Result<String, String> {
+    wait_as(reg, &agent_ctx(chat), id, None)
+}
+
+fn wait_as(
+    reg: &Arc<ToolRegistry>,
+    ctx: &ToolContext,
+    id: &str,
+    timeout: Option<f64>,
+) -> Result<String, String> {
+    let mut input = json!({ "id": id });
+    if let Some(timeout) = timeout {
+        input["timeout"] = json!(timeout);
+    }
+    done_result(&exec(reg, WAIT_TOOL, input, ctx))
 }
 
 /// Runs a `park` call as the chat's model call `id` and moves it. Returns once
@@ -324,4 +343,59 @@ fn restore_shows_the_task_as_the_header(state: Option<Value>, expected: &str) {
         })
         .expect("restore emits a header");
     assert_eq!(header, expected);
+}
+
+/// Waiting for a moved call blocks until it ends, returns its final reply,
+/// and leaves the chat no notice: the call is back in the turn.
+#[test]
+fn waiting_returns_the_final_reply_and_sends_no_notice() {
+    let (reg, host) = host();
+    let chat = chat();
+    park_and_move(&reg, &host, &chat, FIRST_ID, true);
+
+    let reg = Arc::clone(&reg);
+    let ctx = agent_ctx(&chat);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = Arc::clone(&reg);
+    thread::spawn(move || {
+        tx.send(done_result(&exec(&waiter, WAIT_TOOL, json!({ "id": FIRST_ID }), &ctx)))
+            .unwrap();
+    });
+    // The stop ends the parked call; the wait takes its reply instead of a
+    // notice arriving.
+    std::thread::sleep(Duration::from_millis(200));
+    stop(&reg, &chat, FIRST_ID).unwrap();
+
+    let output = rx.recv_timeout(WAIT).unwrap().unwrap();
+    assert!(output.contains(PARTIAL_OUTPUT), "{output}");
+    assert!(chat.mailbox.drain().is_empty());
+    assert!(chat.mailbox.unsettled().is_empty());
+}
+
+/// A wait with a timeout that hits leaves the call running, and its result
+/// still arrives as a message.
+#[test]
+fn a_wait_that_times_out_leaves_the_call_running_for_its_notice() {
+    let (reg, host) = host();
+    let chat = chat();
+    park_and_move(&reg, &host, &chat, FIRST_ID, true);
+
+    let output = wait_as(&reg, &agent_ctx(&chat), FIRST_ID, Some(0.05)).unwrap();
+    assert!(output.contains("Still running"), "{output}");
+
+    // The call still ends on its own and reports quietly.
+    stop(&reg, &chat, FIRST_ID).unwrap();
+    assert!(chat.mailbox.drain().is_empty());
+}
+
+#[test]
+fn waiting_for_an_unknown_id_is_an_error_listing_the_running_ids() {
+    let (reg, host) = host();
+    let chat = chat();
+    park_and_move(&reg, &host, &chat, FIRST_ID, true);
+
+    let err = wait(&reg, &chat, MISSING_ID).unwrap_err();
+
+    assert!(err.contains(NO_RUNNING_TASK_FRAGMENT), "{err}");
+    assert!(err.contains(FIRST_ID), "{err}");
 }

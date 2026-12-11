@@ -74,6 +74,8 @@ Each entry names a registered tool and its arguments. The calls execute concurre
 
 Use this for independent calls only, such as reading several files at once. Do not use it for dependent calls where one call needs another call's output, and do not nest batch inside batch.
 
+Background: by default the batch moves to the background as soon as one of its subagent or `background = true` children finishes (right away when every running child asked for the background): the finished results come back at once, each remaining result arrives as a message, and you can review the finished children while the rest keep running. Call `task_wait` with the batch's id from its receipt to block until the batch finishes. Set this batch's `background = false` to wait for every child in the foreground.
+
 Limits: at most %d tool calls per batch. Unregistered or malformed calls are reported as errors without failing the rest of the batch.]],
   MAX_BATCH_SIZE
 )
@@ -104,6 +106,10 @@ local schema = {
         },
         description = "One tool invocation with an explicit 'tool' field and correctly structured parameters (e.g., { tool = \"read\", parameters = {...} }).",
       },
+    },
+    background = {
+      type = "boolean",
+      description = "Auto-move the batch to the background once a subagent or background child finishes (default true), so finished results arrive while the rest run. Set false to wait for all children in the foreground.",
     },
   },
 }
@@ -338,8 +344,14 @@ end
 
 -- A subagent child is a task of its own. Its id is how the model messages
 -- or stops it alone, and how it tells which result belongs to which task.
+-- "task" is the tool's name; a child on another name with a session of its
+-- own counts the same way.
 local function tool_label(c)
   return c.task_id and c.tool .. string.format(TASK_ID_FMT, c.task_id) or c.tool
+end
+
+local function is_subagent_child(c)
+  return c.task_id ~= nil or c.tool == "task"
 end
 
 -- batch_policy.rs pins this exact llm format; keep it byte-identical.
@@ -658,25 +670,38 @@ function Batch:sync_movable()
   self:background_if_due()
 end
 
--- A child cannot move on its own inside a batch. So when only children that
--- asked for the background are still running, the batch moves itself for
--- them, and the model gets the other results right away, just as if it had
--- made those calls alone. It tries once. A batch that cannot move tells the
--- model why in its reply.
+-- A child cannot move on its own inside a batch. So by default the batch
+-- moves itself as soon as one subagent or background-asking child has
+-- finished (right away when every running child asked for the background),
+-- as long as every child still running can outlive the turn: the model gets
+-- the finished results early and reviews them while the rest keep running.
+-- The move is tried once. A batch that cannot move tells the model why in
+-- its reply.
 function Batch:background_if_due()
   if self.move_tried or self.ctx:backgrounded() then
     return
   end
-  local asked = false
+  local asked, finished_bg, running = false, false, false
   for _, c in ipairs(self.children) do
     if not TERMINAL[c.status] then
-      if not (c.background and c.movable) then
+      if not c.movable then
         return
       end
-      asked = true
+      running = true
+      if c.background then
+        asked = true
+      end
+    elseif c.background or is_subagent_child(c) then
+      finished_bg = true
     end
   end
-  if not asked then
+  if not running then
+    return
+  end
+  if not self.auto_bg and not asked then
+    return
+  end
+  if self.auto_bg and not asked and not finished_bg then
     return
   end
   self.move_tried = true
@@ -852,6 +877,7 @@ local function handler(input, ctx)
 
   local batch = Batch.new(children, child_ctx(ctx))
   batch.ctx = ctx
+  batch.auto_bg = input.background ~= false
   ctx:live_buf(batch.buf)
   -- Registered up front, so a press that cannot move the batch is answered
   -- with the blocking child's name, while `sync_movable` hides the hint.

@@ -13,6 +13,7 @@ local Runner = require("runner")
 -- not pay for the tool's definition.
 if Runner.allow_background then
   require("message")
+  require("wait")
 end
 
 local DEFAULT_OUTPUT_LINES = 3
