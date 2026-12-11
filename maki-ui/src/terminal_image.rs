@@ -242,8 +242,7 @@ mod tests {
     const EXPECTED_IDLE: &str = "nothing to encode with, so the image must stay idle";
     const EXPECTED_PENDING: &str = "image should be pending after prepare";
     const HEIGHT_KEPT: &str = "a released image keeps its height so the scroll does not jump";
-    const SOURCE_DROPPED: &str = "a released image drops its base64 source";
-    const NOOP_PREPARE: &str = "prepare without a source is a no-op";
+    const SOURCE_KEPT: &str = "a released image keeps its Arc-shared source so it can re-decode";
     const MALFORMED_IMAGE: &[u8] = b"not an image";
     const IMAGE_WIDTH: u16 = 4;
     const IMAGE_HEIGHT: u16 = 6;
@@ -306,14 +305,8 @@ mod tests {
         image.release();
         assert_eq!(image.height(), IMAGE_HEIGHT, "{HEIGHT_KEPT}");
         assert!(image.protocol(IMAGE_WIDTH).is_none());
-        assert!(image.source().is_none(), "{SOURCE_DROPPED}");
-        image.prepare(&picker, IMAGE_WIDTH);
-        assert!(
-            matches!(image.state, ImageState::Idle { .. }),
-            "{NOOP_PREPARE}"
-        );
-        assert_eq!(image.height(), IMAGE_HEIGHT);
-        image.adopt_source(source.clone());
+        assert!(image.source().is_some(), "{SOURCE_KEPT}");
+        // The source survived release, so scrolling back re-decodes.
         image.prepare(&picker, IMAGE_WIDTH);
         assert!(
             matches!(image.state, ImageState::Pending { .. }),
