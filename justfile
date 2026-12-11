@@ -1,6 +1,8 @@
 default:
     @just --list
 
+# `build` is the dev profile; `--release` is thin LTO. The shipped binary needs
+# `--profile release-lto` (fat LTO, codegen-units=1); see the `install` recipe.
 build *ARGS:
     cargo build {{ARGS}}
 
@@ -11,8 +13,12 @@ check *ARGS:
 run *ARGS:
     cargo run {{ARGS}}
 
-install *ARGS:
-    cargo install --locked --path . {{ARGS}}
+# Install the shipped binary: fat LTO (release-lto profile). `cargo install`
+# cannot select a custom profile, so build with --profile release-lto and
+# install target/release-lto/maki to ${MAKI_INSTALL_DIR:-~/.local/bin}/maki.
+install:
+    cargo build --profile release-lto
+    install -m 755 target/release-lto/maki "${MAKI_INSTALL_DIR:-${HOME}/.local/bin}/maki"
 
 # nextest runs every test in its own process. The maki-lua integration suite
 # talks to a process-global provider/model registry, so plain parallel
