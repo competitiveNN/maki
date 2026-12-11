@@ -307,6 +307,24 @@ impl SessionClaim {
         Ok(())
     }
 
+    pub fn persist_flush_meta<M, U, T>(&self, session: &Session<M, U, T>) -> Result<(), SessionError>
+    where
+        M: Serialize + DeserializeOwned,
+        U: Serialize,
+        T: Serialize,
+    {
+        let mut cursor = self.0.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(log) = cursor.as_mut() {
+            match log.append_inner(self, session, true) {
+                Err(SessionError::LogDiverged { .. }) => {}
+                appended => return appended,
+            }
+        }
+        *cursor = None;
+        *cursor = Some(SessionLog::rewrite_claimed(&self.0.dir, self, session)?);
+        Ok(())
+    }
+
     /// For writes that bypass [`Self::persist`], which leave the cursor
     /// pointing at a file that is gone.
     fn forget_cursor(&self) {
@@ -1334,6 +1352,24 @@ impl SessionLog {
         U: Serialize,
         T: Serialize,
     {
+        self.append_inner(claim, session, false)
+    }
+
+    /// [`Self::append`] with the meta record forced out alongside any frames.
+    /// Turn boundaries call this: the throttle may lag counters between
+    /// intra-turn checkpoints, but a settled turn's token usage must reach
+    /// disk, or the picker, export and resume all read a stale bill.
+    fn append_inner<M, U, T>(
+        &mut self,
+        claim: &SessionClaim,
+        session: &Session<M, U, T>,
+        force_meta: bool,
+    ) -> Result<(), SessionError>
+    where
+        M: Serialize,
+        U: Serialize,
+        T: Serialize,
+    {
         claim.allows(session.id)?;
         self.require_same_id(session)?;
         self.ensure_appendable(session)?;
@@ -1388,11 +1424,12 @@ impl SessionLog {
         // Meta-only appends keep the old rule: write iff the bytes changed.
         // With frames written, meta goes out on a structural change or every
         // META_EVERY_APPENDS appends, so counters may lag by that much.
-        let write_meta = if frames_written {
-            structural != self.saved_structural || self.appends_since_meta >= META_EVERY_APPENDS
-        } else {
-            meta != self.saved_meta
-        };
+        let write_meta = force_meta
+            || if frames_written {
+                structural != self.saved_structural || self.appends_since_meta >= META_EVERY_APPENDS
+            } else {
+                meta != self.saved_meta
+            };
         if !frames_written && !write_meta {
             return Ok(());
         }
@@ -2566,27 +2603,6 @@ where
     /// yields a non-empty set.
     fn dropped_tool_ids(&self, new: &[M], tool_ids: impl Fn(&M) -> Vec<String>) -> HashSet<String> {
         Self::lost_ids(&self.messages, new, &tool_ids)
-    }
-
-    /// State under an id a turn's result used to name can be orphaned when the
-    /// next turn renumbers that call: a result id is not a call id. Losing a
-    /// turn that held the id is the signal, since appends only add turns.
-    fn forget_results_of(&mut self, old: &[M], tool_ids: impl Fn(&M) -> Vec<String>) {
-        let kept: HashSet<String> = self
-            .messages
-            .iter()
-            .flat_map(|m| tool_ids(m).into_iter())
-            .collect();
-        let lost: Vec<String> = old
-            .iter()
-            .flat_map(|m| tool_ids(m).into_iter())
-            .filter(|id| !kept.contains(id))
-            .collect();
-        if lost.is_empty() {
-            return;
-        }
-        self.tool_outputs.retain(|id, _| !lost.contains(id));
-        self.subagent_messages.retain(|id, _| !lost.contains(id));
     }
 
     fn retain_live_tool_ids(&mut self, old: &[M], tool_ids: impl Fn(&M) -> Vec<String>) {
