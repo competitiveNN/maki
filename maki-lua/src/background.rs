@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::mem;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -319,13 +320,21 @@ pub(crate) struct BackgroundTasks {
     /// reaches the run as a notice again. Locked after `entries` when
     /// both are, never otherwise.
     waiters: Arc<Mutex<HashMap<String, ParkedWait>>>,
+    /// Monotonic stamp for [`ParkedWait::generation`]: each new slot takes
+    /// the next value, so a `Waiter` whose slot was dropped under it can be
+    /// told apart from one parked on a later slot of the same id.
+    park_generation: Arc<AtomicU64>,
 }
 
 /// One call's reply slot: the `watch` its parked stop/wait receivers read,
-/// and how many are still parked on it.
+/// how many are still parked on it, and the generation it was created in.
+/// `drop_waiters` can remove a slot while its receivers are still alive,
+/// and a later `park` on the same id creates a fresh slot — a stale
+/// `Waiter` dropping then must not decrement the new slot's count.
 struct ParkedWait {
     tx: watch::Sender<Option<String>>,
     parked: usize,
+    generation: u64,
 }
 
 /// A model's stop/wait receiver on a moved call's final reply. Dropping it
@@ -333,6 +342,7 @@ struct ParkedWait {
 struct Waiter {
     registry: BackgroundTasks,
     id: String,
+    generation: u64,
     rx: watch::Receiver<Option<String>>,
 }
 
@@ -348,7 +358,7 @@ impl Waiter {
 
 impl Drop for Waiter {
     fn drop(&mut self) {
-        self.registry.withdraw(&self.id);
+        self.registry.withdraw(&self.id, self.generation);
     }
 }
 
@@ -391,23 +401,31 @@ impl BackgroundTasks {
         let parked = waiters.entry(id.to_owned()).or_insert_with(|| ParkedWait {
             tx: watch::channel(None).0,
             parked: 0,
+            generation: self.park_generation.fetch_add(1, Ordering::Relaxed),
         });
         parked.parked += 1;
         Waiter {
             registry: self.clone(),
             id: id.to_owned(),
+            generation: parked.generation,
             rx: parked.tx.subscribe(),
         }
     }
 
     /// One parked receiver of `id` left: the last out drops the slot, so
-    /// its late reply reaches the run as a notice again.
-    fn withdraw(&self, id: &str) {
+    /// its late reply reaches the run as a notice again. A waiter from an
+    /// earlier generation of this id (its slot was dropped while it was
+    /// still parked and a new slot took its place) withdraws nothing:
+    /// decrementing the live slot would strand it or underflow its count.
+    fn withdraw(&self, id: &str, generation: u64) {
         let mut waiters = lock(&self.waiters);
         let Some(parked) = waiters.get_mut(id) else {
             return;
         };
-        parked.parked -= 1;
+        if parked.generation != generation {
+            return;
+        }
+        parked.parked = parked.parked.saturating_sub(1);
         if parked.parked == 0 {
             waiters.remove(id);
         }
@@ -565,9 +583,19 @@ impl BackgroundTasks {
             .await
             .ok()
             .and_then(|_| reply.output());
-        // Dropping `reply` here withdraws the park, so a late reply still
-        // reaches the run as a quiet notice.
-        stopped.output = arrived.or_else(|| reply.output());
+        // Re-check under the entries lock, as `wait_by_model` does: the
+        // reply can land in the gap between the deadline and here (or
+        // `drop_waiters` can have closed the watch), and `output()` alone
+        // cannot tell "still running" from "landed". A vanished entry means
+        // `deliver` settled it — take whatever the watch holds rather than
+        // reporting no output for a stop the model just made.
+        let entries = self.locked();
+        let still_running = entries.iter().any(|e| e.info.id == id);
+        stopped.output = if still_running {
+            arrived.or_else(|| reply.output())
+        } else {
+            reply.output().or(arrived)
+        };
         Ok(stopped)
     }
 
@@ -1434,6 +1462,57 @@ pub(crate) mod tests {
             }
             other => panic!("unexpected wait outcome: {other:?}"),
         }
+    }
+
+    /// Mirror of the wait deadline test for stop: a zero-length stop races
+    /// `deliver`, and whichever lands first the reply must reach the stop
+    /// exactly once or stay queued as the run's notice — never vanish.
+    #[tokio::test]
+    async fn model_stop_reply_landing_on_the_timeout_deadline_is_not_lost() {
+        let session = MakiId::generate();
+        let (mailbox, _seed) = live(session);
+        let (registry, _token) = registry_with_call(session);
+
+        let (stopped, ()) = tokio::join!(
+            registry.stop_by_model(Some(session), CALL_ID, Duration::ZERO),
+            async { registry.deliver(CALL_ID, done(OUTPUT, false), None) },
+        );
+
+        let stopped = stopped.unwrap();
+        match stopped.output.as_deref() {
+            Some(output) => {
+                assert_eq!(output, OUTPUT);
+                assert!(mailbox.drain().is_empty());
+            }
+            None => {
+                // The stop timed out before the reply: the run gets it.
+                assert_eq!(mailbox.drain().len(), 1);
+            }
+        }
+    }
+
+    /// A waiter whose slot was dropped under it (entry gone, id reused)
+    /// must not decrement the new slot's count when it finally drops.
+    #[test]
+    fn stale_waiter_does_not_withdraw_a_later_parks_slot() {
+        let session = MakiId::generate();
+        let _live = live(session);
+        let registry = BackgroundTasks::default();
+        let stale = registry.park(CALL_ID);
+
+        // The entry goes away: its slot is dropped under the stale waiter.
+        let (ended, _token) = call_entry(session, CALL_ID);
+        registry.drop_waiters(&[ended]);
+
+        // A later park on the same id owns a fresh slot now.
+        let live_waiter = registry.park(CALL_ID);
+
+        drop(stale);
+
+        // The live park still owns its slot.
+        assert!(lock(&registry.waiters).contains_key(CALL_ID));
+        drop(live_waiter);
+        assert!(!lock(&registry.waiters).contains_key(CALL_ID));
     }
 
     #[tokio::test]
