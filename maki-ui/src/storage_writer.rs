@@ -163,6 +163,14 @@ fn writer_gone() -> SessionError {
     StorageError::Io(io::Error::other("storage writer unavailable")).into()
 }
 
+/// Whether any stored tool output would change under [`prune_diff_outputs`].
+/// The writer tests this before cloning: `Arc::make_mut` on the Arc the live
+/// tab still shares deep-clones the whole session, so it must only run when
+/// something actually needs pruning.
+fn needs_prune(session: &AppSession) -> bool {
+    session.tool_outputs().values().any(|o| o.needs_prune())
+}
+
 /// Prunes full diff snapshots, then persists the session. The agent-side
 /// funnel does the same at every save it owns; this covers the one persist
 /// path outside the funnel, so a session that reached the writer unpruned
@@ -170,13 +178,16 @@ fn writer_gone() -> SessionError {
 /// Pruning is idempotent, so a session the funnel already shrank pays one
 /// pass and writes nothing new.
 fn persist_pruned(session: &mut Arc<AppSession>, claim: &SessionClaim) -> Result<(), SessionError> {
-    let session = Arc::make_mut(session);
-    prune_diff_outputs(session);
+    // Clone only when an output actually needs pruning; otherwise persist
+    // the shared session by reference like the rest of the writers.
+    if needs_prune(session) {
+        prune_diff_outputs(Arc::make_mut(session));
+    }
     // Force the meta record: the writer only ever lands settled UI state,
     // and a shutdown flush after a settled turn must not leave the
     // throttle's lagged counters (token usage) as the on-disk bill. This
     // is the TUI twin of the agent funnel's persist_flush_meta at turn end.
-    claim.persist_flush_meta(&*session)
+    claim.persist_flush_meta(&**session)
 }
 
 /// Everything the writer task owns. One flush has it at a time, so nothing
@@ -507,6 +518,79 @@ mod tests {
             before.len() + after.len() <= maki_agent::diff::MAX_SNAPSHOT_BYTES,
             "persisted snapshot stays within the excerpt cap"
         );
+    }
+
+    /// The writer's session Arc is always shared with the live tab at send
+    /// time, so the prune must not `Arc::make_mut` (a full deep clone of the
+    /// session) when no output needs pruning: the gate is the same
+    /// `needs_prune` the agent-side funnel uses.
+    #[test]
+    fn the_prune_gate_matches_what_would_change() {
+        let (_tmp, dir) = state_dir();
+        let (mut session, _claim) = fresh(&dir);
+        session.push_message(user_message(0));
+        assert!(!needs_prune(&session), "a fresh session needs no prune");
+
+        // An under-cap diff changes nothing under pruning.
+        session.insert_tool_output(
+            "toolu_small".into(),
+            Arc::new(maki_agent::ToolOutput::Diff {
+                path: "small.rs".into(),
+                before: "a".into(),
+                after: "b".into(),
+                summary: "edited small".into(),
+            }),
+        );
+        assert!(!needs_prune(&session), "an under-cap diff needs no prune");
+
+        // A giant diff does.
+        let before = "x".repeat(maki_agent::diff::MAX_SNAPSHOT_BYTES);
+        session.insert_tool_output(
+            "toolu_big".into(),
+            Arc::new(maki_agent::ToolOutput::Diff {
+                path: "big.rs".into(),
+                before,
+                after: "y".into(),
+                summary: "edited big".into(),
+            }),
+        );
+        assert!(needs_prune(&session), "a giant diff needs a prune");
+    }
+
+    /// Regression: a shared session with nothing to prune is persisted whole
+    /// through the by-reference path — the under-cap output lands on disk
+    /// intact, and the shutdown flush still writes the meta record.
+    #[tokio::test]
+    async fn a_shared_session_with_nothing_to_prune_persists_intact() {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let (mut session, claim) = fresh(&dir);
+        session.push_message(user_message(0));
+        session.insert_tool_output(
+            "toolu_small".into(),
+            Arc::new(maki_agent::ToolOutput::Diff {
+                path: "small.rs".into(),
+                before: "keep me".into(),
+                after: "keep me too".into(),
+                summary: "edited small".into(),
+            }),
+        );
+        let id = session.id;
+        // Shared, exactly as `checkpoint` sends it while the tab holds its Arc.
+        let arc = Arc::new(session);
+        let held = Arc::clone(&arc);
+        assert_eq!(Arc::strong_count(&held), 2, "the tab shares the Arc");
+        writer.send(arc, claim);
+        drain(writer).await;
+
+        let raw = std::fs::read_to_string(sessions_dir(&dir).join(format!("{id}.jsonl")))
+            .expect("session file exists after save");
+        assert!(raw.contains("keep me"), "under-cap output persisted whole");
+        assert!(
+            raw.contains("keep me too"),
+            "under-cap output persisted whole"
+        );
+        assert_eq!(Arc::strong_count(&held), 1, "the writer released its Arc");
     }
 
     /// A disk that keeps failing warns once, not once per frame, and says so
