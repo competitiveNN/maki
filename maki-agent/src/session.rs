@@ -29,11 +29,64 @@ pub type StoredSession = Session<Message, TokenUsage, ToolOutput>;
 
 /// Drops text outputs the main transcript's `ToolResult` already carries
 /// verbatim. A structured output still needs its `Out` record: the result text
-/// cannot rebuild its display. A text output with plugin state, or one whose
-/// text is not the stored result, stays too. An id that also appears in a
+/// cannot rebuild its display. A text output with plugin state, one whose
+/// text is not the stored result, or one carrying instructions the result
+/// text does not hold stays too: the result is built from `as_text()`, which
+/// appends instructions, so a result without them would lose the instruction
+/// segments a reload rebuilds from the record. An id that also appears in a
 /// subagent transcript stays regardless: a task tab renders its rows from the
 /// Out records after a reload, so a shared id must not lose its record just
 /// because the main transcript duplicates it. Idempotent.
+/// Whether [`prune_duplicate_tool_outputs`] would drop any Out record.
+/// The shared-Arc flush gates test this first, so an unchanged flush
+/// keeps its allocation instead of paying `Arc::make_mut` for zero change.
+pub fn has_duplicate_tool_outputs(session: &StoredSession) -> bool {
+    // Ids a subagent transcript carries: their Out records are the task
+    // tab's display source, so the main transcript's duplicate never drops
+    // them. (Ids are unique per call in practice; this guards the mixed
+    // case the doc above promises.) Both call and result blocks count: a
+    // transcript row renders from the record either way.
+    let subagent_ids: std::collections::HashSet<&str> = session
+        .subagent_messages()
+        .values()
+        .flat_map(|msgs| msgs.iter())
+        .flat_map(|m| &m.content)
+        .filter_map(|block| match block {
+            maki_providers::ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+            maki_providers::ContentBlock::ToolResult { tool_use_id, .. } => {
+                Some(tool_use_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    session.messages().iter().flat_map(|m| &m.content).any(|block| {
+        let maki_providers::ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            ..
+        } = block
+        else {
+            return false;
+        };
+        if subagent_ids.contains(tool_use_id.as_str()) {
+            return false;
+        }
+        let Some(output) = session.tool_outputs().get(tool_use_id) else {
+            return false;
+        };
+        let text = match output.as_ref() {
+            ToolOutput::Plain(t) | ToolOutput::Markdown(t) | ToolOutput::ReadDir(t)
+                if t.state.is_none() && t.instructions.is_none() =>
+            {
+                &t.text
+            }
+            ToolOutput::Batch { text } => text,
+            _ => return false,
+        };
+        text == content
+    })
+}
+
 pub fn prune_duplicate_tool_outputs(session: &mut StoredSession) {
     // Ids a subagent transcript carries: their Out records are the task
     // tab's display source, so the main transcript's duplicate never drops
@@ -69,7 +122,7 @@ pub fn prune_duplicate_tool_outputs(session: &mut StoredSession) {
             };
             let text = match output.as_ref() {
                 ToolOutput::Plain(t) | ToolOutput::Markdown(t) | ToolOutput::ReadDir(t)
-                    if t.state.is_none() =>
+                    if t.state.is_none() && t.instructions.is_none() =>
                 {
                     &t.text
                 }
@@ -508,7 +561,9 @@ impl SessionStore {
         // reached RAM this turn. checkpoint deep-copies only on a real
         // change and early-returns otherwise, leaving the Arc the UI
         // writer holds shared, so detach only when a prune would change
-        // something (or the Arc is already unique and detaching is free).
+        // something (or the Arc is already unique and detaching is free):
+        // oversized outputs (`needs_prune`) and duplicate Out records the
+        // transcript already carries both count.
         // Turn end flushes the meta record: intra-turn checkpoints may lag
         // counters, a settled turn's bill must reach disk (throttle is in
         // SessionLog::append).
@@ -518,6 +573,7 @@ impl SessionStore {
                 .tool_outputs()
                 .values()
                 .any(|output| output.needs_prune())
+            || has_duplicate_tool_outputs(&self.session)
         {
             prune_diff_outputs(Arc::make_mut(&mut self.session));
         }
@@ -1213,6 +1269,97 @@ mod tests {
         assert!(
             Arc::ptr_eq(&track.store.session, &held),
             "a no-change flush deep-cloned the shared session"
+        );
+    }
+
+    /// Regression (r168): a text output whose `text` equals the ToolResult
+    /// but which carries instructions must keep its Out record. The
+    /// equality guard compares only `t.text`, yet `as_text()` appends the
+    /// instructions, so a result built from `as_text()` differs and this
+    /// output stays too. A result holding only the bare text drops the
+    /// record and with it the instruction segments the reload rebuilds
+    /// from `owned_instructions()`.
+    #[test]
+    fn prune_keeps_an_output_whose_instructions_the_result_omits() {
+        let mut with_instructions = crate::types::TextOutput::from("read output");
+        with_instructions.instructions = Some(vec![crate::types::InstructionBlock {
+            path: "AGENTS.md".into(),
+            content: "do stuff".into(),
+        }]);
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.push_message(Message {
+            role: Role::User,
+            content: vec![ContentBlock::tool_result(
+                "toolu_instr",
+                "read output",
+                false,
+            )],
+            ..Default::default()
+        });
+        session.insert_tool_output(
+            "toolu_instr".into(),
+            Arc::new(ToolOutput::Plain(with_instructions)),
+        );
+
+        prune_diff_outputs(&mut session);
+
+        assert!(
+            session.tool_outputs().contains_key("toolu_instr"),
+            "an output carrying instructions the result text lacks was dropped"
+        );
+    }
+
+    /// Regression (r168): the no-change flush gate only consulted
+    /// `needs_prune` (size caps), so a flush whose checkpoint changed
+    /// nothing never ran the duplicate prune: a duplicate Out record the
+    /// transcript already carries survived on disk (and in RAM) forever
+    /// on the shared-Arc path, while `persist_stored` dropped it. The
+    /// gate must also fire when a duplicate would be pruned.
+    #[test]
+    fn a_no_change_flush_prunes_a_duplicate_without_cloning_when_shared() {
+        let tmp = TempDir::new().unwrap();
+        let mut track = track_on(&tmp);
+        let snapshot = HistorySnapshot::new(vec![
+            Message::user(PROMPT.into()),
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result("dup", "x", false)],
+                ..Default::default()
+            },
+        ]);
+        track
+            .store
+            .record_turn(&snapshot, CONTEXT_SIZE, TokenUsage::default())
+            .unwrap();
+        assert!(!track.store.session.tool_outputs().contains_key("dup"));
+
+        // A duplicate lands beside the settled transcript (as a turn's
+        // tool completion inserts it before the UI writer takes its
+        // snapshot), and the writer holds the Arc. The next flush
+        // changes no message, meta or usage, so checkpoint
+        // early-returns; the gate alone decides whether the duplicate
+        // prune runs.
+        Arc::make_mut(&mut track.store.session).insert_tool_output(
+            "dup".into(),
+            Arc::new(ToolOutput::Plain("x".into())),
+        );
+        let held = Arc::clone(&track.store.session);
+        track
+            .store
+            .record_turn(&snapshot, CONTEXT_SIZE, TokenUsage::default())
+            .unwrap();
+
+        assert!(
+            !Arc::ptr_eq(&track.store.session, &held),
+            "pruning a duplicate must detach the shared session once"
+        );
+        assert!(
+            !track.store.session.tool_outputs().contains_key("dup"),
+            "no-change flush left the duplicate Out record in place"
+        );
+        assert!(
+            !load(&tmp).tool_outputs().contains_key("dup"),
+            "no-change flush persisted the duplicate Out record"
         );
     }
 

@@ -388,11 +388,12 @@ impl ToolOutput {
                 t.text.len() > MAX_STORED_OUTPUT_BYTES
             }
             Self::Batch { text } => text.len() > MAX_STORED_OUTPUT_BYTES,
-            Self::ReadCode { lines, .. } | Self::WriteCode { lines, .. } => {
-                lines.iter().map(|l| l.len() + 1).sum::<usize>() > MAX_STORED_OUTPUT_BYTES
-            }
+            Self::ReadCode { lines, .. } | Self::WriteCode { lines, .. } => lines
+                .iter()
+                .fold(0usize, |acc, l| acc.saturating_add(l.len().saturating_add(1)))
+                > MAX_STORED_OUTPUT_BYTES,
             Self::Diff { before, after, .. } => {
-                before.len() + after.len() > crate::diff::MAX_SNAPSHOT_BYTES
+                before.len().saturating_add(after.len()) > crate::diff::MAX_SNAPSHOT_BYTES
             }
             _ => false,
         }
@@ -422,7 +423,9 @@ impl ToolOutput {
         }
         fn truncate_lines(lines: &mut Vec<String>) -> bool {
             // +1 per line for the newline the join puts back.
-            let total: usize = lines.iter().map(|l| l.len() + 1).sum();
+            let total: usize = lines
+                .iter()
+                .fold(0usize, |acc, l| acc.saturating_add(l.len().saturating_add(1)));
             if total <= MAX_STORED_OUTPUT_BYTES {
                 return false;
             }
@@ -469,7 +472,7 @@ impl ToolOutput {
         let Self::Diff { before, after, .. } = self else {
             return false;
         };
-        if before.len() + after.len() <= crate::diff::MAX_SNAPSHOT_BYTES {
+        if before.len().saturating_add(after.len()) <= crate::diff::MAX_SNAPSHOT_BYTES {
             return false;
         }
         let (b, a) = crate::diff::excerpt_snapshots(before, after, crate::diff::MAX_SNAPSHOT_BYTES);

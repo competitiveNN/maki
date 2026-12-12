@@ -144,7 +144,7 @@ const EXCERPT_MARKER: &str = "...\n";
 /// Keeps the head of both sides equally; an over-cap single line is
 /// cut mid-line (the excerpt is display-only).
 fn truncate_pair(before: &mut String, after: &mut String, cap: usize) {
-    let total = before.len() + after.len();
+    let total = before.len().saturating_add(after.len());
     if total <= cap {
         return;
     }
