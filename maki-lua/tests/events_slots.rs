@@ -1252,6 +1252,31 @@ fn a_pass_through_layer_leaves_the_input_untouched(value: serde_json::Value) {
     );
 }
 
+/// Regression: a layer that only defers (`return prev(value, ctx)`) must
+/// leave even an over-budget input untouched. Bounding the conversion the
+/// hook chain receives would hand the layer a cut copy, and the identity
+/// check against the original would then report a rewrite carrying the
+/// truncated payload back as the call's input.
+#[test]
+fn a_pass_through_layer_leaves_an_over_budget_input_untouched() {
+    let (reg, host) = host();
+    slotted_tool(&host);
+    load(
+        &host,
+        LAYER_PLUGIN,
+        &layer(SLOT_TOOL, HookStage::Input, "return prev(value, ctx)"),
+    );
+    let big = "x".repeat(300 * 1024);
+    let value = serde_json::json!({ COMMAND_FIELD: big });
+
+    let verdict = fire(&reg, SLOT_TOOL, CallOrigin::Model, HookStage::Input, value);
+
+    assert!(
+        matches!(verdict, Verdict::Unchanged),
+        "a pass-through over the convert budget must not become a rewrite"
+    );
+}
+
 /// The chain runs on the Lua thread, so the agent side giving up on the reply
 /// is not the same as the chain ending: without the call's own token the
 /// watchdog has nothing to interrupt this layer with, and it spins forever.

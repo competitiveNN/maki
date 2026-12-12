@@ -753,7 +753,7 @@ impl MessagesPanel {
         entry.output = !entry.output;
         if is_new_expansion {
             self.expansion_order.push_back(tool_id.clone());
-            let retained: HashSet<String> = self
+            let mut retained: HashSet<String> = self
                 .watched_bufs
                 .iter()
                 .map(|(id, _)| id.clone())
@@ -768,6 +768,9 @@ impl MessagesPanel {
                         }),
                 )
                 .collect();
+            // The entry just recorded must survive this prune: callers read
+            // it back (rebuild / restore item) right after.
+            retained.insert(tool_id.clone());
             Self::prune_finished_tool_state(
                 &mut self.expanded_tools,
                 &mut self.expansion_order,
@@ -1045,7 +1048,7 @@ impl MessagesPanel {
                 .push(buf_row);
             if is_new_click {
                 self.click_order.push_back(tool_id.to_owned());
-                let retained: HashSet<String> = self
+                let mut retained: HashSet<String> = self
                     .watched_bufs
                     .iter()
                     .map(|(id, _)| id.clone())
@@ -1060,6 +1063,7 @@ impl MessagesPanel {
                             }),
                     )
                     .collect();
+                retained.insert(tool_id.to_owned());
                 Self::prune_finished_tool_state(
                     &mut self.lua_clicks,
                     &mut self.click_order,
@@ -1068,7 +1072,7 @@ impl MessagesPanel {
                 );
             }
             let item = self.lua_restore_item(tool_id).map(|mut item| {
-                item.clicks = self.lua_clicks[tool_id].clone();
+                item.clicks = self.lua_clicks.get(tool_id).cloned().unwrap_or_default();
                 item
             });
             let Some(tx) = self.restore_event_tx.clone() else {
@@ -1110,7 +1114,7 @@ impl MessagesPanel {
         }
         if is_new_expansion {
             self.expansion_order.push_back(tool_id.clone());
-            let retained: HashSet<String> = self
+            let mut retained: HashSet<String> = self
                 .watched_bufs
                 .iter()
                 .map(|(id, _)| id.clone())
@@ -1125,6 +1129,9 @@ impl MessagesPanel {
                         }),
                 )
                 .collect();
+            // The entry just recorded must survive this prune: callers read
+            // it back (rebuild / restore item) right after.
+            retained.insert(tool_id.clone());
             Self::prune_finished_tool_state(
                 &mut self.expanded_tools,
                 &mut self.expansion_order,

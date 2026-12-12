@@ -5509,10 +5509,11 @@ async fn run_hook(
     let Some(&slot) = names.first() else {
         return Verdict::Unchanged;
     };
-    let args = match (
-        json_to_lua_bounded(lua, &value),
-        json_to_lua_bounded(lua, &call),
-    ) {
+    // `value` round-trips: a layer's returned table is converted back
+    // against it and compared for identity, so it must convert exactly —
+    // a bounded cut would turn a pass-through into a rewrite carrying
+    // truncated content. `call` is read-only context, never returned.
+    let args = match (json_to_lua(lua, &value), json_to_lua_bounded(lua, &call)) {
         (Ok(value), Ok(call)) => MultiValue::from_vec(vec![value, call]),
         _ => return Verdict::Unchanged,
     };

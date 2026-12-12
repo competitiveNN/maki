@@ -3735,6 +3735,94 @@ fn lua_clicks_stays_bounded_while_watched_entries_survive() {
     }
 }
 
+/// Regression: when every older click entry is still watched, the click
+/// crossing the cap must not evict the entry it just recorded: the restore
+/// item built right after indexes it, and the probe must see the row.
+#[test]
+fn click_crossing_the_cap_keeps_its_own_entry() {
+    let (eh, probe) = maki_lua::test_support::probed_event_handle();
+    let (tx, _rx) = unbounded_channel();
+    let mut panel = MessagesPanel::new(UiConfig::default(), eh);
+    panel.set_restore_channel(Some(EventSender::new(tx, 0)));
+    // One click entry per still-watched tool, filling the map to the cap.
+    for i in 0..TOOL_STATE_CAP {
+        let id = format!("watched{i}");
+        finish_with_live_buf(&mut panel, &id, "body", false);
+        panel.lua_clicks.insert(id.clone(), vec![0]);
+        panel.click_order.push_back(id);
+    }
+    assert_eq!(panel.watched_bufs.len(), TOOL_STATE_CAP);
+    // The unwatched tool the click lands on: not in `watched_bufs`, so the
+    // prune's retained set does not name it.
+    let mut ev = start("fresh", BASH_TOOL_NAME);
+    ev.raw_input = Some(serde_json::json!({ "command": "true" }));
+    panel.tool_start(ev);
+    panel.tool_snapshot(
+        "fresh",
+        BufferSnapshot::from_arc(Arc::new(vec![snap_line("body")])),
+        None,
+    );
+    panel.tool_done(done("fresh"));
+    assert!(!panel.watching("fresh"));
+
+    render(&mut panel, 80, 200);
+    let fresh_seg = panel.cache.find_by_tool_id("fresh").unwrap();
+    let fresh_row = seg_start_row(&panel, fresh_seg);
+    let area = Rect::new(0, 0, 80, 200);
+    assert_eq!(
+        panel.handle_click(fresh_row as u16, 0, area),
+        ClickOutcome::Handled
+    );
+    assert_eq!(
+        panel.lua_clicks.get("fresh").map(Vec::len),
+        Some(1),
+        "the click that crossed the cap must keep its own entry"
+    );
+    assert_eq!(panel.lua_clicks.len(), TOOL_STATE_CAP);
+    assert_eq!(
+        probe.try_recv(),
+        Some(("restore", panel.lua_clicks["fresh"].clone()))
+    );
+}
+
+/// Regression: expanding the tool that crosses the cap while every older
+/// entry is still watched must not lose the expansion just toggled: the
+/// rebuild after the prune still sees it.
+#[test]
+fn expansion_crossing_the_cap_keeps_its_own_entry() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    for i in 0..TOOL_STATE_CAP {
+        let id = format!("watched{i}");
+        finish_with_live_buf(&mut panel, &id, "body", false);
+        panel.expanded_tools.insert(
+            id.clone(),
+            crate::components::code_view::SectionFlags::default(),
+        );
+        panel.expansion_order.push_back(id);
+    }
+    assert_eq!(panel.watched_bufs.len(), TOOL_STATE_CAP);
+    let body = (0..200).map(|j| format!("line {j}")).collect::<Vec<_>>().join("\n");
+    panel.tool_start(start("fresh", BASH_TOOL_NAME));
+    panel.tool_done(ToolDoneEvent {
+        call: None,
+        id: "fresh".into(),
+        tool: BASH_TOOL_NAME.into(),
+        output: Arc::new(ToolOutput::Plain(body.into())),
+        is_error: false,
+        annotation: None,
+        written_path: None,
+        backgrounded: false,
+    });
+    render(&mut panel, 80, 24);
+
+    assert!(panel.toggle_expansion("fresh"), "tool should be expandable");
+    assert!(
+        panel.expanded_tools.contains_key("fresh"),
+        "the expansion that crossed the cap must keep its own entry"
+    );
+    assert_eq!(panel.expanded_tools.len(), TOOL_STATE_CAP);
+}
+
 /// Toggling many distinct truncated finished tools must not let
 /// `expanded_tools` grow without bound.
 #[test]
