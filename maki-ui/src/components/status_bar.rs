@@ -529,9 +529,15 @@ impl SharedBranchWatcher {
     }
 
     /// Returns the receiving end of a channel the shared watcher fans out to.
+    /// Prunes dead senders first, so closed bars do not accumulate between
+    /// HEAD events (the fan-out prune only runs on an event).
     fn add_subscriber(&self) -> Receiver<()> {
         let (tx, rx) = sync_channel(1);
-        self.subscribers.lock().unwrap().push(tx);
+        let mut subs = self.subscribers.lock().unwrap();
+        subs.retain(|s: &SyncSender<()>| {
+            !matches!(s.try_send(()), Err(TrySendError::Disconnected(_)))
+        });
+        subs.push(tx);
         rx
     }
 }
@@ -936,6 +942,31 @@ mod tests {
             1,
             "a full channel is kept"
         );
+    }
+
+    /// Regression (48h audit): dead senders were pruned only on a HEAD event,
+    /// so tabs closed between events leaked a sender each. Subscribing must
+    /// prune them even with no event in between.
+    #[test]
+    fn subscribing_prunes_dead_senders_without_an_event() {
+        let (repo, head) = tmp_with_head(Some("ref: refs/heads/main\n"));
+        let head = Path::new(&head).to_path_buf();
+        let first = StatusBar::for_cwd(FLASH_TTL, Some(head.clone()));
+        let Some(shared) = first._branch_watcher.clone() else {
+            return;
+        };
+        let baseline = shared.subscribers.lock().unwrap().len();
+        let dead_rx = shared.add_subscriber();
+        assert_eq!(shared.subscribers.lock().unwrap().len(), baseline + 1);
+        drop(dead_rx);
+        // No HEAD event fires; the next subscriber must still prune it.
+        let _live_rx = shared.add_subscriber();
+        assert_eq!(
+            shared.subscribers.lock().unwrap().len(),
+            baseline + 1,
+            "dead sender pruned on subscribe, live one kept"
+        );
+        assert!(repo.path().exists());
     }
 
     /// Sessions each build a bar, and every one of them used to put its own
