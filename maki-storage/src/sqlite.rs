@@ -286,7 +286,8 @@ pub fn get_pool(path: &Path) -> Result<DatabasePool, StorageError> {
 /// handle still holds cannot be evicted: dropping it would let a reopen
 /// create a second connection to the same file (split state), so it stays
 /// registered; when the last handle drops the connection simply dies.
-/// Returns whether an entry was removed.
+/// Returns whether the pool is now unregistered (already gone, or evicted);
+/// `false` only while a live handle still holds it.
 pub fn evict_pool(path: &Path) -> Result<bool, StorageError> {
     let key_path = match path.canonicalize() {
         Ok(p) => p,
@@ -308,9 +309,13 @@ pub fn evict_pool(path: &Path) -> Result<bool, StorageError> {
     let mut reg = registry()
         .lock()
         .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?;
-    let evictable = reg
-        .get(&key)
-        .is_some_and(|entry| entry.pool.strong_count() <= 1);
+    // Already gone (idle/LRU eviction removed it first): ready for a reopen,
+    // so it reports success too — the entry is evictable/absent either way.
+    let gone = !reg.contains_key(&key);
+    let evictable = gone
+        || reg
+            .get(&key)
+            .is_some_and(|entry| entry.pool.strong_count() <= 1);
     if evictable {
         reg.remove(&key);
     }
@@ -367,6 +372,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serial_test::serial;
     use tempfile::TempDir;
 
     #[test]
@@ -404,7 +410,11 @@ mod tests {
         assert!(std::ptr::eq(&*pool1.inner, &*pool2.inner));
     }
 
+    // #[serial]: cwd is process-global, and a threaded `cargo test` in this
+    // binary would otherwise race the chdir with every other test's relative
+    // paths (the same reason paths/login_picker serialise env mutation).
     #[test]
+    #[serial]
     fn pool_key_canonicalizes_not_yet_created_databases() {
         // The pool key must not depend on whether the file existed at
         // first open: a relative spelling of a not-yet-created database

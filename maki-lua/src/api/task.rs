@@ -205,6 +205,14 @@ fn asker(ctx: &LuaCtx, method: &str) -> Result<Option<MakiId>, String> {
     Ok(agent.mailbox.as_ref().map(SessionMailbox::session_id))
 }
 
+/// Seconds → `Duration`, clamping huge/infinite values instead of panicking:
+/// `from_secs_f64` rejects anything whose `as_secs` (rounded) exceeds
+/// `u64::MAX`, and `Duration::MAX.as_secs_f64()` itself rounds up to 2^64, so
+/// a model-supplied `timeout` at that boundary must land on `MAX`, not panic.
+fn timeout_duration(secs: f64) -> Duration {
+    Duration::try_from_secs_f64(secs.max(0.0)).unwrap_or(Duration::MAX)
+}
+
 /// Waits for a background call the calling agent moved to finish, as if it
 /// had never moved: this call blocks until the moved call's final reply
 /// exists and returns it, and the run gets no notice of the end. This is
@@ -244,16 +252,7 @@ async fn wait(
         .and_then(|opts| opts.opt::<f64>(TIMEOUT_KEY).ok().flatten());
     let asker = try_pair!(asker(&ctx, "maki.task.wait"));
     drop(ctx);
-    // Saturating: the timeout is model-controlled, so huge or infinite
-    // values must clamp, never panic in from_secs_f64 or Instant + wait.
-    let wait = timeout.map_or(WAIT_INDEFINITE, |secs| {
-        let secs = secs.max(0.0);
-        if secs.is_finite() && secs <= Duration::MAX.as_secs_f64() {
-            Duration::from_secs_f64(secs)
-        } else {
-            Duration::MAX
-        }
-    });
+    let wait = timeout.map_or(WAIT_INDEFINITE, timeout_duration);
     let outcome = try_pair!(
         BackgroundTasks::of(&lua)
             .wait_by_model(asker, &id, wait)
@@ -809,6 +808,20 @@ mod tests {
 
     fn ids<'a>(pending: &[Pending<'a>]) -> Vec<&'a str> {
         pending.iter().map(|call| call.id).collect()
+    }
+
+    /// Regression: `Duration::MAX.as_secs_f64()` rounds up to 2^64, past
+    /// `Duration::MAX`, so the old `<= MAX.as_secs_f64()` guard still called
+    /// `from_secs_f64` on a panicking value. Model-supplied huge/infinite
+    /// timeouts clamp to `MAX`; negative/NaN clamp to zero.
+    #[test]
+    fn wait_timeout_clamps_huge_and_infinite_values_instead_of_panicking() {
+        assert_eq!(timeout_duration(Duration::MAX.as_secs_f64()), Duration::MAX);
+        assert_eq!(timeout_duration(f64::INFINITY), Duration::MAX);
+        assert_eq!(timeout_duration(1.9e19), Duration::MAX);
+        assert_eq!(timeout_duration(-5.0), Duration::ZERO);
+        assert_eq!(timeout_duration(f64::NAN), Duration::ZERO);
+        assert_eq!(timeout_duration(1.5), Duration::from_secs_f64(1.5));
     }
 
     #[test]

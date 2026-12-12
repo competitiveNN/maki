@@ -155,14 +155,15 @@ fn nucleo_of(nucleo: &mut Option<Nucleo<String>>) -> &mut Nucleo<String> {
     nucleo.get_or_insert_with(|| Nucleo::new(FILE_MATCH_CONFIG, Arc::new(|| {}), Some(2), 1))
 }
 
-/// Cancels any in-flight match and waits (bounded) for the worker to settle,
-/// so dropping the `Nucleo` cannot trip its panicking `Drop`.
+/// Cancels any in-flight match and waits (bounded, past nucleo's 1s internal
+/// drop timeout) for the worker to settle, so dropping the `Nucleo` cannot
+/// trip its panicking `Drop`.
 fn drain_nucleo(nucleo: &mut Option<Nucleo<String>>) {
     let Some(nucleo) = nucleo.as_mut() else {
         return;
     };
     nucleo.restart(true);
-    for _ in 0..100 {
+    for _ in 0..150 {
         if !nucleo.tick(10).running {
             return;
         }

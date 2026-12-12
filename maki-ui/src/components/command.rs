@@ -455,11 +455,12 @@ impl CommandPalette {
 
     /// Cancels an in-flight match and drops nucleo, so its per-core worker
     /// pools die. Drain first: nucleo's `Drop` panics when a worker is still
-    /// busy past its internal timeout, which a keystroke can land over.
+    /// busy past its 1s internal timeout, which a keystroke can land over —
+    /// so wait past that budget before dropping.
     fn drop_nucleo(&mut self) {
         if let Some(nucleo) = self.nucleo.as_mut() {
             nucleo.restart(true);
-            for _ in 0..100 {
+            for _ in 0..150 {
                 if !nucleo.tick(TICK_TIMEOUT_MS).running {
                     break;
                 }
