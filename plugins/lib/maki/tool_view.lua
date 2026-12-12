@@ -298,19 +298,35 @@ function ToolView.flush(self: ToolView)
       lines[#lines + 1] = { { self.all_skipped .. " lines omitted", "dim" } }
     end
   elseif self.max > 0 then
-    -- Collapsed notice: lines hidden from the RING (skipped) plus lines
-    -- dropped from the expandable buffer (all_skipped). Counting only
-    -- skipped rendered no notice for an uncapped (max_lines=inf) view whose
-    -- lines were dropped by the finish-time shrink -- the collapsed rows
-    -- then claimed to show everything the call printed.
-    local hidden = self.skipped
-    if self.all_skipped > 0 then
-      hidden = hidden + self.all_skipped
+    -- Collapsed notice: total lines not shown = lines dropped from the
+    -- expandable buffer plus retained lines outside the visible ring. Before
+    -- shrink this equals `skipped`; after shrink `skipped` was reset when the
+    -- ring was rebuilt, so derive it from the retained counts instead.
+    -- (#all_lines - ring_count) can be negative when the ring still holds
+    -- lines the expand buffer already dropped (max_expand_lines < max).
+    local hidden_from_ring = #self.all_lines - self.ring_count
+    if hidden_from_ring < 0 then
+      hidden_from_ring = 0
     end
-    local notice: Line? = if hidden >= 2
-      then { { "... (" .. hidden .. " lines) (click to expand)", "dim" } }
-      elseif hidden == 1 then self.all_lines[if self.keep == "tail" then 1 else self.ring_count + 1]
-      else nil
+    local hidden = self.all_skipped + hidden_from_ring
+    local notice: Line?
+    if hidden >= 2 then
+      notice = { { "... (" .. hidden .. " lines) (click to expand)", "dim" } }
+    elseif hidden == 1 then
+      -- Inline only when the single hidden line is still in the retained
+      -- buffer (dropped from the ring window, not from the expand buffer).
+      if hidden_from_ring == 1 then
+        local hidden_idx = self.ring_count + 1
+        if self.keep == "tail" then
+          hidden_idx = 1
+        end
+        notice = self.all_lines[hidden_idx]
+      else
+        notice = { { "... (1 line) (click to expand)", "dim" } }
+      end
+    else
+      notice = nil
+    end
 
     if self.keep == "tail" and notice then
       lines[#lines + 1] = truncate_line(notice, self.max_line_bytes)

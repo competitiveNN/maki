@@ -967,8 +967,15 @@ maki.api.register_tool({
     -- Esc or deadline: hand back the lines streamed so far, so the model
     -- keeps what the user just watched instead of a bare error.
     maki.async.on_cancel(function(reason)
-      if finished then
+      if finishing or finished then
         return
+      end
+      finishing = true
+      -- The log's owner is this call: drop the path from the sweep's live set
+      -- so a cancelled call's log stays reclaimable. Do not drain here:
+      -- on_cancel must not yield, and drain() acquires the log gate.
+      if log then
+        bash_log.release(log)
       end
       finished = true
       local cut = partial.cut(view, final_output(), reason, timeout_secs, started_at)

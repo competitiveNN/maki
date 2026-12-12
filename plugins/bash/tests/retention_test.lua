@@ -159,5 +159,17 @@ check("live log is never swept", not live_removed["call001.log"])
 check("live log rotation is never swept", not live_removed["call001.log.1"])
 bash_log.active_paths["/bash/call001.log"] = nil
 
+-- cancelled finish must also release the live-path guard and drain (init.lua logic).
+do
+  local init2 = slurp("plugins/bash/init.lua")
+  -- simulate the cancel hook body we rely on: drain + release when log present.
+  local has_release = init2:find("bash_log.release(log)", 1, true) ~= nil
+  check("cancel hook releases active log path", has_release)
+  local cancel_block = init2:match("maki%.async%.on_cancel%(%s*function%([^)]+%)(.-)end%)")
+  check("cancel hook releases", cancel_block and cancel_block:find("release", 1, true) ~= nil)
+  check("cancel hook does not yield on drain", not (cancel_block and cancel_block:find("log:drain()", 1, true)))
+  check("cancel hook guards finishing", cancel_block and cancel_block:find("finishing", 1, true) ~= nil)
+end
+
 io.write(fails == 0 and "\nALL PASS\n" or ("\n" .. fails .. " FAILED\n"))
 os.exit(fails == 0 and 0 or 1)

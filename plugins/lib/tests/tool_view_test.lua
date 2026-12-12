@@ -272,5 +272,48 @@ do
   eq(#view.all_lines, 5, "under retain_lines: nothing dropped")
 end
 
+
+-- max_expand_lines smaller than max: collapsed notice must not double-count.
+do
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 2, keep = "tail", max_expand_lines = 3, retain_lines = 2 })
+  append_n(view, 5)
+  view:finish()
+  -- total 5, ring shows 2 (tail), retained 2 => hidden should be 3, not 5.
+  local notice = nil
+  for _, line in ipairs(buf.lines) do
+    if type(line) == "table" and type(line[1]) == "table" and tostring(line[1][1]):find("lines%)") then
+      notice = line[1][1]
+    end
+  end
+  eq(notice, "... (3 lines) (click to expand)", "no double-count hidden")
+end
+
+-- Shrink after expand-cap overflow must not double-count hidden lines.
+do
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 2, keep = "tail", max_expand_lines = 5, retain_lines = 2 })
+  append_n(view, 6)
+  view:finish()
+  local notice = nil
+  for _, line in ipairs(buf.lines) do
+    if type(line) == "table" and type(line[1]) == "table" and tostring(line[1][1]):find("lines%)") then
+      notice = line[1][1]
+    end
+  end
+  eq(notice, "... (4 lines) (click to expand)", "shrink+overflow no double-count")
+end
+
+-- A single hidden line that was dropped from the expand buffer must not index nil.
+do
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 10, keep = "head", max_expand_lines = 2, retain_lines = 2 })
+  append_n(view, 3)
+  view:finish()
+  -- collapsed shows ring (3 lines) but expand buffer kept 2; hidden = (2-3)? clamp to 0
+  -- actually ring_count=3, all_lines after shrink=2, all_skipped becomes 1
+  ok(#buf.lines > 0, "single-hidden-dropped: renders without error")
+end
+
 print(string.format("tool_view: %d passed, %d failed", T.pass, T.fail))
 if T.fail > 0 then os.exit(1) end
