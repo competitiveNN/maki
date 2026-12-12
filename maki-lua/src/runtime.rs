@@ -31,6 +31,7 @@ use maki_agent::{
     SnapshotLine, SnapshotSpan, SpanStyle, TaskHome, UiWaker, receipt_tag,
 };
 use mlua::chunk::{Chunk, ChunkMode, Compiler};
+use mlua::state::{GcIncParams, GcMode};
 use mlua::{Function, Lua, MaybeSend, MultiValue, RegistryKey, Table, Value as LuaValue, ffi};
 use serde_json::Value;
 use strum::{EnumString, IntoStaticStr};
@@ -205,6 +206,18 @@ const QUEUE_RX_TAKEN: &str = "a queue's receiver is taken once, by the dispatche
 /// Without a cap, a runaway plugin OOM-kills the whole process.
 /// With one, it hits a catchable Lua error instead.
 pub(crate) const LUA_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
+/// Luau GC goal: live-heap percentage before a new cycle starts.
+/// Default is 200 (heap may grow to 2x live). 150 keeps dead heap to
+/// ~50% over live instead of ~100%, so RSS tracks live use more closely.
+/// Step multiplier 300 stays inside Luau's recommended range for goal 150
+/// ([200,300]) so the collector keeps up with allocation bursts.
+const LUA_GC_GOAL_PERCENT: i32 = 150;
+const LUA_GC_STEP_MULTIPLIER: i32 = 300;
+/// Hard cap on idle dead heap above the live floor between forced full
+/// collects. The old quarter-of-512MB rule left ~125MB idle when live use
+/// was small; 16MB bounds retained garbage without rescanning a big
+/// all-live heap on every op.
+const GC_PRESSURE_HEADROOM: usize = 16 * 1024 * 1024;
 /// Moved calls a chat may have running at once, whatever moved them.
 pub(crate) const MAX_BACKGROUND_TASKS: usize = 16;
 /// How long a Ctrl+B or a background deadline waits for a call's
@@ -2972,10 +2985,10 @@ pub(crate) fn enqueue_spawned_task(
 /// the heap to double before the next cycle. After a big read or a plugin that
 /// ran out of memory, that point lies past the memory limit. The garbage then
 /// stays forever and every plugin fails to allocate, even for `echo hi`.
-/// We run a full collect once the heap gets a quarter of the way from what
-/// the last collect kept to the limit. That always lands before the wall,
-/// caps how much dead heap can sit idle, and a big heap that is all live
-/// data is not rescanned on every op.
+/// We run a full collect once the heap grows a modest fixed headroom above
+/// what the last collect kept (capped by remaining limit). That always lands
+/// before the wall, caps how much dead heap can sit idle, and a big heap
+/// that is all live data is not rescanned on every op.
 struct GcPacer {
     lua: Lua,
     limit: usize,
@@ -3021,11 +3034,13 @@ impl GcPacer {
     }
 }
 
-/// Heap size above which the pacer collects: the live floor plus a quarter
-/// of the remaining headroom. Tighter than half to cap idle retained
-/// garbage, loose enough that a big all-live heap is not rescanned per op.
+/// Heap size above which the pacer collects: live floor plus a fixed
+/// headroom, capped by a quarter of remaining limit. This bounds idle dead
+/// garbage to ~16MB in the common small-live case while preserving the
+/// "big all-live heap is not rescanned per op" property.
 fn pressure_mark(live: usize, limit: usize) -> usize {
-    live + limit.saturating_sub(live) / 4
+    let room = limit.saturating_sub(live);
+    live + room.min(GC_PRESSURE_HEADROOM).min(room / 4)
 }
 
 /// Caps concurrent coroutines to avoid blowing the Lua stack.
@@ -3905,6 +3920,14 @@ impl LuaRuntime {
                 plugin: "<init>".to_owned(),
                 source: e,
             })?;
+        // Luau default goal 200 lets dead heap reach ~2x live before a cycle.
+        // goal 150 + stepmul 300 (valid range for 150 is [200,300]) reclaims
+        // sooner and steps faster, so resident memory tracks live use more.
+        let _ = lua.gc_set_mode(GcMode::Incremental(
+            GcIncParams::default()
+                .goal(LUA_GC_GOAL_PERCENT)
+                .step_multiplier(LUA_GC_STEP_MULTIPLIER),
+        ));
         let pending: PendingTools = Arc::new(Mutex::new(Vec::new()));
 
         let watchdog = Watchdog::spawn(&lua, Arc::clone(&shutdown));
@@ -6972,6 +6995,14 @@ mod tests {
     const PACER_HEADROOM: usize = 4 * MIB;
     const PACER_LIVE: usize = 3 * MIB;
     const PACER_GARBAGE: usize = MIB;
+
+    #[test_case(0, 512 * 1024 * 1024, 16 * 1024 * 1024 ; "empty_heap_caps_at_fixed_headroom")]
+    #[test_case(100 * 1024 * 1024, 512 * 1024 * 1024, 116 * 1024 * 1024 ; "small_live_heap_uses_fixed_headroom")]
+    #[test_case(500 * 1024 * 1024, 512 * 1024 * 1024, 503 * 1024 * 1024 ; "near_limit_keeps_quarter_room_cap")]
+    #[test_case(600 * 1024 * 1024, 512 * 1024 * 1024, 600 * 1024 * 1024 ; "over_limit_does_not_grow_mark")]
+    fn pressure_mark_bounds_idle_garbage(live: usize, limit: usize, expected: usize) {
+        assert_eq!(pressure_mark(live, limit), expected);
+    }
 
     #[test]
     fn gc_pacer_rescans_a_big_live_heap_only_once_it_grows() {
