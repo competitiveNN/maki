@@ -325,9 +325,16 @@ impl FilePickerModal {
 
         // A walk slow enough to cross the debounce is already on screen when it
         // answers, so the close cannot sit behind the visibility gate below.
-        if !has_files && let Some(msg) = s.walk.nothing_found_msg() {
+        let gave_up = (!has_files)
+            .then(|| s.walk.nothing_found_msg().map(|msg| msg.to_owned()))
+            .flatten();
+        if let Some(msg) = gave_up {
+            // Without a session the picker is inert, so this is the last
+            // chance `close` would get to reclaim nucleo's worker pools.
+            drain_nucleo(&mut self.nucleo);
+            self.nucleo = None;
             self.session = None;
-            return (Dirty::YES, Some(msg.into()));
+            return (Dirty::YES, Some(msg));
         }
 
         if !s.visible && (has_files || s.started_at.elapsed().as_millis() >= PENDING_DEBOUNCE_MS) {
@@ -948,6 +955,23 @@ mod tests {
         assert_eq!(dirty, Dirty::YES, "{OWED}");
         assert_eq!(picker.tick(), (Dirty::NO, None), "{QUIET}");
         flash.unwrap()
+    }
+
+    /// The picker is inert without a session, so the `close` that used to
+    /// reclaim nucleo's worker pools after a give-up may never arrive: the
+    /// self-close has to take them down itself.
+    #[test_case(true  ; "nothing_to_pick")]
+    #[test_case(false ; "root_could_not_be_listed")]
+    fn self_close_takes_nucleos_pools_with_it(readable: bool) {
+        let (mut picker, index) = readable_picker(readable);
+        index.publish(Vec::new(), true);
+        picker.tick();
+        assert!(picker.session.is_none());
+
+        assert!(
+            picker.nucleo.is_none(),
+            "the self-close kept nucleo's pools alive"
+        );
     }
 
     /// Depth 0 is the root itself, which strips to an empty name: a bare
