@@ -107,6 +107,11 @@ pub enum ParamSchema {
     },
     Object {
         properties: &'static [Property],
+        /// Keep keys the schema does not declare (`additionalProperties:
+        /// true`) instead of dropping them. A schema that spells out
+        /// properties but forgets the flag stays strict, so nothing that
+        /// loads today changes behavior.
+        extra: bool,
         description: &'static str,
     },
     /// `{"type": "object"}` with no `properties`: any object, keys kept as
@@ -154,6 +159,7 @@ pub fn to_json_schema(s: &ParamSchema) -> Value {
         }
         ParamSchema::Object {
             properties,
+            extra,
             description,
         } => {
             let props: serde_json::Map<String, Value> = properties
@@ -167,7 +173,7 @@ pub fn to_json_schema(s: &ParamSchema) -> Value {
             let mut v = json!({
                 "type": "object",
                 "properties": props,
-                "additionalProperties": false,
+                "additionalProperties": *extra,
             });
             if !required.is_empty() {
                 v["required"] = json!(required);
@@ -371,8 +377,13 @@ fn parse_object_schema(v: &Value, description: &'static str) -> Result<ParamSche
             .collect::<Result<Vec<_>, _>>()?
             .into_boxed_slice(),
     );
+    let extra = v
+        .get("additionalProperties")
+        .and_then(|a| a.as_bool())
+        .unwrap_or(false);
     Ok(ParamSchema::Object {
         properties,
+        extra,
         description,
     })
 }
@@ -600,7 +611,11 @@ fn walk(schema: &ParamSchema, value: Value, path: &mut JsonPath) -> Result<Value
             ..
         } => validate_enum(variants, aliases, hint, value, path),
         ParamSchema::Array { items, .. } => validate_array(items, value, path),
-        ParamSchema::Object { properties, .. } => validate_object(properties, value, path),
+        ParamSchema::Object {
+            properties,
+            extra,
+            ..
+        } => validate_object(properties, *extra, value, path),
         ParamSchema::OpenObject { .. } => coerce_container(value, ParamKind::Object, path),
     }
 }
@@ -703,6 +718,7 @@ fn schema_type_name(schema: &ParamSchema) -> &'static str {
 
 fn validate_object(
     properties: &'static [Property],
+    extra: bool,
     value: Value,
     path: &mut JsonPath,
 ) -> Result<Value, ToolInputError> {
@@ -751,8 +767,16 @@ fn validate_object(
             None => {}
         }
     }
-    for (extra_key, _) in map {
-        warn!(path = %path, key = %extra_key, "dropped unknown tool parameter");
+    if extra {
+        // `additionalProperties: true`: the declared keys are still validated,
+        // but the rest pass through instead of being dropped -- a schema
+        // that accepts a flat shape next to its nested one cannot lose the
+        // flat keys before its own handler runs.
+        out.extend(map);
+    } else {
+        for (extra_key, _) in map {
+            warn!(path = %path, key = %extra_key, "dropped unknown tool parameter");
+        }
     }
     Ok(Value::Object(out))
 }
@@ -1114,6 +1138,7 @@ mod tests {
             ("new_string", &STR_PRIM, true, &[], ""),
             ("replace_all", &BOOL_PRIM, false, &[], ""),
         ],
+        extra: false,
         description: "",
     };
 
@@ -1128,6 +1153,7 @@ mod tests {
             ("path", &STR_PRIM, true, &[], ""),
             ("edits", &EDITS_ARRAY, true, &[], ""),
         ],
+        extra: false,
         description: "",
     };
 
@@ -1148,6 +1174,7 @@ mod tests {
     fn to_json_schema_omits_required_when_empty() {
         const ALL_OPTIONAL: ParamSchema = ParamSchema::Object {
             properties: &[("hint", &STR_PRIM, false, &[], "")],
+            extra: false,
             description: "",
         };
         let v = to_json_schema(&ALL_OPTIONAL);
@@ -1425,6 +1452,7 @@ mod tests {
                 ("name", &STR_PRIM, true, &[], ""),
                 ("hint", &STR_PRIM, false, &[], ""),
             ],
+            extra: false,
             description: "",
         };
         let out = validate(&SCHEMA, json!({"name": "x", "hint": null})).unwrap();
@@ -1446,10 +1474,77 @@ mod tests {
     fn extra_keys_dropped() {
         const SCHEMA: ParamSchema = ParamSchema::Object {
             properties: &[("name", &STR_PRIM, true, &[], "")],
+            extra: false,
             description: "",
         };
         let out = validate(&SCHEMA, json!({"name": "x", "extra": 42})).unwrap();
         assert!(out.get("extra").is_none());
+    }
+
+    /// A schema that opts in with `additionalProperties: true` keeps the keys
+    /// it does not declare: a tool whose parameters arrive both nested and
+    /// flat must not lose the flat ones before its own handler runs.
+    #[test]
+    fn extra_keys_kept_when_object_is_open() {
+        const SCHEMA: ParamSchema = ParamSchema::Object {
+            properties: &[("name", &STR_PRIM, true, &[], "")],
+            extra: true,
+            description: "",
+        };
+        let out = validate(&SCHEMA, json!({"name": "x", "extra": 42, "more": [1]})).unwrap();
+        assert_eq!(out, json!({"name": "x", "extra": 42, "more": [1]}));
+    }
+
+    #[test]
+    fn try_from_json_reads_additional_properties() {
+        let open = try_from_json(&json!({
+            "type": "object",
+            "additionalProperties": true,
+            "properties": { "name": { "type": "string" } },
+        }))
+        .expect("open object schema must parse");
+        assert!(matches!(open, ParamSchema::Object { extra: true, .. }));
+
+        let strict = try_from_json(&json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "name": { "type": "string" } },
+        }))
+        .expect("strict object schema must parse");
+        assert!(matches!(strict, ParamSchema::Object { extra: false, .. }));
+
+        // Absent by default, and dropping stays the answer there.
+        let implied = try_from_json(&json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" } },
+        }))
+        .expect("flagless object schema must parse");
+        assert!(matches!(implied, ParamSchema::Object { extra: false, .. }));
+    }
+
+    /// What the model is told must agree with what the validator does: an
+    /// open object advertises `additionalProperties: true`, a strict one
+    /// `false`, so a round trip through the JSON schema preserves the flag.
+    #[test]
+    fn to_json_schema_mirrors_the_extra_flag() {
+        let open = to_json_schema(&ParamSchema::Object {
+            properties: &[("name", &STR_PRIM, true, &[], "")],
+            extra: true,
+            description: "",
+        });
+        assert_eq!(open["additionalProperties"], json!(true));
+
+        let strict = to_json_schema(&ParamSchema::Object {
+            properties: &[("name", &STR_PRIM, true, &[], "")],
+            extra: false,
+            description: "",
+        });
+        assert_eq!(strict["additionalProperties"], json!(false));
+
+        let recovered = try_from_json(&open).expect("round trip must parse");
+        assert!(matches!(recovered, ParamSchema::Object { extra: true, .. }));
+        let recovered = try_from_json(&strict).expect("round trip must parse");
+        assert!(matches!(recovered, ParamSchema::Object { extra: false, .. }));
     }
 
     #[test_case(ParamKind::String,  json!("hello"), json!(42)    ; "string_accepts_string_rejects_int")]
@@ -1477,6 +1572,7 @@ mod tests {
                 ("name", &STR_PRIM, true, &[], ""),
                 ("count", &INT_PRIM, false, &[], ""),
             ],
+            extra: false,
             description: "",
         };
         let json_schema = to_json_schema(&SCHEMA);
@@ -1662,6 +1758,7 @@ mod tests {
             ("path", &STR_PRIM, true, &["file_path"], ""),
             ("content", &STR_PRIM, true, &[], ""),
         ],
+        extra: false,
         description: "",
     };
 
