@@ -74,6 +74,12 @@ pylint:
     ruff check scripts/
     ty check scripts/
 
+# Stock-Lua specs for fork-added modules that the Luau PluginHost loader can't
+# run as-is (luajit-only harness, CWD-sensitive relative slurp).
+test-lua:
+    lua plugins/lib/tests/tool_view_test.lua
+    lua plugins/bash/tests/retention_test.lua
+
 gen-docs:
     cargo run -p maki-docgen
 

@@ -78,6 +78,7 @@ return {
   ["maki.task.remove"] = true,
   ["maki.task.send"] = true,
   ["maki.task.stop"] = true,
+  ["maki.task.wait"] = true,
   ["maki.text.html_to_markdown"] = true,
   ["maki.text.html_to_text"] = true,
   ["maki.treesitter.get_parser"] = true,

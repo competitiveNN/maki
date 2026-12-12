@@ -298,7 +298,15 @@ function ToolView.flush(self: ToolView)
       lines[#lines + 1] = { { self.all_skipped .. " lines omitted", "dim" } }
     end
   elseif self.max > 0 then
+    -- Collapsed notice: lines hidden from the RING (skipped) plus lines
+    -- dropped from the expandable buffer (all_skipped). Counting only
+    -- skipped rendered no notice for an uncapped (max_lines=inf) view whose
+    -- lines were dropped by the finish-time shrink -- the collapsed rows
+    -- then claimed to show everything the call printed.
     local hidden = self.skipped
+    if self.all_skipped > 0 then
+      hidden = hidden + self.all_skipped
+    end
     local notice: Line? = if hidden >= 2
       then { { "... (" .. hidden .. " lines) (click to expand)", "dim" } }
       elseif hidden == 1 then self.all_lines[if self.keep == "tail" then 1 else self.ring_count + 1]
@@ -373,7 +381,14 @@ end
 -- Call once after the last append so the collapsed notice renders.
 function ToolView.finish(self: ToolView)
   self:shrink()
-  if (self.keep == "head" or self.max == 0) and self.skipped > 0 then
+  -- Collapsed notice condition: the ring lost lines (skipped) OR the
+  -- expandable buffer lost lines (all_skipped). Checking only `skipped`
+  -- missed the shrink with max_lines=inf: the ring capped at nothing, so
+  -- skipped stayed 0 while all_skipped grew, and the collapsed rows kept
+  -- their stale pre-shrink render with no "(N lines omitted)" notice --
+  -- exactly what plugins/edit's no-truncation invariant forbids.
+  if (self.keep == "head" or self.max == 0)
+    and (self.skipped > 0 or self.all_skipped > 0) then
     self:flush()
   end
 end

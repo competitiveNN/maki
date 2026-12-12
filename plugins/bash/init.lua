@@ -261,11 +261,24 @@ local function sweep_log_dir(dir, keep_path)
   end
   local keep_name = maki.fs.basename(keep_path)
   local protected = { [keep_name] = true, [keep_name .. ".1"] = true }
+  -- A live log in any session's dir of this process is untouchable, even
+  -- when old: retention counts files newest-first, and a long-running
+  -- background command's log may be the oldest of the 65+. Files in OTHER
+  -- sessions' dirs are swept by their own opens. Protected by full path
+  -- plus basename for the rotated sibling.
+  local function is_active(full)
+    if bash_log.active_paths[full] then return true end
+    return bash_log.active_paths[full:sub(-2) == ".1" and full:sub(1, -3) or full] ~= nil
+  end
   local files = {}
   for _, entry in ipairs(entries) do
     local name = entry[1]
     if not protected[name] and (name:find("%.log$") or name:find("%.log%.1$")) then
-      local meta, meta_err = maki.fs.metadata(maki.fs.joinpath(dir, name))
+      local full = maki.fs.joinpath(dir, name)
+      if is_active(full) then
+        -- skip: still being written by a live call in this process
+      else
+      local meta, meta_err = maki.fs.metadata(full)
       if meta then
         -- A symlink to a regular file is still a file; anything else stays.
         if meta.is_file then
@@ -275,6 +288,7 @@ local function sweep_log_dir(dir, keep_path)
         return meta_err
       end
       -- no meta and no err: gone between the listing and the stat
+      end
     end
   end
   local rm_err
@@ -879,6 +893,7 @@ maki.api.register_tool({
       finishing = true
       if log then
         pcall(log.drain, log)
+        bash_log.release(log)
       end
       if finished then
         return

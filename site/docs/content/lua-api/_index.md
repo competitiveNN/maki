@@ -6358,6 +6358,51 @@ local stopped, err = maki.task.stop(ctx, input.id)
 
 ---
 
+### `maki.task.wait()` {#maki-task-wait}
+
+```lua
+maki.task.wait({ctx}, {id}, {opts?})
+```
+
+Waits for a background call the calling agent moved to finish, as if it
+had never moved: this call blocks until the moved call's final reply
+exists and returns it, and the run gets no notice of the end. This is
+how a model that moved a call with `ctx:background()` (a batch, say)
+puts itself back into wait mode once it has nothing else to do. With
+`timeout` (seconds) the wait gives up after that long, the call keeps
+running, and its result still arrives as a message.
+
+Only a moved call can be waited for: a subagent nested in one, like a
+`task` in a `batch`, has no final reply of its own, and its result
+arrives with the call's. A call another agent moved, a stopped or
+finished call, or an unknown id returns an error that lists the agent's
+running tasks.
+
+**Parameters:**
+
+- `{ctx}` (`LuaCtx`) The tool handler's ctx.
+- `{id}` (`string`) Task id, from its receipt.
+- `{opts?}` (`table?`) Optional fields:
+  - `timeout` (`number?`) seconds to wait before giving up. Default: none,
+
+  the call's own deadline decides.
+
+
+**Returns:** (`table|nil`, `string|nil`) `{kind = "finished", name, output}` with
+  the call's final reply, `{kind = "still_running", name}` when the
+  timeout hit, or nil and an error.
+
+**Example:**
+
+```lua
+local waited, err = maki.task.wait(ctx, input.id)
+if waited and waited.kind == "finished" then
+  return waited.output
+end
+```
+
+---
+
 ### `maki.task.send()` {#maki-task-send}
 
 ```lua
@@ -10153,14 +10198,20 @@ function ToolView.line_nr_fmt(max_line_nr: number): string
 
 -- opts: max_lines (default 80) shown while collapsed, keep "head"|"tail"
 -- (default "tail"), max_expand_lines (default 2000) kept for expansion,
--- max_line_bytes (optional) per-line byte cap. Lines are stored already cut,
--- so a run of huge lines costs no more than short ones while kept for expansion.
+-- retain_lines (default 200) kept after finish, max_line_bytes (optional)
+-- per-line byte cap. Lines are stored already cut, so a run of huge lines
+-- costs no more than short ones while kept for expansion.
 -- With max_lines 0 only the set_header lines show until a click expands the
 -- view. The UI puts the line count in the tool header, so the row still says
 -- how much is hidden.
 function ToolView.new(buf: Buf, opts: Opts?): ToolView
 function ToolView.set_header(self: ToolView, lines: { Line })
 function ToolView.clear(self: ToolView)
+
+-- Ring bookkeeping shared by append and the finish-time shrink. All_idx is
+-- the line's index in all_lines, nil once the expansion cap drops it.
+-- Returns false when the caller should skip its flush (head keep, collapsed).
+function ToolView.ring_append(self: ToolView, line: Line, all_idx: number?): boolean
 function ToolView.append(self: ToolView, line: Line)
 function ToolView.append_text(self: ToolView, text: string)
 
@@ -10176,6 +10227,12 @@ function ToolView.visible_count(self: ToolView): number
 function ToolView.toggle(self: ToolView)
 function ToolView.flush(self: ToolView)
 function ToolView.update_line(self: ToolView, all_idx: number, line: Line)
+
+-- After a call finishes, keep only retain_lines of all_lines: a finished
+-- call is rarely expanded, and 2000 lines pinned per call add up over a
+-- session. Expansion past the shrink point shows what remains. Rebuilds the
+-- ring from the retained lines so ring_map has no holes.
+function ToolView.shrink(self: ToolView)
 
 -- Call once after the last append so the collapsed notice renders.
 function ToolView.finish(self: ToolView)

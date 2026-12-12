@@ -283,6 +283,21 @@ case("tool_view_finish_flushes_head_skipped", function()
   eq(buf.lines[3][1][1], "... (3 lines) (click to expand)")
 end)
 
+case("tool_view_finish_flushes_when_shrink_dropped_lines_only", function()
+  -- plugins/edit diffs use max_lines = inf with keep = "head": the ring
+  -- never caps, so skipped stays 0 while all_skipped grows. finish must
+  -- still flush the collapsed notice, else the collapsed rows render their
+  -- stale pre-shrink state with no omitted count.
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = math.huge, keep = "head", retain_lines = 3 })
+  for i = 1, 10 do
+    view:append("line" .. i)
+  end
+  view:finish()
+  local tail = buf.lines[#buf.lines]
+  eq(tail[1][1], "... (7 lines) (click to expand)", "the collapsed notice accounts for the shrink")
+end)
+
 case("tool_view_no_truncation_within_limit", function()
   local buf = mock_buf()
   local view = ToolView.new(buf, { max_lines = 10, keep = "tail" })

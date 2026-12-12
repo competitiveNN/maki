@@ -7,7 +7,7 @@ group = "Reference"
 
 # Tools
 
-Maki ships with 23 built-in tools in this reference (22 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
+Maki ships with 24 built-in tools in this reference (23 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
 
 **Permission** is the [plugin permission](/docs/lua-api/#plugin-permissions) a tool declares. A plugin must hold it to [hook](/docs/hooks/#rules) the tool or to give the tool to a `maki.agent` session. A tool marked none reaches nothing past the conversation. A tool marked undeclared may reach anything, so it costs every permission except `agent` and `input`.
 
@@ -169,9 +169,10 @@ Runs several independent tool calls in parallel within a single batch, reducing 
 
 **Permission:** undeclared
 
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `tool_calls` | array | yes | The tool calls to run in parallel. Each entry names a registered tool and supplies its arguments. |
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `background` | boolean | no | true | Auto-move the batch to the background once a subagent or background child finishes, so finished results arrive while the rest run. Set false to wait for all children in the foreground. |
+| `tool_calls` | array | yes |  | The tool calls to run in parallel. Each entry names a registered tool and supplies its arguments. |
 
 ### `code_execution` {#code_execution}
 
@@ -238,6 +239,17 @@ The call needs both id and message. Set interrupt only when it must act now: it 
 | `id` | string | yes | Task id, the &lt;id&gt; of the '(task &lt;id&gt;)' tag shown when the task moved to the background. A batch's id reaches every subagent in it |
 | `interrupt` | boolean | no | Cut the current step short |
 | `message` | string | yes | What the subagent should know or do |
+
+### `task_wait` {#task_wait}
+
+Wait for a background task by id until it finishes, then return its final result. Use it when you have reviewed what already finished and have nothing else to do but wait for the rest: this call blocks your turn until the task ends, as if it had never moved. Set timeout to give up sooner; the result then still arrives as a message.
+
+**Permission:** undeclared
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `id` | string | yes | Task id from its receipt |
+| `timeout` | number | no | Seconds to wait before giving up and letting the result arrive as a message. Omit to wait until the task finishes. |
 
 ### `todo_write` {#todo_write}
 

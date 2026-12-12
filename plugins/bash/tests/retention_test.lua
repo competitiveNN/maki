@@ -108,7 +108,7 @@ local maki = {
   },
   log = { warn = function(msg) fake.warns[#fake.warns + 1] = msg end },
 }
-local bash_log = { files_to_delete = files_to_delete }
+local bash_log = { files_to_delete = files_to_delete, active_paths = {} }
 local env = { maki = maki, bash_log = bash_log, LOG_RETAIN_FILES = 64, table = table, ipairs = ipairs, tostring = tostring }
 local chunk = "local sweep_failures = 0\n" .. sweep_src .. "\n" .. warn_src .. "\nreturn sweep_log_dir, warn_sweep_failed"
 local sweep_log_dir, warn_sweep_failed = assert(load(chunk, "sweep", "t", env))()
@@ -147,6 +147,17 @@ warn_sweep_failed("a"); for _ = 1, 98 do warn_sweep_failed("x") end
 check("warn on first only", #fake.warns == 1, tostring(#fake.warns))
 warn_sweep_failed("b")
 check("warn on hundredth", #fake.warns == 2, tostring(#fake.warns))
+
+-- a live log (path in active_paths) outside the newest 64 must survive:
+-- deleting it mid-run loses the earlier output of a still-running call.
+bash_log.active_paths["/bash/call001.log"] = true
+fake.removed = {}
+sweep_log_dir("/bash", "/bash/opened.log")
+local live_removed = {}
+for _, n in ipairs(fake.removed) do live_removed[n] = true end
+check("live log is never swept", not live_removed["call001.log"])
+check("live log rotation is never swept", not live_removed["call001.log.1"])
+bash_log.active_paths["/bash/call001.log"] = nil
 
 io.write(fails == 0 and "\nALL PASS\n" or ("\n" .. fails .. " FAILED\n"))
 os.exit(fails == 0 and 0 or 1)

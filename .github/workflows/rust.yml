@@ -141,6 +141,10 @@ jobs:
       - name: Analyzer lints
         if: ${{ !cancelled() }}
         run: just analyze-lua
+      # Stock-Lua specs (fork-only modules the PluginHost loader cannot run).
+      - name: Lua specs (stock lua)
+        if: ${{ !cancelled() }}
+        run: just test-lua
 
   lint:
     name: Lint

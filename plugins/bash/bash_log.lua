@@ -10,8 +10,23 @@ local PENDING_LIMIT_BYTES = 1024 * 1024
 
 local M = {}
 
+-- Paths with a Log still open in this process. The retention sweep must
+-- never unlink a live log: 64+ later logs in the same session could push a
+-- still-running background command's log out of the newest 64, its next
+-- drain would re-create the file empty, and earlier output would vanish.
+-- Registered on M.open, released by M.release after the call's final drain.
+M.active_paths = {}
+
 local Log = {}
 Log.__index = Log
+
+--- Marks a log's path sweepable again. Called by the owner after the
+--- call's final drain; a mid-call drain (background move) must NOT release.
+function M.release(log)
+  if log then
+    M.active_paths[log.path] = nil
+  end
+end
 
 --- Creates the log file (and its directories), emptying any older file there.
 --- Returns the log, or nil plus an error message.
@@ -24,6 +39,7 @@ function M.open(path, max_bytes)
   if not emptied then
     return nil, write_err
   end
+  M.active_paths[path] = true
   return setmetatable({
     path = path,
     max_bytes = max_bytes,
