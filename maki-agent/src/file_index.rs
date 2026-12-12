@@ -1326,7 +1326,10 @@ mod tests {
     }
 
     /// The walk runs on its own thread, so every test that reads results has
-    /// to wait for it before asserting.
+    /// to wait for it before asserting. Re-ask `refresh()` each round, like
+    /// production readers do: with both `MAX_WALKS` permits held by parallel
+    /// tests the first refresh silently never starts a walk, and a bare
+    /// spin would wait out the deadline for a walk nobody scheduled.
     fn wait_for(index: &FileIndex, ready: impl Fn(&Corpus) -> bool) -> Arc<Corpus> {
         let deadline = Instant::now() + Duration::from_secs(WAIT_SECS);
         loop {
@@ -1335,6 +1338,7 @@ mod tests {
                 return corpus;
             }
             assert!(Instant::now() < deadline, "{NEVER_SETTLED}");
+            index.refresh();
             thread::yield_now();
         }
     }
