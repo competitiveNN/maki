@@ -8964,6 +8964,8 @@ fn a_plugin_that_wrote_twice_is_named_once() {
 #[test]
 fn a_submit_needs_the_grants_of_the_writer_too() {
     let mut app = test_app();
+    // A whole shell line written by a plugin (control meaning created) is
+    // still held to the writer.
     write_as(&mut app, SHELL_LINE, named(only(Permission::Input)));
 
     let refused = app.submit_input(current_submit(&app, trusted()), TEST_AREA);
@@ -8972,6 +8974,93 @@ fn a_submit_needs_the_grants_of_the_writer_too() {
         Some(written(WRITER, WRITTEN_SHELL_LINE, &run_refused()))
     );
     assert_eq!(app.input_box.buffer.value(), SHELL_LINE);
+}
+
+/// An @-completion that only fills an argument of an already-typed slash
+/// command must not taint the buffer: the user chose the command, the
+/// completion merely inserted a path. The writer cannot hold /goal's reach,
+/// but the command head is unchanged so Enter resolves it as the user's.
+#[test]
+fn a_completion_arg_edit_does_not_taint_a_slash_command() {
+    let mut app = test_app();
+    // User typed the command.
+    type_keys(&mut app, "/goal start @plu");
+    // Completion plugin accepts: replaces the @mention with a path (arg-only).
+    let before = app.input_box.buffer.value().len();
+    // find "@plu" start
+    let start = app.input_box.buffer.value().find("@plu").unwrap();
+    let edit = InputEdit {
+        caller: named(only(Permission::Input)).owned_by(Arc::from(SECOND_WRITER)),
+        ..planned_edit(&app, start, before, "/home/fra/.config/maki/plugins/")
+    };
+    apply_edit(&mut app, edit).unwrap();
+    assert_eq!(
+        app.input_box.buffer.value(),
+        "/goal start /home/fra/.config/maki/plugins/"
+    );
+    // The completion writer must not block /goal (a command it can't run).
+    // /goal is a lua-registered command not present in this test app, so the
+    // palette will not resolve it as a known command; dispatching Enter will
+    // fall through to send (no palette match). The key assertion: no writer
+    // refusal flash.
+    let _ = press_enter(&mut app);
+    let flash = app.status_bar.flash_text().unwrap_or_default().to_owned();
+    assert!(
+        !flash.contains("wrote part of this"),
+        "completion arg edit tainted a slash command: {flash}"
+    );
+}
+
+/// A plugin that rewrites the command head IS tainting (injection).
+#[test]
+fn a_plugin_rewriting_command_head_still_taints() {
+    let mut app = test_app();
+    type_keys(&mut app, "/usage");
+    // plugin rewrites to /yolo
+    let edit = InputEdit {
+        caller: named(only(Permission::Input)),
+        ..planned_edit(&app, 0, 6, "/yolo")
+    };
+    apply_edit(&mut app, edit).unwrap();
+    let err = press_enter(&mut app).unwrap_err();
+    assert!(err.contains("wrote part of this"), "{err}");
+}
+
+/// A plugin that fills arguments of `/cd` typed by the user — retargeting
+/// where a `cd` would land — joins the writers: the edit changes what the
+/// command does, not just how the path reads. The head was unchanged, so
+/// this is the arg-only exemption's boundary.
+#[test]
+fn a_plugin_redirecting_a_command_arg_still_taints() {
+    let mut app = test_app();
+    type_keys(&mut app, "/cd proj");
+    let start = app.input_box.buffer.value().find("proj").unwrap();
+    let len = app.input_box.buffer.value().len();
+    let edit = InputEdit {
+        caller: named(only(Permission::Input)),
+        ..planned_edit(&app, start, len, "/etc")
+    };
+    apply_edit(&mut app, edit).unwrap();
+    let err = press_enter(&mut app).unwrap_err();
+    assert!(err.contains("wrote part of this"), "{err}");
+}
+
+/// A newline inside a slash command's arguments hides a second line the
+/// user never aimed at: tainted, or Enter sends it unchecked.
+#[test]
+fn a_plugin_newline_in_slash_args_still_taints() {
+    let mut app = test_app();
+    type_keys(&mut app, "/btw @x");
+    let start = app.input_box.buffer.value().find("@x").unwrap();
+    let len = app.input_box.buffer.value().len();
+    let edit = InputEdit {
+        caller: named(only(Permission::Input)),
+        ..planned_edit(&app, start, len, "hi\n!rm -rf x")
+    };
+    apply_edit(&mut app, edit).unwrap();
+    assert!(app.input_box.buffer.value().contains('\n'));
+    let err = press_enter(&mut app).unwrap_err();
+    assert!(err.contains("wrote part of this"), "{err}");
 }
 
 /// What a line may do is weighed at Enter, so a vim mode moves, selects

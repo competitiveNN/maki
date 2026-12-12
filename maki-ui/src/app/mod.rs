@@ -350,6 +350,58 @@ fn send_refusal(
     caller.and_then(refusal)
 }
 
+/// A plugin edit that only fills in arguments of an already-typed slash
+/// command (command name unchanged, e.g. accepting an `@path` completion
+/// inside `/goal start @pa…`) is a user-confirmed insertion, not an injected
+/// command. Tainting it would block the command because the completion plugin
+/// cannot hold the command's reach. Keep the writer for changes that create or
+/// retarget a command/shell line, or that change message text.
+///
+/// The exemption is narrow, because "arguments unchanged in meaning" is not
+/// decidable from text alone (`/cd proj` → `/cd /etc` keeps the head and
+/// retargets the command):
+/// - the head must already name a command (a bare `/` has no head to keep,
+///   and whatever word follows becomes the palette's fuzzy match);
+/// - the sent text must stay on one line (a newline hands the arguments a
+///   second, easily scrolled-away line no single-line parse accounts for);
+/// - the change must be confined to the `@`-triggered completion being
+///   accepted: it may only touch text at or after the last `@` in the
+///   before-text, and may not add whitespace there. Any other argument
+///   edit (redirecting `/cd`, rewriting a `/btw` prompt) joins the writers.
+fn control_changed(before: &str, after: &str) -> bool {
+    let (b, a) = (sent_text(before), sent_text(after));
+    if b == a {
+        return false;
+    }
+    fn head(s: &str) -> &str { s.split_whitespace().next().unwrap_or("") }
+    if b.starts_with('/')
+        && a.starts_with('/')
+        && head(b).len() > 1
+        && head(b).eq_ignore_ascii_case(head(a))
+        && !a.contains('\n')
+        && is_at_completion(b, a)
+    {
+        return false;
+    }
+    true
+}
+
+/// Whether {after} differs from {before} only inside the `@…` completion
+/// fragment at the end of {before}: every byte before the last `@` is the
+/// same, and the replacement adds no whitespace (one path, one token).
+fn is_at_completion(b: &str, a: &str) -> bool {
+    let Some(at) = b.rfind('@') else {
+        return false;
+    };
+    if !a.starts_with(&b[..at]) {
+        return false;
+    }
+    let tail = &a[at..];
+    // The fragment the user typed stays a single token too: `@plu` cannot
+    // grow a second word behind the completion.
+    !b[at..].contains(char::is_whitespace) && !tail.chars().any(char::is_whitespace)
+}
+
 /// Why Enter may not send {what} the plugins that wrote {buffer} left
 /// there: {refusal}, asked of each of them. A plugin with `input` may write
 /// anything, so what one of them could not run itself waits for the user to
@@ -1081,11 +1133,16 @@ impl App {
             .owner()
             .map_or_else(|| Arc::from(UNKNOWN_WRITER), Arc::clone);
         let marks = edit.marks.map(|marks| (&*plugin, marks));
-        let cursor = self.write_for(&edit.caller, |app| {
-            app.input_box
-                .apply_edits(edit.version, edit.edits, edit.cursor, edit.anchor, marks)
-        })?;
+        let before = self.input_box.buffer.value().to_owned();
+        let cursor = self.input_box
+            .apply_edits(edit.version, edit.edits, edit.cursor, edit.anchor, marks)?;
         let version = self.input_box.buffer.version();
+        if version != edit.version || self.input_box.buffer.value() != before {
+            let after = self.input_box.buffer.value();
+            if control_changed(&before, after) {
+                self.input_box.buffer.add_writer(&edit.caller);
+            }
+        }
         self.input_changed(InputWriter::Plugin(plugin, version));
         Ok(serde_json::json!({ "version": version, "cursor": cursor }))
     }
