@@ -804,6 +804,7 @@ impl App {
         });
         self.deleted_tasks.insert(id.to_owned());
         self.tool_parts.remove(id);
+        self.early_finals.remove(id);
         Ok(())
     }
 

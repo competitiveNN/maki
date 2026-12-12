@@ -41,6 +41,7 @@ unicode-width = { workspace = true }
 # no_thp: mimalloc otherwise madvises MADV_HUGEPAGE on its arena, and one
 # 4KiB fault then charges a whole 2MiB huge page to RSS.
 mimalloc = { workspace = true, features = ["no_thp"] }
+libmimalloc-sys = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -202,6 +203,7 @@ webpki = { package = "rustls-webpki", version = "0.103", default-features = fals
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 libc = "0.2"
 mimalloc = "0.1"
+libmimalloc-sys = "0.1"
 windows-sys = { version = "0.101", features = ["Win32_Globalization"] }
 nucleo = "0.5"
 nucleo-matcher = "0.3"

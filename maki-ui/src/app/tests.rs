@@ -13819,6 +13819,24 @@ fn a_final_result_after_its_tab_was_deleted_is_dropped() {
     );
 }
 
+/// A moved call's final that landed before its tab was deleted still waits
+/// in `early_finals`; deleting the tab must drop it, or the large
+/// `AgentEvent` leaks for the rest of the session.
+#[test]
+fn deleting_a_tab_drops_its_pending_early_final() {
+    let (mut app, _buf) = app_with_moved_call();
+    end_turn(&mut app);
+    app.stop_task(MOVED_ID).unwrap();
+    app.early_finals
+        .insert(MOVED_ID.to_owned(), slow_tool_done(MOVED_ID, false));
+    assert!(app.early_finals.contains_key(MOVED_ID));
+
+    app.remove_task(MOVED_ID).unwrap();
+
+    assert!(!app.early_finals.contains_key(MOVED_ID));
+    assert!(app.early_finals.is_empty());
+}
+
 /// A moved row whose tab was deleted has no task to open, so a click takes
 /// the row's own click rather than flashing an unknown task.
 #[test]

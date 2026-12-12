@@ -50,6 +50,17 @@ async fn main() {
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 2);
     }
+    // mimalloc keeps freed arenas by default (purge delay ~1s) and may never
+    // return them. Lower the default purge delay to 0 (immediate purge) only
+    // when the user has not set it: mi_option_set_default is a no-op for
+    // options already initialized from the environment.
+    // mi_option_purge_delay == 15 in mimalloc's mi_option_t enum.
+    unsafe extern "C" {
+        fn mi_option_set_default(option: libc::c_int, value: libc::c_long);
+    }
+    unsafe {
+        mi_option_set_default(15, 0);
+    }
     color_eyre::install().ok();
     let _exit = ExitOnPanic;
     let result = cmd::dispatch(Cli::parse()).await;
