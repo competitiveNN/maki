@@ -253,6 +253,16 @@ do
   eq(view:visible_count(), 10, "expanded count is the retained lines")
 end
 
+-- visible_count must not gain a phantom row after shrink when the retained
+-- window has one line outside the ring but many lines are hidden overall.
+do
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 3, keep = "head", retain_lines = 4 })
+  append_n(view, 50)
+  view:finish()
+  eq(view:visible_count(), 3, "collapsed count stays the ring when many lines are hidden")
+end
+
 -- Tail keep, single hidden line: the notice is the first retained line.
 do
   local buf = mock_buf()

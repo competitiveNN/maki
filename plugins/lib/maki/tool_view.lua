@@ -272,7 +272,15 @@ function ToolView.visible_count(self: ToolView): number
   if self.expanded then
     return #self.all_lines
   end
-  return self.ring_count + (self.max > 0 and self.skipped == 1 and 1 or 0)
+  -- Total lines not shown = dropped from the expand buffer plus the retained
+  -- lines outside the visible ring. `skipped` alone is stale after the
+  -- finish-time shrink (it is rebuilt for the retained window), so derive
+  -- the inline-single case from the retained counts instead.
+  local hidden = self.all_skipped + (#self.all_lines - self.ring_count)
+  if hidden < 0 then
+    hidden = 0
+  end
+  return self.ring_count + (self.max > 0 and hidden == 1 and 1 or 0)
 end
 
 function ToolView.toggle(self: ToolView)
