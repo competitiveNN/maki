@@ -1463,7 +1463,10 @@ mod tests {
 
         // Plain typing after close must not resurrect the pools.
         p.sync("hello");
-        assert!(p.nucleo.is_none(), "plain text rebuilt the pool after close");
+        assert!(
+            p.nucleo.is_none(),
+            "plain text rebuilt the pool after close"
+        );
 
         // Typing a slash reopens and rebuilds.
         p.sync("/he");

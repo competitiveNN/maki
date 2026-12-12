@@ -923,11 +923,19 @@ mod tests {
         drop(dead_rx);
 
         fan_out(&subscribers);
-        assert_eq!(subscribers.lock().unwrap().len(), 1, "the dead sender is gone");
+        assert_eq!(
+            subscribers.lock().unwrap().len(),
+            1,
+            "the dead sender is gone"
+        );
 
         // A pending tick fills the live channel; a burst is still one wakeup.
         fan_out(&subscribers);
-        assert_eq!(subscribers.lock().unwrap().len(), 1, "a full channel is kept");
+        assert_eq!(
+            subscribers.lock().unwrap().len(),
+            1,
+            "a full channel is kept"
+        );
     }
 
     /// Sessions each build a bar, and every one of them used to put its own
@@ -951,7 +959,11 @@ mod tests {
             "two bars in one repo share a watcher, they do not watch twice"
         );
         // Two bars and this handle all hold the one watcher for the repo.
-        assert_eq!(Arc::strong_count(&shared), 3, "two bars and this handle hold it");
+        assert_eq!(
+            Arc::strong_count(&shared),
+            3,
+            "two bars and this handle hold it"
+        );
         drop((first, second));
         assert_eq!(Arc::strong_count(&shared), 1, "no bar is left holding it");
         drop(shared);

@@ -256,14 +256,7 @@ fn json_to_lua_inner(
                     break;
                 }
                 let mut child_cut = false;
-                let value = element(
-                    lua,
-                    item,
-                    luanil.array,
-                    luanil,
-                    budget,
-                    &mut child_cut,
-                )?;
+                let value = element(lua, item, luanil.array, luanil, budget, &mut child_cut)?;
                 if child_cut {
                     local_cut = true;
                     *cut = true;
@@ -287,14 +280,7 @@ fn json_to_lua_inner(
                 }
                 charge_key(budget, key);
                 let mut child_cut = false;
-                let value = element(
-                    lua,
-                    val,
-                    luanil.object,
-                    luanil,
-                    budget,
-                    &mut child_cut,
-                )?;
+                let value = element(lua, val, luanil.object, luanil, budget, &mut child_cut)?;
                 if child_cut {
                     local_cut = true;
                     *cut = true;
@@ -1075,7 +1061,10 @@ mod tests {
 
         let back = lua_to_json_within(&lua, &value, &big).unwrap();
         let obj = back.as_object().unwrap();
-        assert!(!obj.contains_key("truncated"), "synthetic flag leaked: {back}");
+        assert!(
+            !obj.contains_key("truncated"),
+            "synthetic flag leaked: {back}"
+        );
         let files = obj["files"].as_array().unwrap();
         assert!(
             !files[0].as_object().unwrap().contains_key("truncated"),
