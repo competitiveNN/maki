@@ -332,8 +332,12 @@ impl History {
         self.replace(messages);
     }
 
+    /// The load path from disk. The parsed `Vec` can carry up to ~2x growth
+    /// slack from `push` doubling; nothing else can hold it yet, so give the
+    /// slack back before the first append.
     pub fn restored(mut messages: Vec<Message>) -> Self {
         sanitize_restored(&mut messages);
+        messages.shrink_to_fit();
         Self::new(messages)
     }
 
@@ -353,6 +357,11 @@ impl History {
 
     pub fn as_slice(&self) -> &[Message] {
         &self.snapshot.messages
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_slice_capacity(&self) -> usize {
+        self.snapshot.messages.capacity()
     }
 
     pub(crate) fn snapshot(&self) -> &HistorySnapshot {
@@ -378,7 +387,10 @@ impl History {
     }
 
     pub fn push(&mut self, msg: Message) {
-        self.edit(|msgs| msgs.push(stamp_new(msg)));
+        self.edit(|msgs| {
+            msgs.reserve(1);
+            msgs.push(stamp_new(msg));
+        });
     }
 
     /// A run future that gets dropped never reaches its cancel path, so the tool
@@ -424,7 +436,10 @@ impl History {
             .count() as u32
     }
 
-    pub fn replace(&mut self, messages: Vec<Message>) {
+    /// A full replacement: the incoming `Vec` is taken over whole, so its
+    /// growth slack goes with it before it becomes the shared list.
+    pub fn replace(&mut self, mut messages: Vec<Message>) {
+        messages.shrink_to_fit();
         self.rewrite(|msgs| *msgs = messages);
     }
 
@@ -466,6 +481,14 @@ impl History {
         {
             self.rewrite(|msgs| unbind_thinking(msgs));
         }
+    }
+
+    /// Appends several messages in one edit: one COW clone and one publish
+    /// instead of one per message.
+    pub fn extend(&mut self, msgs: impl IntoIterator<Item = Message>) {
+        self.edit(|vec| {
+            vec.extend(msgs.into_iter().map(stamp_new));
+        });
     }
 
     pub fn into_vec(self) -> Vec<Message> {
@@ -689,12 +712,8 @@ pub(crate) fn sanitize_cancelled_history(
     // free `close_dangling_tool_calls` is left for the restore path, which must
     // not re-time messages it is only repairing.
     let closing = dangling_results(history.as_slice(), marker).map(stamp_new);
-    history.edit(|msgs| {
-        if let Some(closing) = closing {
-            msgs.push(closing);
-        }
-        msgs.push(stamp_new(Message::synthetic(marker.into())));
-    });
+    let marker = stamp_new(Message::synthetic(marker.into()));
+    history.extend(closing.into_iter().chain(std::iter::once(marker)));
 }
 
 #[cfg(test)]
@@ -712,6 +731,31 @@ mod tests {
     const LAYER_PLUGIN: &str = "condenser";
     const COMPACTION_FIELD: &str = "compaction";
     const HEAD_LEN: usize = 2;
+
+    /// Regression: `restored()` took the parsed `Vec` whole, growth slack
+    /// and all, so a just-loaded session carried dead capacity until the
+    /// first append doubled it again.
+    #[test]
+    fn restored_drops_parse_growth_slack() {
+        let mut msgs = Vec::with_capacity(64);
+        msgs.push(Message::user(FIRST.into()));
+        let history = History::restored(msgs);
+        assert_eq!(
+            history.as_slice_capacity(),
+            1,
+            "restored history must not keep parse slack"
+        );
+    }
+
+    /// Regression: a batch append through `extend()` publishes once; two
+    /// `push()` calls published twice, each cloning the whole list.
+    #[test]
+    fn extend_appends_the_batch_in_one_edit() {
+        let mut history = History::new(vec![Message::user(FIRST.into())]);
+        history.extend([Message::user(SECOND.into()), Message::user(GO.into())]);
+        assert_eq!(history.len(), 3);
+        assert_eq!(history.as_slice()[2].first_user_text(), Some(GO));
+    }
 
     #[track_caller]
     fn assert_ends_with_cancel_marker(history: &History) {
