@@ -684,15 +684,20 @@ function Batch:background_if_due()
   if self.move_tried or self.ctx:backgrounded() then
     return
   end
-  local asked, finished_bg, running = false, false, false
+  -- `all_asked` stays true only when every running child asked for the
+  -- background: the "right away when every running child asked" move. A
+  -- single foreground child keeps the batch in the foreground until it
+  -- finishes (or a subagent/background child finishes and triggers the
+  -- early move below).
+  local all_asked, finished_bg, running = true, false, false
   for _, c in ipairs(self.children) do
     if not TERMINAL[c.status] then
       if not c.movable then
         return
       end
       running = true
-      if c.background then
-        asked = true
+      if not c.background then
+        all_asked = false
       end
     elseif c.background or is_subagent_child(c) then
       finished_bg = true
@@ -701,11 +706,15 @@ function Batch:background_if_due()
   if not running then
     return
   end
-  if not self.auto_bg and not asked then
-    return
-  end
-  if self.auto_bg and not asked and not finished_bg then
-    return
+  if not self.auto_bg then
+    -- Opt out of the early move: only the all-asked move remains.
+    if not all_asked then
+      return
+    end
+  else
+    if not all_asked and not finished_bg then
+      return
+    end
   end
   self.move_tried = true
   maki.async.run(function()

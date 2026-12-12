@@ -1801,6 +1801,42 @@ fn a_background_child_moves_the_batch_once_the_rest_finished() {
     );
 }
 
+/// A mixed batch (a background-asking child running alongside a plain one)
+/// does not move itself while both are still running: the "right away when
+/// every running child asked" rule requires ALL of them to ask, so the
+/// foreground child keeps the batch in the foreground until it finishes.
+/// Only then does the (now lone) background child let it move.
+#[test]
+fn a_mixed_batch_does_not_move_until_a_child_finishes() {
+    let (mut batch, call) = MovableBatch::start(json!([
+        { "tool": HOOKED_TOOL, "parameters": { "tag": "agent", "background": true } },
+        { "tool": HOOKED_TOOL, "parameters": { "tag": "slow" } },
+    ]));
+    batch.wait_parked("agent");
+    batch.wait_parked("slow");
+
+    batch.release("slow");
+
+    let result = call.join().expect("batch thread");
+    assert!(result.backgrounded);
+    let receipt = result.output.as_text();
+    let inline = format!(
+        "{}{MOVED_HEADER}\n- {HOOKED_TOOL}: agent",
+        section(HOOKED_TOOL, "hooked:slow")
+    );
+    assert!(receipt.starts_with(&inline), "{receipt}");
+
+    batch.release("agent");
+    assert_eq!(
+        batch.task_done().output.as_text(),
+        format!(
+            "{}{}",
+            section(HOOKED_TOOL, "hooked:agent"),
+            summary_all_ok(1)
+        )
+    );
+}
+
 /// A part keeps the id of its place in the batch, so a subagent child, which
 /// is a task of its own and no part, leaves the other ids alone.
 #[test]
