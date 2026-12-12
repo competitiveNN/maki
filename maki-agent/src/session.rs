@@ -505,13 +505,23 @@ impl SessionStore {
             m.tool_uses().map(|(id, _, _)| id.to_owned()).collect()
         });
         // The save funnel: never persist full diff snapshots, whatever
-        // reached RAM this turn. The Arc is unique after checkpoint's
-        // make_mut, so this copies nothing. Turn end flushes the meta
-        // record: intra-turn checkpoints may lag counters, a settled
-        // turn's bill must reach disk (throttle is in SessionLog::append).
-        prune_diff_outputs(Arc::make_mut(&mut self.session));
-        self.claim
-            .persist_flush_meta(Arc::make_mut(&mut self.session))
+        // reached RAM this turn. checkpoint deep-copies only on a real
+        // change and early-returns otherwise, leaving the Arc the UI
+        // writer holds shared, so detach only when a prune would change
+        // something (or the Arc is already unique and detaching is free).
+        // Turn end flushes the meta record: intra-turn checkpoints may lag
+        // counters, a settled turn's bill must reach disk (throttle is in
+        // SessionLog::append).
+        if Arc::get_mut(&mut self.session).is_some()
+            || self
+                .session
+                .tool_outputs()
+                .values()
+                .any(|output| output.needs_prune())
+        {
+            prune_diff_outputs(Arc::make_mut(&mut self.session));
+        }
+        self.claim.persist_flush_meta(&self.session)
     }
 }
 
@@ -1174,6 +1184,36 @@ mod tests {
             .unwrap();
 
         assert!(load(&tmp).tool_outputs().contains_key("live"));
+    }
+
+    /// Regression: a flush whose checkpoint changed nothing must not
+    /// deep-clone the session to prune it. checkpoint early-returns
+    /// without detaching the Arc the UI writer still holds, so an
+    /// unconditional `Arc::make_mut` here copied the whole session on
+    /// every such flush; under-cap outputs need no prune pass at all.
+    #[test]
+    fn a_no_change_flush_does_not_clone_the_shared_session() {
+        let tmp = TempDir::new().unwrap();
+        let mut track = track_on(&tmp);
+        Arc::make_mut(&mut track.store.session)
+            .insert_tool_output("small".into(), Arc::new(ToolOutput::Plain("x".into())));
+        let snapshot =
+            HistorySnapshot::new(vec![Message::user(PROMPT.into())]);
+        track
+            .store
+            .record_turn(&snapshot, CONTEXT_SIZE, TokenUsage::default())
+            .unwrap();
+
+        let held = Arc::clone(&track.store.session);
+        track
+            .store
+            .record_turn(&snapshot, CONTEXT_SIZE, TokenUsage::default())
+            .unwrap();
+
+        assert!(
+            Arc::ptr_eq(&track.store.session, &held),
+            "a no-change flush deep-cloned the shared session"
+        );
     }
 
     #[test]
