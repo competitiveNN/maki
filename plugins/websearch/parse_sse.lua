@@ -30,6 +30,7 @@ local function failure_message(parsed)
 end
 
 local function parse_sse_response(body)
+  if type(body) ~= "string" then return NO_RESULTS_MSG end
   for line in body:gmatch("[^\n]+") do
     local data = line:match("^data: (.+)")
     if data then

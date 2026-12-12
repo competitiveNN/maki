@@ -23,7 +23,12 @@ local function decode_entity(entity)
     return NAMED_ENTITIES[entity]
   end
   local code = tonumber(digits, hex and 16 or 10)
-  return code and code <= MAX_CODEPOINT and utf8.char(code) or nil
+  -- Surrogates (U+D800-U+DFFF) and NUL have no valid UTF-8 scalar; utf8.char
+  -- raises on them, aborting the whole result list. Leave untouched.
+  if not code or code <= 0 or code > MAX_CODEPOINT or (code >= 0xD800 and code <= 0xDFFF) then
+    return nil
+  end
+  return utf8.char(code)
 end
 
 local function clean(text)
@@ -43,6 +48,7 @@ end
 -- Error envelope -> its messages and trace id, or nil when the body is not
 -- one. The spec names the array `error`, the server sends `errors`.
 function M.error_text(body)
+  if type(body) ~= "string" then return nil end
   local parsed = maki.json.decode(body, DECODE_OPTS)
   local errors = type(parsed) == "table" and (parsed.errors or parsed.error)
   if type(errors) ~= "table" then

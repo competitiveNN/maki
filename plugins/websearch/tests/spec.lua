@@ -336,6 +336,23 @@ case("searxng_format_results_huge_num_results_still_caps", function()
   assert(text:find("5. t5", 1, true), text)
 end)
 
+case("parse_sse_nil_body_is_no_results_not_raise", function()
+  eq(parse_sse_response(nil), NO_RESULTS_MSG)
+end)
+
+case("kagi_error_text_nil_body_is_nil_not_raise", function()
+  eq(kagi.error_text(nil), nil)
+end)
+
+-- Surrogate/NUL entities have no UTF-8 scalar; they stay literal instead
+-- of raising in utf8.char and aborting the whole result list.
+case("kagi_format_results_surrogate_entity_stays_literal", function()
+  local body = '{"data":{"search":[{"title":"a &#xD800; b &#0; c","url":"https://example.com"}]}}'
+  local text = kagi.format_results(body)
+  assert(text and text:find("&#xD800;", 1, true), text)
+  assert(text:find("&#0;", 1, true), text)
+end)
+
 if #failures > 0 then
   error(#failures .. " case(s) failed:\n\n" .. table.concat(failures, "\n\n"))
 end
