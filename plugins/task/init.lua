@@ -131,11 +131,18 @@ local function handler(input, ctx)
       local sleep_ms = math.floor(math.min(timeout_s, 604800) * 1000)
       local spawned, spawned_task = pcall(maki.async.spawn, function()
         if pcall(maki.async.sleep, sleep_ms) and not ctx:backgrounded() then
-          ctx:background()
+          local moved, move_err = ctx:background()
+          -- A move that fails leaves the call in the foreground with no
+          -- timer left, so say so instead of failing silently.
+          if not moved and move_err then
+            maki.log.warn("task: move at timeout failed: " .. tostring(move_err))
+          end
         end
       end)
       if spawned then
         timer = spawned_task
+      else
+        maki.log.warn("task: could not arm the timeout timer: " .. tostring(spawned_task))
       end
     end
     return Runner.run(sess, prepared, card)
@@ -146,12 +153,25 @@ local function handler(input, ctx)
       timer:cancel()
     end)
   end
-  sess:close(ok and out or { llm_output = tostring(out), is_error = true })
+  -- Close inside a pcall and release the permit on every path: a close that
+  -- raises must not strand the slot for the rest of the session, and a run
+  -- error must still surface ahead of a close error.
+  local closed, close_err = pcall(sess.close, sess, ok and out or { llm_output = tostring(out), is_error = true })
+  local released = true
+  local release_err
   if permit then
-    permit:release()
+    released, release_err = pcall(function()
+      permit:release()
+    end)
   end
   if not ok then
     error(out, 0)
+  end
+  if not closed then
+    error(close_err, 0)
+  end
+  if not released then
+    error(release_err, 0)
   end
   -- A good run hands the row back empty, so it needs a body. A failed one
   -- keeps its card, and the host writes the error under it, so a body would

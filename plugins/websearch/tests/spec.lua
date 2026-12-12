@@ -170,6 +170,19 @@ end)
 
 local enabled_providers = require("enabled_providers")
 
+
+case("enabled_providers_whitespace_only_selects_nothing", function()
+  -- Non-empty but blank list selects nothing (fail-fast at load in init.lua).
+  local names = { "exa", "firecrawl", "jina", "kagi", "parallel", "searxng", "tavily", "tinyfish", "youcom" }
+  for _, name in ipairs(names) do
+    eq(enabled_providers.is_enabled(" , ", name), false, name .. " must be disabled by whitespace-only list")
+    eq(enabled_providers.is_enabled(",", name), false, name .. " must be disabled by bare comma")
+  end
+  local list = "exa,EXA, exa ,Exa"
+  assert(enabled_providers.is_enabled(list, "exa"), "duped exa must stay enabled")
+  eq(enabled_providers.is_enabled(list, "kagi"), false, "unlisted provider stays disabled")
+end)
+
 case("enabled_providers_blank_allows_every_provider", function()
   for name in pairs(providers) do
     assert(enabled_providers.is_enabled("", name), name .. " must be allowed by a blank list")
@@ -382,6 +395,29 @@ case("kagi_format_results_surrogate_entity_stays_literal", function()
   local text = kagi.format_results(body)
   assert(text and text:find("&#xD800;", 1, true), text)
   assert(text:find("&#0;", 1, true), text)
+end)
+
+case("kagi_clean_entity_edges", function()
+  local cases = {
+    { body = '{"data":{"search":[{"title":"&#X41;","url":"https://x.test","snippet":"ok"}]}}', want = "A" },
+    { body = '{"data":{"search":[{"title":"&#x61;","url":"https://x.test","snippet":"ok"}]}}', want = "a" },
+    { body = '{"data":{"search":[{"title":"&#65;","url":"https://x.test","snippet":"ok"}]}}', want = "A" },
+  }
+  for _, c in ipairs(cases) do
+    local text = kagi.format_results(c.body)
+    assert(text:find(c.want, 1, true), "expected " .. c.want .. " in: " .. text)
+  end
+  local bad = {
+    '{"data":{"search":[{"title":"&#;","url":"https://x.test","snippet":"ok"}]}}',
+    '{"data":{"search":[{"title":"&#x;","url":"https://x.test","snippet":"ok"}]}}',
+    '{"data":{"search":[{"title":"&#xZZ;","url":"https://x.test","snippet":"ok"}]}}',
+    '{"data":{"search":[{"title":"&bogus;","url":"https://x.test","snippet":"ok"}]}}',
+  }
+  for _, body in ipairs(bad) do
+    local ok, text = pcall(kagi.format_results, body)
+    assert(ok, "clean must not throw on malformed entity: " .. tostring(text))
+    assert(text:find("&#", 1, true) or text:find("&bogus;", 1, true), "malformed entity should remain literal: " .. text)
+  end
 end)
 
 if #failures > 0 then

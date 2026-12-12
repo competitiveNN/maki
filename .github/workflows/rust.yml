@@ -129,6 +129,10 @@ jobs:
           tool: just
       - name: Put lute and luau-analyze on PATH
         run: echo "$PWD" >> "$GITHUB_PATH"
+      # The runner image ships no Lua interpreter, so the stock-lua specs
+      # would fail with "lua: command not found" without one.
+      - name: Install Lua (stock-lua specs)
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends luajit
       - name: Type check
         run: just check-lua
       - name: Lint

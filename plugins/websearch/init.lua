@@ -13,11 +13,29 @@ local truncate = require("maki.truncate")
 local ToolView = require("maki.tool_view")
 local output_limits = require("maki.output_limits")
 
+-- Every backend the table knows, so the option's wording cannot drift from
+-- the providers that exist: the fork added five MCP backends and the list
+-- still named four.
+local function provider_desc()
+  local names, envs = {}, {}
+  for name, backend in pairs(providers) do
+    names[#names + 1] = string.format('"%s" (%s)', name, backend.label)
+    envs[#envs + 1] = backend.env
+  end
+  table.sort(names)
+  table.sort(envs)
+  return 'Search backend: one of '
+    .. table.concat(names, ", ")
+    .. '. Default "exa". Each backend reads its own key from the environment ('
+    .. table.concat(envs, ", ")
+    .. '); only "searxng" takes the time_range parameter.'
+end
+
 local opts = maki.api.register_options(output_limits.extend({
   provider = {
     default = "exa",
     type = "string",
-    desc = 'Search backend: "exa" (default), "youcom" (You.com MCP), "kagi" (Kagi Search API, needs KAGI_API_KEY), or "searxng" (self-hosted).',
+    desc = provider_desc(),
   },
   enabled_providers = {
     -- Blank means "all of them", which is the only default that leaves the gate

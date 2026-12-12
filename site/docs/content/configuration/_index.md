@@ -398,7 +398,7 @@ maki.setup({
 | `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool. |
 | `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
 | `max_response_bytes` | integer | `5242880` | 1024 | Stop reading a response after this many bytes, at most 64 MiB. |
-| `provider` | string | `"exa"` | - | Search backend: "exa" (default), "youcom" (You.com MCP), "kagi" (Kagi Search API, needs KAGI_API_KEY), or "searxng" (self-hosted). |
+| `provider` | string | `"exa"` | - | Search backend: one of "exa" (Exa AI), "firecrawl" (Firecrawl), "jina" (Jina), "kagi" (Kagi), "parallel" (Parallel), "searxng" (SearXNG), "tavily" (Tavily), "tinyfish" (TinyFish), "youcom" (You.com). Default "exa". Each backend reads its own key from the environment (EXA_API_KEY, FIRECRAWL_API_KEY, JINA_API_KEY, KAGI_API_KEY, PARALLEL_API_KEY, SEARXNG_BASE_URL, TAVILY_API_KEY, TINYFISH_API_KEY, YDC_API_KEY); only "searxng" takes the time_range parameter. |
 | `searxng_base_url` | string | `""` | - | SearXNG instance URL; falls back to the `SEARXNG_BASE_URL` env var. A LAN instance also needs its host in `net.allowed_private_hosts`. Only this backend accepts websearch's `time_range` (day, week, month, or year); its `num_results` is capped by the instance page size. |
 
 ## Validation

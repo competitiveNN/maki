@@ -76,9 +76,14 @@ pylint:
 
 # Stock-Lua specs for fork-added modules that the Luau PluginHost loader can't
 # run as-is (luajit-only harness, CWD-sensitive relative slurp).
+# The interpreter is resolved at run time: a dev box may have `lua`, the CI
+# runner has no Lua at all, so the fallback chain keeps one recipe working
+# everywhere.
+lua_bin := `command -v lua 2>/dev/null || command -v luajit 2>/dev/null || command -v lua5.4 2>/dev/null`
+
 test-lua:
-    lua plugins/lib/tests/tool_view_test.lua
-    lua plugins/bash/tests/retention_test.lua
+    {{lua_bin}} plugins/lib/tests/tool_view_test.lua
+    {{lua_bin}} plugins/bash/tests/retention_test.lua
 
 gen-docs:
     cargo run -p maki-docgen
