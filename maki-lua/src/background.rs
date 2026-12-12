@@ -19,6 +19,7 @@ use maki_agent::{
     Envelope, MovedTrigger, SessionControl, SessionMailbox, TaskEnd, TaskLabel, ToolDoneEvent,
     result_notice,
 };
+use maki_providers::Message;
 use maki_storage::id::MakiId;
 use mlua::Lua;
 use serde::Serialize;
@@ -457,6 +458,15 @@ impl BackgroundTasks {
     }
 }
 
+/// One subagent resolved for `task_inspect`: its registry row, its control,
+/// a snapshot of its transcript, and the moved calls it waits on.
+pub(crate) struct SubagentSnapshot {
+    pub(crate) info: BackgroundInfo,
+    pub(crate) control: Arc<SessionControl>,
+    pub(crate) messages: Arc<Vec<Message>>,
+    pub(crate) waiting_on: Vec<String>,
+}
+
 impl BackgroundTasks {
     pub(crate) fn of(lua: &Lua) -> Self {
         if let Some(registry) = lua.app_data_ref::<Self>() {
@@ -530,40 +540,48 @@ impl BackgroundTasks {
             .ok_or_else(|| subagent_not_found(&entries, asker, id))
     }
 
-    /// The target `subagent` resolved, with the entry's own fields and the
-    /// running calls its transcript still awaits (see `task_inspect`).
-    pub(crate) fn subagent_ref(
+    /// The target `subagent` resolved once, with its transcript snapshot and
+    /// what it waits on: when its activity is `Waiting`, the running calls in
+    /// the same chat whose ids {pending_ids} names are what its answer waits
+    /// on. {pending_ids} runs under the lock, over the snapshot.
+    pub(crate) fn subagent_snapshot(
         &self,
         asker: Option<MakiId>,
         id: &str,
-        pending_ids: &[String],
-    ) -> Result<(BackgroundInfo, Arc<SessionControl>, Vec<String>), String> {
+        pending_ids: impl FnOnce(&[Message]) -> Vec<String>,
+    ) -> Result<SubagentSnapshot, String> {
         let entries = self.locked();
-        let Some(entry) = entries
-            .iter()
-            .filter(|e| e.info.id == id)
-            .find(|e| e.session_for(asker).is_some())
-        else {
+        let Some((entry, control)) = entries.iter().find_map(|e| {
+            (e.info.id == id)
+                .then(|| e.session_for(asker).map(|control| (e, control)))
+                .flatten()
+        }) else {
             return Err(subagent_not_found(&entries, asker, id));
         };
-        let waiting_on = if entry.control.as_ref().unwrap().activity() == Activity::Waiting {
+        let info = entry.info.clone();
+        let messages = Arc::clone(&control.transcript().load().messages);
+        let waiting_on = if control.activity() == Activity::Waiting {
+            let pending = pending_ids(&messages);
+            let chat = entry.session;
             entries
                 .iter()
                 .filter(|e| {
                     is_running_call(e)
+                        && e.session == chat
                         && e.info.id != id
-                        && pending_ids.iter().any(|pending| pending == &e.info.id)
+                        && pending.iter().any(|open| open == &e.info.id)
                 })
                 .map(|e| e.info.id.clone())
                 .collect()
         } else {
             Vec::new()
         };
-        Ok((
-            entry.info.clone(),
-            Arc::clone(entry.control.as_ref().unwrap()),
+        Ok(SubagentSnapshot {
+            info,
+            control: Arc::clone(control),
+            messages,
             waiting_on,
-        ))
+        })
     }
 
     /// Sends to every live subagent `asker` reaches by `id`: its own id, or

@@ -1,10 +1,9 @@
 //! `maki.task`. The host keeps the subagent transcripts, so a plugin only needs
 //! to list the tasks and show one.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-
-use std::collections::HashSet;
 
 use maki_agent::{Activity, SessionMailbox};
 use maki_lua_macro::{lua_fn, lua_table};
@@ -420,13 +419,19 @@ async fn inspect(lua: Lua, ctx: UserDataRef<LuaCtx>, id: String) -> LuaResult<Pa
     let asker = try_pair!(asker(&ctx, "maki.task.inspect"));
     drop(ctx);
     let registry = BackgroundTasks::of(&lua);
-    let probe = {
-        let control = try_pair!(registry.subagent(asker, &id));
-        Arc::clone(&control.transcript().load().messages)
-    };
+    let snapshot = try_pair!(registry.subagent_snapshot(asker, &id, |messages| {
+        pending_calls(messages)
+            .iter()
+            .map(|call| call.id.to_owned())
+            .collect()
+    }));
+    let (info, control, probe, waiting_on) = (
+        snapshot.info,
+        snapshot.control,
+        snapshot.messages,
+        snapshot.waiting_on,
+    );
     let pending = pending_calls(&probe);
-    let pending_ids: Vec<String> = pending.iter().map(|call| call.id.to_owned()).collect();
-    let (info, control, waiting_on) = try_pair!(registry.subagent_ref(asker, &id, &pending_ids));
     let now = now_epoch();
     let last_at = last_message_at(&probe);
     let activity = match control.activity() {
@@ -499,7 +504,7 @@ mod tests {
     use maki_agent::AgentMode;
     use maki_agent::cancel::CancelToken;
     use maki_agent::tools::test_support::{stub_ctx_with, stub_seed};
-    use maki_agent::{SessionControl, SessionMailbox};
+    use maki_agent::{Activity, SessionControl, SessionMailbox};
     use maki_providers::{ContentBlock, Message, Role};
     use maki_storage::sessions::HistorySnapshot;
 
@@ -835,6 +840,38 @@ mod tests {
         assert!(pending_calls(&[]).is_empty());
     }
 
+    /// One answered copy suppresses every duplicate of the same id, and a
+    /// result anywhere in the transcript counts, even before its use (hi
+    /// store order is restored history, not call order).
+    #[test]
+    fn an_answered_duplicate_and_an_early_result_are_not_pending() {
+        let messages = vec![
+            stamped(Role::User, vec![result_block(ANSWERED_ID)], None),
+            stamped(Role::Assistant, vec![use_block(ANSWERED_ID, "read")], None),
+            stamped(Role::Assistant, vec![use_block(ANSWERED_ID, "read")], None),
+        ];
+        assert!(pending_calls(&messages).is_empty());
+    }
+
+    /// Over the cap the newest calls survive and the overflow is flagged.
+    #[test]
+    fn pending_truncation_keeps_the_newest_calls() {
+        let messages = (0..20)
+            .map(|n| {
+                stamped(
+                    Role::Assistant,
+                    vec![use_block(&format!("toolu_p{n}"), "bash")],
+                    None,
+                )
+            })
+            .collect::<Vec<_>>();
+        let pending = pending_calls(&messages);
+        assert_eq!(pending.len(), 20);
+        // The newest 16 are toolu_p4..tool_p19.
+        assert_eq!(pending[4].id, "toolu_p4");
+        assert_eq!(pending[19].id, "toolu_p19");
+    }
+
     #[test_case(None, 0 ; "empty")]
     #[test_case(Some(vec![stamped(Role::User, vec![], None)]), 0 ; "unstamped")]
     #[test_case(
@@ -1001,6 +1038,89 @@ mod tests {
         assert_eq!(waiting_on.raw_len(), 0, "idle awaits nothing");
     }
 
+    /// A subagent whose answer waits on its own moved calls names them, and
+    /// only those in the same chat; a sibling in another chat is not named.
+    #[tokio::test]
+    async fn inspect_names_what_a_waiting_subagent_waits_on() {
+        let control = inspect_control(true);
+        control.set_activity(Activity::Waiting);
+        let (lua, chat) = inspect_lua(control, true);
+        let mailbox = SessionMailbox::open(chat).unwrap();
+        let other = MakiId::generate();
+        let _other_live = SessionMailbox::register(other);
+        let _other_seed = _other_live.publish_seed(stub_seed(other));
+        let registry = crate::background::BackgroundTasks::of(&lua);
+        registry
+            .register(call_entry(
+                other,
+                "toolu_foreign",
+                "foreign",
+                "bash",
+                None,
+                Some(mailbox),
+                OLDER_STAMP_MS / 1000,
+            ))
+            .unwrap();
+        let (info, err) = inspect_call(&lua, CALL_ID_T).await;
+        assert_eq!(err, None);
+        let info = info.expect("inspect succeeds");
+        assert_eq!(info.get::<String>("activity").unwrap(), "waiting");
+        let waiting: Table = info.get("waiting_on").unwrap();
+        assert_eq!(waiting.raw_len(), 1);
+        assert_eq!(waiting.get::<String>(1).unwrap(), PENDING_ID);
+    }
+
+    /// No unanswered calls: `pending` is still an (empty) array.
+    #[tokio::test]
+    async fn inspect_reports_no_pending_calls() {
+        let control = Arc::new(SessionControl::default());
+        let messages = vec![
+            stamped(
+                Role::Assistant,
+                vec![use_block(ANSWERED_ID, "read")],
+                Some(STAMP_MS),
+            ),
+            stamped(Role::User, vec![result_block(ANSWERED_ID)], None),
+        ];
+        control
+            .transcript()
+            .store(Arc::new(HistorySnapshot::new(messages)));
+        let (lua, _chat) = inspect_lua(control, false);
+        let (info, err) = inspect_call(&lua, CALL_ID_T).await;
+        assert_eq!(err, None);
+        let info = info.expect("inspect succeeds");
+        let pending: Table = info.get("pending").unwrap();
+        assert_eq!(pending.raw_len(), 0);
+        assert!(!info.contains_key("pending_truncated").unwrap());
+    }
+
+    /// Past the cap only the newest calls are reported and flagged.
+    #[tokio::test]
+    async fn inspect_truncates_pending_to_the_newest_calls() {
+        let control = Arc::new(SessionControl::default());
+        let messages = (0..20)
+            .map(|n| {
+                stamped(
+                    Role::Assistant,
+                    vec![use_block(&format!("toolu_p{n}"), "bash")],
+                    Some(STAMP_MS),
+                )
+            })
+            .collect::<Vec<_>>();
+        control
+            .transcript()
+            .store(Arc::new(HistorySnapshot::new(messages)));
+        let (lua, _chat) = inspect_lua(control, false);
+        let (info, err) = inspect_call(&lua, CALL_ID_T).await;
+        assert_eq!(err, None);
+        let info = info.expect("inspect succeeds");
+        assert!(info.get::<bool>("pending_truncated").unwrap_or(false));
+        let pending: Table = info.get("pending").unwrap();
+        assert_eq!(pending.raw_len(), 16);
+        let first: Table = pending.get(1).unwrap();
+        assert_eq!(first.get::<String>("id").unwrap(), "toolu_p4");
+    }
+
     #[tokio::test]
     async fn inspect_without_a_stamp_omits_idle_secs() {
         let (lua, _chat) = inspect_lua(inspect_control(false), false);
@@ -1035,8 +1155,6 @@ mod tests {
         assert!(err.contains("no running background subagent"), "{err}");
         assert!(err.contains("none running"), "{err}");
     }
-
-    /// Runs `plugins/task/picker.lua` against a fake `maki` that lists the main
 
     /// Runs `plugins/task/picker.lua` against a fake `maki` that lists the main
     /// chat, then {task_ids} in spawn order and, when {with_job}, one shared

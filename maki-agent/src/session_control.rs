@@ -250,7 +250,7 @@ impl SessionControl {
         state.turn.trigger.token()
     }
 
-    pub(crate) fn set_activity(&self, activity: Activity) {
+    pub fn set_activity(&self, activity: Activity) {
         self.lock().activity = activity;
     }
 
