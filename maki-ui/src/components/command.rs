@@ -439,6 +439,21 @@ impl CommandPalette {
         }
     }
 
+    /// Cancels an in-flight match and drops nucleo, so its per-core worker
+    /// pools die. Drain first: nucleo's `Drop` panics when a worker is still
+    /// busy past its internal timeout, which a keystroke can land over.
+    fn drop_nucleo(&mut self) {
+        if let Some(nucleo) = self.nucleo.as_mut() {
+            nucleo.restart(true);
+            for _ in 0..100 {
+                if !nucleo.tick(TICK_TIMEOUT_MS).running {
+                    break;
+                }
+            }
+        }
+        self.nucleo = None;
+    }
+
     fn sync(&mut self, input: &str) {
         // Check for a command before touching the snapshots: building or
         // restarting nucleo for plain text would resurrect the worker pools
@@ -447,6 +462,10 @@ impl CommandPalette {
             self.filtered.clear();
             self.current_arg_count = 0;
             self.current_bang = false;
+            // An inactive palette gets no further calls until the next slash,
+            // so the `close` that used to reclaim the pools may never arrive:
+            // take them down here, or they stay for the life of the tab.
+            self.drop_nucleo();
             return;
         };
         let mcp_snap = self.mcp_reader.load();
@@ -582,17 +601,8 @@ impl CommandPalette {
 
     pub fn close(&mut self) {
         // Drop nucleo so its worker pools die with the open palette; the next
-        // sync rebuilds it. Drain first: nucleo's Drop panics if a worker is
-        // still busy past its internal timeout.
-        if let Some(nucleo) = self.nucleo.as_mut() {
-            nucleo.restart(true);
-            for _ in 0..100 {
-                if !nucleo.tick(TICK_TIMEOUT_MS).running {
-                    break;
-                }
-            }
-        }
-        self.nucleo = None;
+        // sync rebuilds it.
+        self.drop_nucleo();
         self.filtered.clear();
         self.scroll_offset = 0;
         self.current_arg_count = 0;
@@ -1456,6 +1466,26 @@ mod tests {
         assert!(p.nucleo.is_none(), "plain text rebuilt the pool after close");
 
         // Typing a slash reopens and rebuilds.
+        p.sync("/he");
+        assert!(p.nucleo.is_some());
+    }
+
+    /// An inactive palette gets no further calls until the next slash, so
+    /// backspacing out of a command is the last chance to reclaim the pools:
+    /// waiting for the `close` keeps them for the life of the tab.
+    #[test]
+    fn backing_out_of_a_command_takes_the_pools_with_it() {
+        let mut p = synced("/");
+        assert!(p.nucleo.is_some());
+
+        p.sync("hello");
+        assert!(!p.is_open(), "plain text must not leave a palette active");
+        assert!(
+            p.nucleo.is_none(),
+            "plain text kept nucleo's pools resident"
+        );
+
+        // A slash still rebuilds them.
         p.sync("/he");
         assert!(p.nucleo.is_some());
     }
