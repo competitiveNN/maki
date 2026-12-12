@@ -13,11 +13,11 @@ use common::{
     Chat, Parked, WAIT, call_ctx, done_text, exec, next_event, next_task_done, poll_until,
     request_move, wait_live_buf, wait_movable,
 };
-use maki_agent::tools::test_support::stub_ctx;
+use maki_agent::tools::test_support::{stub_ctx, stub_ctx_with};
 use maki_agent::tools::{ToolContext, ToolRegistry};
 use maki_agent::{
-    AgentEvent, AgentMode, BufferSnapshot, CancelToken, CancelTrigger, Envelope, SharedBuf,
-    SpanStyle, ToolDoneEvent, ToolOutput,
+    AgentEvent, AgentMode, AgentSeed, BufferSnapshot, CallScope, CancelToken, CancelTrigger,
+    Envelope, EventSender, SessionMailbox, SharedBuf, SpanStyle, ToolDoneEvent, ToolOutput,
 };
 use maki_lua::test_support::{
     BundledLoad, FAILED, ONE_TOOL, RUNNING, TOOL_MARK, load_source_as_bundled, runtime,
@@ -30,7 +30,7 @@ use maki_providers::{
 };
 use maki_storage::id::SessionRef;
 use serde_json::{Value, json};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 const TASK_PLUGIN: &str = "task";
 const TASK_PLUGIN_SRC: &str = include_str!("../../plugins/task/init.lua");
@@ -68,6 +68,8 @@ const INVALID_DEFAULT_TIER: &str =
     r#"plugins.task.default_tier: invalid model tier "mediums" (expected: strong, medium, weak)"#;
 /// Mirrors the task plugin's `ASSIGNED_MODEL_CONTEXT` for the stub's model.
 const ASSIGNED_MODEL_CONTEXT: &str = "model `test/model`, assigned to the weak tier: ";
+/// Same, for the default (no tier requested) assignment.
+const ASSIGNED_MEDIUM_CONTEXT: &str = "model `test/model`, assigned to the medium tier: ";
 /// Mirrors the task plugin's `max_concurrent` default.
 const TASK_DEFAULT_MAX_CONCURRENT: u64 = 8;
 
@@ -692,7 +694,10 @@ fn invalid_only_errors_with_bounded_schema_errors() {
 fn prompt_error_maps_to_sub_agent_error() {
     let (reg, _host) = load_task_host();
     let err = exec_tool(&reg, TASK_TOOL, task_input(SCENARIO_PROMPT_ERROR, None)).unwrap_err();
-    assert_eq!(err, format!("{SUB_AGENT_ERROR_PREFIX}{PROMPT_ERR_MSG}"));
+    assert_eq!(
+        err,
+        format!("{SUB_AGENT_ERROR_PREFIX}{ASSIGNED_MEDIUM_CONTEXT}{PROMPT_ERR_MSG}")
+    );
     let snap = probe(&reg);
     assert_eq!(snap["closed"], json!(1));
 }
@@ -718,7 +723,9 @@ fn interrupted_prompt_reports_the_partial_transcript() {
     let err = exec_tool(&reg, TASK_TOOL, task_input(SCENARIO_PARTIAL_ERROR, None)).unwrap_err();
     assert_eq!(
         err,
-        format!("sub-agent interrupted ({CANCELLED_ERR}). Partial output:\n{PARTIAL_TEXT}")
+        format!(
+            "sub-agent interrupted ({ASSIGNED_MEDIUM_CONTEXT}{CANCELLED_ERR}). Partial output:\n{PARTIAL_TEXT}"
+        )
     );
 }
 
@@ -1253,6 +1260,89 @@ fn background_true_moves_before_the_timer() {
 #[test_case::test_case(json!({}) ; "omitted")]
 fn a_disabling_timeout_never_moves(extra: Value) {
     let call = parked_call(extra);
+    wait(&call.reg, json!({ "parked": SCENARIO_PARKED }));
+    assert!(unanswered(&call), "the call moved at once");
+    release(&call.reg, SCENARIO_PARKED);
+    assert!(!call.call.finish().backgrounded);
+}
+
+/// Omitting `timeout` arms `default_timeout`, so a host configured with a
+/// 1 s default moves a param-less call when it lapses.
+#[test]
+fn an_omitted_timeout_arms_the_configured_default() {
+    let mut opts = serde_json::Map::new();
+    opts.insert("allow_background".into(), json!(true));
+    opts.insert("default_timeout".into(), json!(1));
+    let (reg, mut host) = load_task_host_with_opts(opts);
+    let ui = host.take_ui_action_rx().expect("ui action channel");
+    let chat = Chat::live();
+    let (trigger, run) = CancelToken::new();
+    let call = ModelCall::start(
+        &reg,
+        &chat,
+        &run,
+        FIRST_CALL_ID,
+        task_input(SCENARIO_PARKED, None),
+    );
+    let receipt = call.finish();
+    assert!(receipt.backgrounded, "the default timer moved nothing");
+    assert!(reply_text(receipt).starts_with(MOVED_RECEIPT));
+    release(&reg, SCENARIO_PARKED);
+    drop((trigger, ui, host, chat));
+}
+
+/// Where moves are off the timer cannot move the call, so it runs to
+/// completion in the foreground instead of being killed at the deadline.
+#[test]
+fn a_timed_out_task_stays_foreground_where_moves_are_off() {
+    let (reg, mut host) = load_task_host_with_opts({
+        let mut opts = serde_json::Map::new();
+        opts.insert("allow_background".into(), json!(true));
+        opts
+    });
+    let _ui = host.take_ui_action_rx().expect("ui action channel");
+    // A fresh id with a mailbox but no published seed: moves are off.
+    let chat_id = {
+        use maki_storage::id::MakiId;
+        MakiId::generate()
+    };
+    let (trigger, run) = CancelToken::new();
+    let mailbox = SessionMailbox::register(chat_id);
+    assert!(AgentSeed::live(chat_id).is_none(), "moves must be off");
+    let mut ctx = stub_ctx_with(
+        &AgentMode::Build,
+        Some(&EventSender::new(unbounded_channel().0, 0)),
+        Some(FIRST_CALL_ID),
+    );
+    let scope = Arc::new(CallScope::new(FIRST_CALL_ID.to_owned(), &run));
+    ctx.cancel = scope.cancel().clone();
+    ctx.call = Some(scope);
+    ctx.session_id = Some(SessionRef::from(chat_id));
+    ctx.mailbox = Some(mailbox);
+    let mut input = task_input(SCENARIO_PARKED, None);
+    input["timeout"] = json!(1);
+    let reg2 = Arc::clone(&reg);
+    let (tx, rx) = sync_channel(1);
+    thread::spawn(move || {
+        let _ = tx.send(exec(&reg2, TASK_TOOL, input, &ctx));
+    });
+    wait(&reg, json!({ "parked": SCENARIO_PARKED }));
+    // Past the 1 s timeout: still parked, not killed and not moved.
+    thread::sleep(std::time::Duration::from_millis(1300));
+    assert!(rx.try_recv().is_err(), "the call ended at its timeout");
+    release(&reg, SCENARIO_PARKED);
+    let done = rx
+        .recv_timeout(WAIT)
+        .expect("task call never replied");
+    assert!(!done.backgrounded);
+    assert_eq!(reply_text(done), PLAIN_TEXT);
+    drop(trigger);
+}
+
+/// A huge timeout is clamped instead of overflowing the sleep.
+#[test]
+fn a_huge_timeout_never_moves_and_still_finishes() {
+    let call = parked_call(json!({ "timeout": 1e18 }));
     wait(&call.reg, json!({ "parked": SCENARIO_PARKED }));
     assert!(unanswered(&call), "the call moved at once");
     release(&call.reg, SCENARIO_PARKED);

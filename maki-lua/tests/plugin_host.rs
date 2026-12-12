@@ -6087,6 +6087,41 @@ fn parked_handler_reports_its_hook_finish_reply_on_deadline() {
     drop(host);
 }
 
+/// `run` children die at 60 s while `spawn` children have no deadline, which
+/// is why a timeout past 60 s must arm through `spawn`, never `run`. The
+/// deadline fields are pinned in the `runtime.rs` unit tests; here a `spawn`
+/// child outlives a `run` child started in the same handler.
+#[test]
+fn spawn_outlives_the_run_deadline() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "spawn_vs_run",
+            description = "compares spawn and run lifetimes",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(input, ctx)
+                local fired = {{}}
+                maki.async.spawn(function()
+                    maki.async.sleep(50)
+                    fired.spawn = true
+                end)
+                maki.async.run(function()
+                    maki.async.sleep(50)
+                    fired.run = true
+                end)
+                maki.async.sleep(120)
+                return "spawn=" .. tostring(fired.spawn) .. " run=" .. tostring(fired.run)
+            end
+        }})"#,
+    );
+    host.load_source("spawn_vs_run", &src).unwrap();
+    let out = exec_tool(&reg, "spawn_vs_run", json!({})).unwrap();
+    assert_eq!(out, "spawn=true run=true");
+    drop(host);
+}
+
 const BASH_CANCEL_ID: &str = "bash-cancel-1";
 /// Mirrors the cancelled marker in `plugins/lib/maki/partial.lua`, split
 /// around the elapsed time.

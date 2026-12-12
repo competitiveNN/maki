@@ -7470,6 +7470,18 @@ mod tests {
             task_deadline > before,
             "async task should get a fresh deadline, not inherit expired parent"
         );
+        assert!(
+            task_deadline <= before + ASYNC_RUN_DEFAULT_DEADLINE + Duration::from_secs(1),
+            "async task is capped at the default deadline"
+        );
+    }
+
+    /// A spawn has no deadline, so a timer past 60 s must use it, not `run`.
+    #[test]
+    fn enqueue_spawned_task_has_no_deadline() {
+        let lua = spawn_test_lua();
+        let (_handle, task) = spawn_src(&lua, SPAWN_PLUGIN, "return");
+        assert!(task.deadline.is_none(), "spawn must outlive the run cap");
     }
 
     #[test]
