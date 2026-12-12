@@ -247,9 +247,18 @@ async fn wait(
     id: String,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Table>> {
-    let timeout = opts
+    let timeout = match opts
         .as_ref()
-        .and_then(|opts| opts.opt::<f64>(TIMEOUT_KEY).ok().flatten());
+        .map(|opts| opts.opt::<f64>(TIMEOUT_KEY))
+        .transpose()
+    {
+        Ok(timeout) => timeout.flatten(),
+        Err(e) => {
+            return Ok(err_pair(format!(
+                "maki.task.wait: timeout must be a number: {e}"
+            )));
+        }
+    };
     let asker = try_pair!(asker(&ctx, "maki.task.wait"));
     drop(ctx);
     let wait = timeout.map_or(WAIT_INDEFINITE, timeout_duration);
@@ -822,6 +831,22 @@ mod tests {
         assert_eq!(timeout_duration(-5.0), Duration::ZERO);
         assert_eq!(timeout_duration(f64::NAN), Duration::ZERO);
         assert_eq!(timeout_duration(1.5), Duration::from_secs_f64(1.5));
+    }
+
+    /// Regression: a non-numeric `timeout` must be an error, not silently
+    /// treated as no timeout — that left the wait parked for the full
+    /// indefinite hour instead of telling the caller its argument was bad.
+    #[tokio::test]
+    async fn wait_with_a_non_numeric_timeout_errors_instead_of_waiting() {
+        let (lua, _chat) = inspect_lua(inspect_control(true), false);
+        let (waited, err): (Option<Table>, Option<String>) = lua
+            .load("return task.wait(ctx, 'toolu_missing', { timeout = 'soon' })")
+            .eval_async()
+            .await
+            .unwrap();
+        assert!(waited.is_none(), "a bad timeout must not wait");
+        let err = err.expect("an error naming the bad timeout");
+        assert!(err.contains("timeout"), "{err}");
     }
 
     #[test]

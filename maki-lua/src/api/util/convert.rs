@@ -272,6 +272,7 @@ fn json_to_lua_inner(
         JsonValue::Object(map) => {
             let table = lua.create_table_with_capacity(0, map.len())?;
             let mut local_cut = false;
+            let mut saw_truncated = false;
             for (key, val) in map {
                 if spent(budget) {
                     local_cut = true;
@@ -285,9 +286,12 @@ fn json_to_lua_inner(
                     local_cut = true;
                     *cut = true;
                 }
+                saw_truncated |= key == "truncated";
                 table.set(key.as_str(), value)?;
             }
-            if local_cut {
+            // A real `truncated` payload key keeps its value; the synthetic
+            // flag only fills a table that has none.
+            if local_cut && !saw_truncated {
                 table.set("truncated", true)?;
             }
             Value::Table(table)
@@ -1076,6 +1080,32 @@ mod tests {
         let value = json_to_lua(&lua, &real).unwrap();
         let back = lua_to_json_within(&lua, &value, &real).unwrap();
         assert_eq!(back, real);
+    }
+
+    /// Regression: an over-budget object that really carries a `truncated`
+    /// key must keep its payload value — stamping the synthetic flag over it
+    /// turned a pass-through's `false` into `true` on the way back.
+    #[test]
+    fn bounded_conversion_never_clobbers_a_real_truncated_key() {
+        let lua = Lua::new();
+        // `zzz` sorts after `truncated`, so the real key lands before the
+        // budget runs out; the cut still happens in `zzz`.
+        let big = serde_json::json!({
+            "truncated": false,
+            "zzz": "x".repeat(MAX_CONVERT_BYTES + 1),
+        });
+        let value = json_to_lua_bounded(&lua, &big).unwrap();
+        let table = value.as_table().unwrap();
+        assert!(!table.raw_get::<bool>("truncated").unwrap());
+        let kept: String = table.raw_get("zzz").unwrap();
+        assert_eq!(
+            kept.len(),
+            MAX_CONVERT_BYTES - "truncated".len() - "zzz".len()
+        );
+
+        let back = lua_to_json_within(&lua, &value, &big).unwrap();
+        let obj = back.as_object().unwrap();
+        assert_eq!(obj["truncated"], serde_json::json!(false));
     }
 
     /// The exact path everywhere else relies on has no budget at all.
