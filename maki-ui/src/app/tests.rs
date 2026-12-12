@@ -8982,7 +8982,20 @@ fn a_submit_needs_the_grants_of_the_writer_too() {
 /// but the command head is unchanged so Enter resolves it as the user's.
 #[test]
 fn a_completion_arg_edit_does_not_taint_a_slash_command() {
-    let mut app = test_app();
+    // /goal is a lua-registered command; register it so the head names a
+    // command exactly and the @-arg exemption applies.
+    let dir = StateDir::from_path(env::temp_dir());
+    let mut app = build_app_with_lua(
+        dir.clone(),
+        Arc::new(test_writer(dir)),
+        LuaCommandReader::from_commands(vec![LuaCommandInfo {
+            name: "/goal".into(),
+            description: "Set a goal".into(),
+            plugin: "planner".into(),
+            reach: trusted(),
+            max_args: usize::MAX,
+        }]),
+    );
     // User typed the command.
     type_keys(&mut app, "/goal start @plu");
     // Completion plugin accepts: replaces the @mention with a path (arg-only).
@@ -8998,16 +9011,34 @@ fn a_completion_arg_edit_does_not_taint_a_slash_command() {
         app.input_box.buffer.value(),
         "/goal start /home/fra/.config/maki/plugins/"
     );
-    // The completion writer must not block /goal (a command it can't run).
-    // /goal is a lua-registered command not present in this test app, so the
-    // palette will not resolve it as a known command; dispatching Enter will
-    // fall through to send (no palette match). The key assertion: no writer
-    // refusal flash.
+    // The completion writer must not block /goal (a command it can't run):
+    // the arg-only @-edit stays untainted, so no writer refusal flashes.
     let _ = press_enter(&mut app);
     let flash = app.status_bar.flash_text().unwrap_or_default().to_owned();
     assert!(
         !flash.contains("wrote part of this"),
         "completion arg edit tainted a slash command: {flash}"
+    );
+}
+
+/// An @-completion edit on a partial head (`/go …`) still taints: `/go` is
+/// not a registered command, so Enter's palette fuzzy-matches it and the
+/// edit could retarget what runs. The exemption needs an exact head.
+#[test]
+fn an_at_edit_on_a_partial_head_still_taints() {
+    let mut app = test_app();
+    type_keys(&mut app, "/go @plu");
+    let start = app.input_box.buffer.value().find("@plu").unwrap();
+    let len = app.input_box.buffer.value().len();
+    let edit = InputEdit {
+        caller: named(only(Permission::Input)).owned_by(Arc::from(SECOND_WRITER)),
+        ..planned_edit(&app, start, len, "/home/fra/x")
+    };
+    apply_edit(&mut app, edit).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "/go /home/fra/x");
+    assert!(
+        !app.input_box.buffer.writers().is_empty(),
+        "a partial head is not a named command: the @-edit must taint"
     );
 }
 
@@ -9024,6 +9055,62 @@ fn a_plugin_rewriting_command_head_still_taints() {
     apply_edit(&mut app, edit).unwrap();
     let err = press_enter(&mut app).unwrap_err();
     assert!(err.contains("wrote part of this"), "{err}");
+}
+
+/// A plugin edit that leaves the typed head a mere prefix of a registered
+/// command still taints when it grows the head: `/usage` → `/usagex` off an
+/// edit. Enter resolves `/usagex` by fuzzy match, which can pick a
+/// different command than the head names, so the @-completion exemption
+/// must not cover a head change. An arg-only edit that leaves the head
+/// naming a registered command exactly stays untainted.
+#[test]
+fn a_plugin_growing_the_head_past_the_registered_name_still_taints() {
+    let mut app = test_app();
+    type_keys(&mut app, "/usage @plu");
+    let start = app.input_box.buffer.value().find("@plu").unwrap();
+    let len = app.input_box.buffer.value().len();
+    let edit = InputEdit {
+        caller: named(only(Permission::Input)).owned_by(Arc::from(SECOND_WRITER)),
+        ..planned_edit(&app, start, len, "/home/fra/x")
+    };
+    apply_edit(&mut app, edit).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "/usage /home/fra/x");
+    // Head unchanged, change confined to the @-fragment: untainted.
+    assert!(
+        app.input_box.buffer.writers().is_empty(),
+        "arg-only edit stays untainted"
+    );
+
+    // Growing the head itself (`/usage` → `/usagex`) is a head change: the
+    // palette fuzzy-matches it, so the edit could retarget what Enter runs.
+    let mut app = test_app();
+    type_keys(&mut app, "/usage");
+    let edit = InputEdit {
+        caller: named(only(Permission::Input)).owned_by(Arc::from(SECOND_WRITER)),
+        ..planned_edit(&app, 6, 6, "x")
+    };
+    apply_edit(&mut app, edit).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "/usagex");
+    assert!(
+        !app.input_box.buffer.writers().is_empty(),
+        "growing the head past a registered name taints"
+    );
+}
+
+/// The Enter-time refusal answers for the command the palette will actually
+/// run, not the head the text spells: `/yol` (a prefix) fuzzy-selects
+/// `/yolo`, and the writer is held to `/yolo`'s reach.
+#[test]
+fn enter_refusal_names_the_palette_selection_not_the_typed_head() {
+    let mut app = test_app();
+    write_as(&mut app, PARTIAL_YOLO, named(only(Permission::Input)));
+    let err = press_enter(&mut app).unwrap_err();
+    // /yol fuzzy-matches /yolo; the refusal must be /yolo's, not
+    // "unknown command '/yol'".
+    assert!(
+        err.contains(YOLO) && !err.contains("unknown command"),
+        "refusal names the palette's selection: {err}"
+    );
 }
 
 /// A plugin that fills arguments of `/cd` typed by the user — retargeting

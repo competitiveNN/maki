@@ -360,23 +360,31 @@ fn send_refusal(
 /// The exemption is narrow, because "arguments unchanged in meaning" is not
 /// decidable from text alone (`/cd proj` → `/cd /etc` keeps the head and
 /// retargets the command):
-/// - the head must already name a command (a bare `/` has no head to keep,
-///   and whatever word follows becomes the palette's fuzzy match);
+/// - the head must already name a command exactly (a bare `/` has no head to
+///   keep, and a partial head like `/go` is not a command yet — Enter's
+///   palette fuzzy-matches it, so an @-edit could retarget what runs);
 /// - the sent text must stay on one line (a newline hands the arguments a
 ///   second, easily scrolled-away line no single-line parse accounts for);
 /// - the change must be confined to the `@`-triggered completion being
 ///   accepted: it may only touch text at or after the last `@` in the
 ///   before-text, and may not add whitespace there. Any other argument
 ///   edit (redirecting `/cd`, rewriting a `/btw` prompt) joins the writers.
-fn control_changed(before: &str, after: &str) -> bool {
+fn control_changed(palette: &CommandPalette, before: &str, after: &str) -> bool {
     let (b, a) = (sent_text(before), sent_text(after));
     if b == a {
         return false;
     }
     fn head(s: &str) -> &str { s.split_whitespace().next().unwrap_or("") }
+    // The head must name a registered command exactly; otherwise Enter's
+    // palette fuzzy-matches the partial head and an @-edit could retarget
+    // what runs.
+    let h = head(b);
+    let head_is_command = h.starts_with('/')
+        && h.len() > 1
+        && palette.has_command(h);
     if b.starts_with('/')
         && a.starts_with('/')
-        && head(b).len() > 1
+        && head_is_command
         && head(b).eq_ignore_ascii_case(head(a))
         && !a.contains('\n')
         && is_at_completion(b, a)
@@ -1139,7 +1147,7 @@ impl App {
         let version = self.input_box.buffer.version();
         if version != edit.version || self.input_box.buffer.value() != before {
             let after = self.input_box.buffer.value();
-            if control_changed(&before, after) {
+            if control_changed(&self.command_palette, &before, after) {
                 self.input_box.buffer.add_writer(&edit.caller);
             }
         }

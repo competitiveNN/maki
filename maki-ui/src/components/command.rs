@@ -701,6 +701,12 @@ impl CommandPalette {
         })
     }
 
+    /// Whether {name} (with leading `/`) names a registered command exactly,
+    /// case-insensitively, never fuzzy.
+    pub(crate) fn has_command(&self, name: &str) -> bool {
+        self.find_item(name).is_some()
+    }
+
     /// Exact name lookup, case-insensitive like typing, but never fuzzy: an
     /// alias names one command on purpose, and a typo should report itself
     /// instead of running the closest neighbor.

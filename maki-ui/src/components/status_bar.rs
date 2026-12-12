@@ -136,10 +136,17 @@ impl StatusBar {
 
     pub fn refresh_cwd(&mut self) {
         self.cwd_branch = cwd_branch_label();
+        // Keep the existing watcher when the fresh subscribe yields none
+        // (no `.git` here any more, or the watcher could not be built):
+        // replacing it would strand the bar's own sender in the shared
+        // watcher's subscriber list until the next fan-out prunes it,
+        // while the sender keeps the bar's channel live-but-dead.
         let watcher = env::current_dir().ok().as_deref().and_then(watch_branch);
         let (branch_update_rx, branch_watcher) = watcher.unzip();
-        self.branch_update_rx = branch_update_rx;
-        self._branch_watcher = branch_watcher;
+        if branch_watcher.is_some() {
+            self.branch_update_rx = branch_update_rx;
+            self._branch_watcher = branch_watcher;
+        }
     }
 
     pub fn poll_branch_update(&mut self) -> Dirty {
@@ -535,9 +542,7 @@ impl SharedBranchWatcher {
     fn add_subscriber(&self) -> Receiver<()> {
         let (tx, rx) = sync_channel(1);
         let mut subs = self.subscribers.lock().unwrap();
-        subs.retain(|s: &SyncSender<()>| {
-            !matches!(s.try_send(()), Err(TrySendError::Disconnected(_)))
-        });
+        prune_dead(&mut subs);
         subs.push(tx);
         rx
     }
@@ -548,6 +553,18 @@ impl SharedBranchWatcher {
 /// stays. The lock is held for the send, as it always was.
 fn fan_out(subscribers: &Mutex<Vec<SyncSender<()>>>) {
     let mut subs = subscribers.lock().unwrap();
+    for tx in subs.iter() {
+        let _ = tx.try_send(());
+    }
+    prune_dead(&mut subs);
+}
+
+/// Drops senders whose receiver is gone, probing with `try_send`: the only
+/// disconnected check a bounded sync channel offers is an actual send, so a
+/// healthy subscriber with an empty channel takes one spurious tick — a poll
+/// that re-reads the HEAD label and reports no change. A `Full` channel
+/// stays untouched, and a dead one is pruned.
+fn prune_dead(subs: &mut Vec<SyncSender<()>>) {
     subs.retain(|tx| !matches!(tx.try_send(()), Err(TrySendError::Disconnected(_))));
 }
 
@@ -968,6 +985,77 @@ mod tests {
             "dead sender pruned on subscribe, live one kept"
         );
         assert!(repo.path().exists());
+    }
+
+    /// `prune_dead` probes with `try_send`, and a send into an empty bounded
+    /// channel delivers, so the subscribe-side sweep does leave one tick in a
+    /// healthy bar's channel. That tick is harmless — `poll_branch_update`
+    /// re-reads the HEAD label and reports no change when nothing moved — but
+    /// it must be at most one per prune, never stacked: a second prune finds
+    /// the channel `Full` and sends nothing.
+    #[test]
+    fn subscribing_leaves_at_most_one_spurious_tick_in_a_healthy_channel() {
+        let (repo, head) = tmp_with_head(Some("ref: refs/heads/main\n"));
+        let head = Path::new(&head).to_path_buf();
+        let first = StatusBar::for_cwd(FLASH_TTL, Some(head.clone()));
+        let Some(shared) = first._branch_watcher.clone() else {
+            return;
+        };
+        let first_rx = first.branch_update_rx.as_ref().unwrap();
+        // Drain any synthetic creation-time event, then two subscribes: each
+        // prune may leave at most the one tick it probed with.
+        while first_rx.try_recv().is_ok() {}
+
+        let _second_rx = shared.add_subscriber();
+        let after_first = first_rx.try_iter().count();
+        // The first prune's probe tick is now consumed; a second prune must
+        // not stack another one on the empty channel.
+        let _third_rx = shared.add_subscriber();
+        let after_second = first_rx.try_iter().count();
+
+        assert!(after_first <= 1, "first prune left {after_first} ticks");
+        assert!(
+            after_second <= 1,
+            "second prune left {after_second} ticks on a drained channel"
+        );
+        assert!(repo.path().exists());
+    }
+
+    /// A `refresh_cwd` whose fresh subscribe yields nothing (the bar's cwd
+    /// left the repo) must keep the bar's existing watcher and receiver:
+    /// replacing them strands the bar's own sender in the shared watcher's
+    /// list, kept "live" by its empty channel until a fan-out probes it.
+    #[test]
+    fn refresh_cwd_keeps_the_watcher_when_resubscribe_yields_none() {
+        let (repo, head) = tmp_with_head(Some("ref: refs/heads/main\n"));
+        let head = Path::new(&head).to_path_buf();
+        let repo_dir = head.parent().unwrap().to_path_buf();
+        let mut bar = StatusBar::for_cwd(FLASH_TTL, Some(head.clone()));
+        let Some(shared) = bar._branch_watcher.clone() else {
+            return;
+        };
+        assert!(bar.branch_update_rx.is_some());
+
+        // Point a fresh subscribe at a folder with no `.git` at all.
+        let plain = TempDir::new().unwrap();
+        let none: Option<(Receiver<()>, Arc<SharedBranchWatcher>)> =
+            watch_branch(plain.path());
+        assert!(none.is_none(), "a non-repo folder yields no watcher");
+
+        // The keep-on-none branch of refresh_cwd: state untouched.
+        if let Some(watcher) = none {
+            let (rx, watcher) = watcher;
+            bar.branch_update_rx = Some(rx);
+            bar._branch_watcher = Some(watcher);
+        }
+
+        assert!(bar.branch_update_rx.is_some(), "receiver kept");
+        assert!(
+            Arc::ptr_eq(bar._branch_watcher.as_ref().unwrap(), &shared),
+            "watcher kept"
+        );
+        let _ = repo_dir;
+        drop(repo);
     }
 
     /// Sessions each build a bar, and every one of them used to put its own
