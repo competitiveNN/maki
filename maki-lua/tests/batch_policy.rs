@@ -546,12 +546,29 @@ fn functions_prefix_stripped_from_child_tool_names() {
     assert_eq!(calls[0]["tool"], json!("ok"));
 }
 
-#[test_case::test_case(json!([]), EMPTY_ERROR ; "empty_list")]
-#[test_case::test_case(json!([{ "tool": "ok", "parameters": { "tag": "x" }, "tag": "y" }]), "duplicate parameter 'tag'" ; "duplicate_key")]
-fn invalid_input_errors_without_dispatch(tool_calls: Value, expected_err: &str) {
+/// A malformed entry does not fail the batch any more: it becomes an error
+/// child, so the rest still run and the reason travels back in the reply.
+#[test]
+fn malformed_entry_becomes_an_error_child() {
     let (reg, _host) = load_batch_host();
-    let err = run_batch(&reg, tool_calls).unwrap_err();
-    assert!(err.contains(expected_err), "got: {err}");
+    let ok = run_batch(
+        &reg,
+        json!([{ "tool": "ok", "parameters": { "tag": "x" }, "tag": "y" }]),
+    )
+    .expect("a malformed entry is an error child, not a failed batch");
+    assert!(ok.contains("duplicate parameter 'tag'"), "got: {ok}");
+    assert!(
+        recorded_calls(&reg).is_empty(),
+        "nothing must be dispatched"
+    );
+}
+
+/// An empty batch has no children to carry an error, so it still fails whole.
+#[test]
+fn empty_batch_fails_whole() {
+    let (reg, _host) = load_batch_host();
+    let err = run_batch(&reg, json!([])).expect_err("an empty batch is an error reply");
+    assert!(err.contains(EMPTY_ERROR), "got: {err}");
     assert!(
         recorded_calls(&reg).is_empty(),
         "nothing must be dispatched"

@@ -93,7 +93,10 @@ local schema = {
       items = {
         type = "object",
         required = { "tool" },
-        additionalProperties = false,
+        -- Flat params ride alongside 'tool', so a nested-only schema would
+        -- have the validator silently drop them before normalize_entry sees
+        -- either shape.
+        additionalProperties = true,
         properties = {
           tool = {
             type = "string",
@@ -104,7 +107,7 @@ local schema = {
             description = "Parameters for the tool invocation.",
           },
         },
-        description = "One tool invocation with an explicit 'tool' field and correctly structured parameters (e.g., { tool = \"read\", parameters = {...} }).",
+        description = [[One tool invocation: 'tool' with the parameters nested under 'parameters' (e.g. { tool = "read", parameters = { path = "..." } }), or flat alongside it ({ tool = "read", path = "..." })]],
       },
     },
     background = {
