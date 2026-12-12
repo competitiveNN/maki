@@ -16,13 +16,13 @@ use common::{
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{ToolContext, ToolRegistry};
 use maki_agent::{
-    AgentEvent, AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, SpanStyle,
-    ToolDoneEvent, ToolOutput,
+    AgentEvent, AgentMode, BufferSnapshot, CancelToken, CancelTrigger, Envelope, SharedBuf,
+    SpanStyle, ToolDoneEvent, ToolOutput,
 };
 use maki_lua::test_support::{
     BundledLoad, FAILED, ONE_TOOL, RUNNING, TOOL_MARK, load_source_as_bundled, runtime,
 };
-use maki_lua::{MoveOutcome, PluginError, PluginHost};
+use maki_lua::{MoveOutcome, PluginError, PluginHost, UiAction};
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
@@ -91,6 +91,9 @@ const SCENARIO_NO_SUMMARY: &str = "no_summary";
 const SCENARIO_NO_SUMMARY_THEN_RECOVER: &str = "no_summary_then_recover";
 const SCENARIO_PARKED: &str = "parked";
 const SCENARIO_PARKED_SECOND: &str = "parked_second";
+const EXPECTED_AS_ASKED: &str = "Started in the background as asked";
+/// A nested call still parks on its slow prompt; the timeout inside it must not move it.
+const SCENARIO_PARKED_SLOW: &str = "parked_slow";
 const SCENARIO_SESSION_ERROR: &str = "session_error";
 const SCENARIO_OPEN_PARKED: &str = "open_parked";
 
@@ -224,6 +227,16 @@ behaviors.parked = function(sess, msg)
   return park(sess.opts.name)
 end
 behaviors.parked_second = behaviors.parked
+
+behaviors.parked_slow = function(sess, msg)
+  for _ = 1, 120 do
+    maki.async.sleep(25)
+    if parked[sess.opts.name] then
+      return { text = "@PLAIN_TEXT@" }
+    end
+  end
+  return { text = "@PLAIN_TEXT@" }
+end
 
 maki.agent.session = function(ctx, opts)
   if opts == nil then
@@ -1163,4 +1176,125 @@ fn a_finished_task_shows_its_verdict_once(
     let shown = card_lines(&card);
     let shown_status = shown.first().and_then(|(line, _)| line.split(' ').next());
     assert_eq!(shown_status, status, "{shown:?}");
+}
+
+fn timed_input(extra: Value) -> Value {
+    let mut input = task_input(SCENARIO_PARKED, None);
+    for (k, v) in extra.as_object().unwrap() {
+        input[k.as_str()] = v.clone();
+    }
+    input
+}
+
+/// A model call whose chat is live, so it can move itself. A dropped
+/// trigger cancels the call and a dropped ui channel starves its task tab,
+/// so both stay bound while the call runs.
+struct ParkedCall {
+    reg: Arc<ToolRegistry>,
+    call: ModelCall,
+    _trigger: CancelTrigger,
+    _ui: UnboundedReceiver<UiAction>,
+    _host: PluginHost,
+    _chat: Chat,
+}
+
+/// Whether the handler has answered yet; an unanswered call has not moved.
+fn unanswered(call: &ParkedCall) -> bool {
+    call.call.result.try_recv().is_err()
+}
+
+fn parked_call(extra: Value) -> ParkedCall {
+    let (reg, mut host) = load_background_host();
+    let ui = host.take_ui_action_rx().expect("ui action channel");
+    let chat = Chat::live();
+    let (trigger, run) = CancelToken::new();
+    let call = ModelCall::start(&reg, &chat, &run, FIRST_CALL_ID, timed_input(extra));
+    ParkedCall {
+        reg,
+        call,
+        _trigger: trigger,
+        _ui: ui,
+        _host: host,
+        _chat: chat,
+    }
+}
+
+/// A foreground task that hits its timeout moves itself: the receipt is
+/// backgrounded and the subagent keeps running (still parked) behind it.
+#[test]
+fn a_timed_out_foreground_task_moves_to_the_background() {
+    let call = parked_call(json!({ "timeout": 1 }));
+    let receipt = call.call.finish();
+    assert!(receipt.backgrounded, "the timer moved nothing");
+    let receipt = reply_text(receipt);
+    assert!(receipt.starts_with(MOVED_RECEIPT), "{receipt}");
+    assert!(receipt.contains(EXPECTED_AS_ASKED), "{receipt}");
+    release(&call.reg, SCENARIO_PARKED);
+}
+
+/// `background = true` moves at once; the timeout inside it is a no-op.
+#[test]
+fn background_true_moves_before_the_timer() {
+    let call = parked_call(json!({ "timeout": 60, "background": true }));
+    let receipt = call.call.finish();
+    assert!(
+        receipt.backgrounded,
+        "background = true did not move at once"
+    );
+    let receipt = reply_text(receipt);
+    assert!(receipt.starts_with(MOVED_RECEIPT), "{receipt}");
+    release(&call.reg, SCENARIO_PARKED);
+}
+
+/// A `timeout` of 0 (or negative) disables the timer; omitting the param
+/// arms the 60 s default, which cannot fire while the test runs.
+#[test_case::test_case(json!({ "timeout": 0 }) ; "zero")]
+#[test_case::test_case(json!({ "timeout": -2 }) ; "negative")]
+#[test_case::test_case(json!({}) ; "omitted")]
+fn a_disabling_timeout_never_moves(extra: Value) {
+    let call = parked_call(extra);
+    wait(&call.reg, json!({ "parked": SCENARIO_PARKED }));
+    assert!(unanswered(&call), "the call moved at once");
+    release(&call.reg, SCENARIO_PARKED);
+    assert!(!call.call.finish().backgrounded);
+}
+
+/// A nested call has no id of its own, so its timeout can never move it;
+/// on a slow prompt it simply finishes in the foreground.
+#[test]
+fn a_nested_call_never_moves_on_its_timeout() {
+    let (reg, _host) = load_background_host();
+    let mut input = task_input(SCENARIO_PARKED_SLOW, None);
+    input["timeout"] = json!(1);
+    assert_eq!(
+        exec_tool(&reg, TASK_TOOL, input).expect("nested task failed"),
+        PLAIN_TEXT
+    );
+}
+
+#[test]
+fn the_timeout_param_is_gated_with_the_background_one() {
+    let advertised = |reg: &ToolRegistry| {
+        reg.get(TASK_TOOL).unwrap().tool.schema()["properties"]["timeout"].is_object()
+    };
+    let mut off = serde_json::Map::new();
+    off.insert("allow_background".into(), json!(false));
+    assert!(advertised(&load_background_host().0));
+    assert!(!advertised(&load_task_host_with_opts(off).0));
+}
+
+/// `timeout` is on the schema (number, with the default in its wording)
+/// where moves are on, like `background`.
+#[test]
+fn timeout_is_offered_where_moves_are_on() {
+    let (reg, _host) = load_background_host();
+    let schema = reg.get(TASK_TOOL).unwrap().tool.schema();
+    let timeout = &schema["properties"]["timeout"];
+    assert!(timeout.is_object(), "timeout is missing where moves are on");
+    assert_eq!(timeout["type"], json!("number"));
+    let desc = timeout["description"].as_str().unwrap_or("");
+    assert!(
+        desc.contains("default 60"),
+        "the default is not worded: {desc}"
+    );
 }

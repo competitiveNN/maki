@@ -138,6 +138,8 @@ maki.setup({
 })
 ```
 
+A foreground `task` also moves itself once it runs past its `timeout` in seconds (default 60; `0` disables it and a call's `timeout` overrides the plugin's `default_timeout`). The parent's turn stops waiting, the receipt reads `Started in the background as asked`, and the result arrives as a message. Where background moves are off (`--background-timeout 0`) the timeout does nothing: the task keeps running in the foreground and is never killed. Inside `batch` the timeout is likewise a no-op -- a nested call has no background slot of its own.
+
 Inside `batch`, a `background = true` call cannot move by itself. Once only such calls are still running, the whole batch moves.
 
 The batch receipt gives each running subagent its own task id. Each subagent's result names that id, including the last one, which comes back in the batch result. The table shows what each id reaches:

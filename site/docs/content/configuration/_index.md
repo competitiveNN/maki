@@ -376,6 +376,7 @@ maki.setup({
 | `allow_background` | boolean | `true` | - | Expose a `background` input that pushes subagent results to the chat when they finish. |
 | `allow_model` | boolean | `false` | - | Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves. |
 | `default_tier` | string | - | - | Model tier (`strong`, `medium` or `weak`) of a subagent whose task names none, capped at the session model's tier. Unset, it runs on the session model. |
+| `default_timeout` | integer | `60` | 0 | Seconds a foreground task may run before it moves to the background. A call's `timeout` param overrides it; 0 disables. |
 | `live` | boolean | `true` | - | Show what the subagent is doing on the task row while it runs. |
 | `live_lines` | integer | `4` | 1 | Lines of recent calls and text under the live card's status line, at most 12. |
 | `max_concurrent` | integer | `8` | 1 | Max concurrently running subagents. |

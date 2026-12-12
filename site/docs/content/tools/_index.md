@@ -216,6 +216,7 @@ Launch an autonomous subagent to perform tasks independently. Best combined with
 | `prompt` | string | yes | Detailed task prompt for the agent |
 | `subagent_type` | string | no | Subagent type: "research" (read-only, default) or "general" (can modify files) |
 | `thinking` | any | no | Thinking: off\|adaptive\|minimal\|low\|medium\|high\|xhigh\|max\|int budget. Omit to inherit parent; capped at parent. |
+| `timeout` | number | no | Seconds before a foreground task moves itself to the background; the result then arrives as a message. 0 disables. Where background moves are off, the task keeps running in the foreground (default 60). |
 
 ### `task_stop` {#task_stop}
 

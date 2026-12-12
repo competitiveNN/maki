@@ -37,6 +37,7 @@ Notes:
 2. The agent's result is not visible to the user. Summarize it in your response.
 3. Each invocation starts fresh - inline any needed context into the prompt.
 4. Tell it to return concise summaries with file:line refs, not full file contents.
+5. A foreground task running past its `timeout` seconds (default 60, 0 disables) moves itself to the background; the parent keeps working and the result arrives as a message. Use task_inspect to inspect a moved task.
 ]]
 
 local examples = {
@@ -82,7 +83,7 @@ local function handler(input, ctx)
   -- pcall so a raised error cannot leak the permit or the session: left to
   -- the garbage collector it keeps the subagent's event relay alive on an
   -- idle VM.
-  local foreground_note, permit
+  local foreground_note, permit, timer
   local run_in_background = Runner.allow_background and input.background == true
   local ok, out = pcall(function()
     -- A background task moves before it waits for a slot, so a full house
@@ -111,9 +112,36 @@ local function handler(input, ctx)
     if Runner.live then
       ctx:live_buf(card)
     end
+
+    -- Armed after the slot: the timeout measures run time, not slot wait.
+    -- Only a top-level call can move; a spawn (not a scoped run, whose 60 s
+    -- deadline would cap a long timeout) is cancelled when the handler returns.
+    local timeout_s = input.timeout
+    if timeout_s == nil and Runner.allow_background then
+      timeout_s = Runner.default_timeout
+    end
+    if
+      not run_in_background
+      and Runner.allow_background
+      and timeout_s ~= nil
+      and timeout_s > 0
+      and ctx:tool_use_id() ~= nil
+    then
+      local spawned, spawned_task = pcall(maki.async.spawn, function()
+        if pcall(maki.async.sleep, math.floor(timeout_s * 1000)) and not ctx:backgrounded() then
+          ctx:background()
+        end
+      end)
+      if spawned then
+        timer = spawned_task
+      end
+    end
     return Runner.run(sess, prepared, card)
   end)
 
+  if timer then
+    timer:cancel()
+  end
   sess:close(ok and out or { llm_output = tostring(out), is_error = true })
   if permit then
     permit:release()

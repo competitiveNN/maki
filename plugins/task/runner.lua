@@ -43,6 +43,11 @@ local opts = maki.api.register_options({
     default = true,
     desc = "Expose a `background` input that pushes subagent results to the chat when they finish.",
   },
+  default_timeout = {
+    default = 60,
+    min = 0,
+    desc = "Seconds a foreground task may run before it moves to the background. A call's `timeout` param overrides it; 0 disables.",
+  },
   allow_model = {
     default = false,
     desc = "Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves.",
@@ -107,11 +112,20 @@ if opts.allow_background then
     description = "Run in the background. The result arrives as a message. Set to true unless your next step needs the result. Launch all in one batch. Never sleep or poll, end your turn when idle.",
     needs_background = true,
   }
+  schema.properties.timeout = {
+    type = "number",
+    description = string.format(
+      "Seconds before a foreground task moves itself to the background; the result then arrives as a message. 0 disables. Where background moves are off, the task keeps running in the foreground (default %s)",
+      opts.default_timeout
+    ),
+    needs_background = true,
+  }
 end
 
 Runner.allow_background = opts.allow_background
 Runner.live = opts.live
 Runner.live_lines = opts.live_lines
+Runner.default_timeout = opts.default_timeout
 Runner.schema = schema
 
 local slots = maki.async.semaphore(opts.max_concurrent)
