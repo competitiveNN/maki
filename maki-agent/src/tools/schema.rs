@@ -612,9 +612,7 @@ fn walk(schema: &ParamSchema, value: Value, path: &mut JsonPath) -> Result<Value
         } => validate_enum(variants, aliases, hint, value, path),
         ParamSchema::Array { items, .. } => validate_array(items, value, path),
         ParamSchema::Object {
-            properties,
-            extra,
-            ..
+            properties, extra, ..
         } => validate_object(properties, *extra, value, path),
         ParamSchema::OpenObject { .. } => coerce_container(value, ParamKind::Object, path),
     }
@@ -1544,7 +1542,10 @@ mod tests {
         let recovered = try_from_json(&open).expect("round trip must parse");
         assert!(matches!(recovered, ParamSchema::Object { extra: true, .. }));
         let recovered = try_from_json(&strict).expect("round trip must parse");
-        assert!(matches!(recovered, ParamSchema::Object { extra: false, .. }));
+        assert!(matches!(
+            recovered,
+            ParamSchema::Object { extra: false, .. }
+        ));
     }
 
     #[test_case(ParamKind::String,  json!("hello"), json!(42)    ; "string_accepts_string_rejects_int")]
