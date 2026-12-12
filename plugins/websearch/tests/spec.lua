@@ -45,6 +45,18 @@ case("parse_sse_first_data_line_wins", function()
   eq(parse_sse_response(body), "first")
 end)
 
+case("parse_sse_data_without_space_after_colon", function()
+  -- SSE allows "data:{...}" with no space; requiring one dropped the event.
+  local body = 'data:{"jsonrpc":"2.0","result":{"content":[{"type":"text","text":"tight"}]}}\n'
+  eq(parse_sse_response(body), "tight")
+end)
+
+case("parse_sse_crlf_line_endings", function()
+  -- A trailing \r used to be captured into the JSON and broke the decode.
+  local body = make_sse("crlf result"):gsub("\n", "\r\n")
+  eq(parse_sse_response(body), "crlf result")
+end)
+
 case("parse_sse_empty_body", function()
   eq(parse_sse_response(""), NO_RESULTS_MSG)
 end)
@@ -152,6 +164,25 @@ case("providers_include_searxng_with_its_transport", function()
   assert(providers.searxng, "searxng missing from the provider table")
   eq(providers.searxng.transport, "searxng")
   eq(providers.searxng.env, "SEARXNG_BASE_URL")
+end)
+
+-- ── enabled_providers (the gate init.lua applies to `provider`) ──
+
+local enabled_providers = require("enabled_providers")
+
+case("enabled_providers_blank_allows_every_provider", function()
+  for name in pairs(providers) do
+    assert(enabled_providers.is_enabled("", name), name .. " must be allowed by a blank list")
+    assert(enabled_providers.is_enabled("   ", name), name .. " must be allowed by a padded blank")
+  end
+end)
+
+case("enabled_providers_restricts_to_the_listed_names", function()
+  local list = "exa, searxng ,kagi"
+  assert(enabled_providers.is_enabled(list, "exa"), "exa must be enabled")
+  assert(enabled_providers.is_enabled(list, "searxng"), "padding must be trimmed")
+  assert(enabled_providers.is_enabled(list, "kagi"), "kagi must be enabled")
+  eq(enabled_providers.is_enabled(list, "tavily"), false, "an unlisted provider must be disabled")
 end)
 
 -- ── kagi (POST /api/v1/search backend) ──

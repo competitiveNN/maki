@@ -31,9 +31,13 @@ end
 
 local function parse_sse_response(body)
   if type(body) ~= "string" then return NO_RESULTS_MSG end
-  for line in body:gmatch("[^\n]+") do
-    local data = line:match("^data: (.+)")
-    if data then
+  for raw in body:gmatch("[^\n]+") do
+    local line = raw:gsub("\r$", "")
+    -- SSE allows an optional single space after "data:" and CRLF endings;
+    -- "^data: (.+)" dropped no-space events and captured the trailing \r.
+    local data = line:match("^data:%s?(.*)$")
+    data = data and data:gsub("%s+$", "")
+    if data and data ~= "" then
       local parsed, parse_err = maki.json.decode(data, DECODE_OPTS)
       if type(parsed) ~= "table" then
         return nil, "SSE JSON parse error: " .. (parse_err or NOT_AN_OBJECT_MSG)

@@ -7,6 +7,7 @@ local parse_sse_response = require("parse_sse")
 local providers = require("providers")
 local searxng = require("searxng")
 local kagi = require("kagi")
+local enabled_providers = require("enabled_providers")
 local NOT_AN_OBJECT_MSG = require("constants").NOT_AN_OBJECT_MSG
 local truncate = require("maki.truncate")
 local ToolView = require("maki.tool_view")
@@ -19,9 +20,11 @@ local opts = maki.api.register_options(output_limits.extend({
     desc = 'Search backend: "exa" (default), "youcom" (You.com MCP), "kagi" (Kagi Search API, needs KAGI_API_KEY), or "searxng" (self-hosted).',
   },
   enabled_providers = {
-    default = "exa",
+    -- Blank means "all of them", which is the only default that leaves the gate
+    -- a no-op for a user who picks some other provider.
+    default = "",
     type = "string",
-    desc = "Comma-separated list of enabled providers for the parallel backend (e.g. 'exa,searxng,kagi')",
+    desc = "Comma-separated list of selectable providers (e.g. 'exa,searxng,kagi'); blank allows every provider.",
   },
   searxng_base_url = {
     default = "",
@@ -48,6 +51,29 @@ if not provider then
       .. '" (expected one of '
       .. table.concat(names, ", ")
       .. ")"
+  )
+end
+
+-- enabled_providers gates which backends may be picked. It was registered and
+-- never read, so a list that omitted the chosen provider changed nothing.
+local function check_enabled_names(list)
+  for entry in string.gmatch(list, '([^,]+)') do
+    local name = entry:match('^%s*(.-)%s*$')
+    -- A typo would otherwise surface as "the provider you want is disabled".
+    if name ~= '' and not providers[name] then
+      error('websearch: plugins.websearch.enabled_providers names an unknown provider "' .. name .. '"')
+    end
+  end
+end
+
+check_enabled_names(opts.enabled_providers)
+if not enabled_providers.is_enabled(opts.enabled_providers, opts.provider) then
+  error(
+    'websearch: provider "'
+      .. tostring(opts.provider)
+      .. '" is not selectable: plugins.websearch.enabled_providers = "'
+      .. tostring(opts.enabled_providers)
+      .. '" (leave it blank to allow every provider)'
   )
 end
 

@@ -18,4 +18,4 @@ local function is_enabled(enabled_providers, name)
   return false
 end
 
-return { is_enabled = is_enabled }
+return { is_enabled = is_enabled, trim = trim }
