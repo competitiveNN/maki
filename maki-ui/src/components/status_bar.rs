@@ -438,14 +438,22 @@ fn branch_watchers() -> &'static Mutex<HashMap<PathBuf, Weak<SharedBranchWatcher
     WATCHERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Watchers still held by at least one bar. A dead entry is only a `Weak` that
-/// has not been pruned yet, so it does not count.
+/// Live watchers for one git dir. Counting the whole registry would fold in
+/// whatever watcher a test running next door holds for the process repo, and
+/// tests share one process under plain `cargo test`.
 #[cfg(test)]
-fn watcher_count() -> usize {
+fn watcher_count_for(cwd: &Path) -> usize {
+    // Key it the way `subscribe_git_dir` does, or this counts a repo that
+    // never registered one.
+    let Some(key) = find_git_dir(cwd) else {
+        return 0;
+    };
+    let key = std::fs::canonicalize(&key).unwrap_or(key);
     branch_watchers()
         .lock()
         .unwrap()
-        .values()
+        .get(&key)
+        .into_iter()
         .filter(|weak| weak.strong_count() > 0)
         .count()
 }
@@ -932,7 +940,7 @@ mod tests {
         let head = Path::new(&head).to_path_buf();
 
         let first = StatusBar::for_cwd(FLASH_TTL, Some(head.clone()));
-        let second = StatusBar::for_cwd(FLASH_TTL, Some(head));
+        let second = StatusBar::for_cwd(FLASH_TTL, Some(head.clone()));
         // A watcher can be unavailable where inotify fd limits bite, and that
         // case is not what this test is about.
         let Some(shared) = first._branch_watcher.clone() else {
@@ -948,7 +956,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&shared), 1, "no bar is left holding it");
         drop(shared);
         assert_eq!(
-            watcher_count(),
+            watcher_count_for(&head),
             0,
             "the last bar for a repo takes its watcher down with it"
         );
@@ -969,8 +977,8 @@ mod tests {
         let here = Path::new(&repos.0.1).to_path_buf();
         let there = Path::new(&repos.1.1).to_path_buf();
 
-        let first = StatusBar::for_cwd(FLASH_TTL, Some(here));
-        let second = StatusBar::for_cwd(FLASH_TTL, Some(there));
+        let first = StatusBar::for_cwd(FLASH_TTL, Some(here.clone()));
+        let second = StatusBar::for_cwd(FLASH_TTL, Some(there.clone()));
         let Some(shared) = first._branch_watcher.clone() else {
             return;
         };
@@ -978,13 +986,15 @@ mod tests {
             !Arc::ptr_eq(&shared, second._branch_watcher.as_ref().unwrap()),
             "two repos share no watcher, each watches its own git dir"
         );
-        assert_eq!(watcher_count(), 2, "one watcher per repo");
+        assert_eq!(watcher_count_for(&here), 1, "this repo has its watcher");
+        assert_eq!(watcher_count_for(&there), 1, "the other repo has its own");
         drop((first, second, shared));
         assert_eq!(
-            watcher_count(),
+            watcher_count_for(&here),
             0,
             "each repo's last bar frees its watcher"
         );
+        assert_eq!(watcher_count_for(&there), 0);
         // The temp repos outlive the watchers that watched them, so removing
         // them cannot race one.
         drop(repos);
