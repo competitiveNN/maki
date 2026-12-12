@@ -14,6 +14,7 @@ local Runner = require("runner")
 if Runner.allow_background then
   require("message")
   require("wait")
+  require("inspect")
 end
 
 local DEFAULT_OUTPUT_LINES = 3

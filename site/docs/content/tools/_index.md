@@ -7,7 +7,7 @@ group = "Reference"
 
 # Tools
 
-Maki ships with 24 built-in tools in this reference (23 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
+Maki ships with 25 built-in tools in this reference (24 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
 
 **Permission** is the [plugin permission](/docs/lua-api/#plugin-permissions) a tool declares. A plugin must hold it to [hook](/docs/hooks/#rules) the tool or to give the tool to a `maki.agent` session. A tool marked none reaches nothing past the conversation. A tool marked undeclared may reach anything, so it costs every permission except `agent` and `input`.
 
@@ -251,6 +251,16 @@ Wait for a background task by id until it finishes, then return its final result
 |-----------|------|----------|-------------|
 | `id` | string | yes | Task id from its receipt |
 | `timeout` | number | no | Seconds to wait before giving up and letting the result arrive as a message. Omit to wait until the task finishes. |
+
+### `task_inspect` {#task_inspect}
+
+Inspect a background subagent by id: its activity (working, waiting or idle), how long since its last transcript message, and the tool calls still unanswered. Use it after a task moved to the background (timeout, Ctrl+B or background = true) to decide whether to keep waiting (task_wait), message it (task_message, with interrupt to cut a stuck step) or stop it (task_stop). A large idle time with a pending shell command usually means it is stuck on that command.
+
+**Permission:** undeclared
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `id` | string | yes | Task id from its receipt |
 
 ### `todo_write` {#todo_write}
 

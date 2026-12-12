@@ -183,6 +183,7 @@ declare maki: {
     wait: @checked (ctx: any, id: string, opts: any) -> (any, string?),
     send: @checked (ctx: any, id: string, text: string, opts: any) -> (any, string?),
     messages: @checked (ctx: any, id: string, opts: any) -> (any, string?),
+    inspect: @checked (ctx: any, id: string) -> (any, string?),
   },
   text: {
     html_to_markdown: @checked (html: string, opts: any) -> (string?, string?),

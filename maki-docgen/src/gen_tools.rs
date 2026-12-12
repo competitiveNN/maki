@@ -22,6 +22,7 @@ const UNDECLARED_REACH: &str = "undeclared";
 const OPTION_GATED_TOOLS: &[(&str, &str, &str)] = &[
     ("task", "allow_background", "task_message"),
     ("task", "allow_background", "task_wait"),
+    ("task", "allow_background", "task_inspect"),
 ];
 
 pub(crate) const SECTIONS: &[(&str, &[&str])] = &[
@@ -53,6 +54,7 @@ pub(crate) const SECTIONS: &[(&str, &[&str])] = &[
             "task_stop",
             "task_message",
             "task_wait",
+            "task_inspect",
             "todo_write",
             "memory",
             "skill",

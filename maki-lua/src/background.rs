@@ -530,6 +530,42 @@ impl BackgroundTasks {
             .ok_or_else(|| subagent_not_found(&entries, asker, id))
     }
 
+    /// The target `subagent` resolved, with the entry's own fields and the
+    /// running calls its transcript still awaits (see `task_inspect`).
+    pub(crate) fn subagent_ref(
+        &self,
+        asker: Option<MakiId>,
+        id: &str,
+        pending_ids: &[String],
+    ) -> Result<(BackgroundInfo, Arc<SessionControl>, Vec<String>), String> {
+        let entries = self.locked();
+        let Some(entry) = entries
+            .iter()
+            .filter(|e| e.info.id == id)
+            .find(|e| e.session_for(asker).is_some())
+        else {
+            return Err(subagent_not_found(&entries, asker, id));
+        };
+        let waiting_on = if entry.control.as_ref().unwrap().activity() == Activity::Waiting {
+            entries
+                .iter()
+                .filter(|e| {
+                    is_running_call(e)
+                        && e.info.id != id
+                        && pending_ids.iter().any(|pending| pending == &e.info.id)
+                })
+                .map(|e| e.info.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok((
+            entry.info.clone(),
+            Arc::clone(entry.control.as_ref().unwrap()),
+            waiting_on,
+        ))
+    }
+
     /// Sends to every live subagent `asker` reaches by `id`: its own id, or
     /// the moved call it is nested in, so a batch's id reaches each session
     /// in it. Returns the names of those it reached.

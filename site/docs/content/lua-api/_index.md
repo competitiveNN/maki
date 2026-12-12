@@ -6479,6 +6479,43 @@ if last and last.content[1].type == "text" then
 end
 ```
 
+---
+
+### `maki.task.inspect()` {#maki-task-inspect}
+
+```lua
+maki.task.inspect({ctx}, {id})
+```
+
+Reports a moved subagent's activity, idle time and unanswered tool calls,
+so its parent can decide whether to keep waiting or stop it. Resolved like
+`messages`: only a subagent the calling agent's run reached. A subagent
+waiting on calls it moved reports them in `waiting_on`.
+
+Requires the `session_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{ctx}` (`LuaCtx`) The tool handler's ctx.
+- `{id}` (`string`) Task id, from its receipt.
+
+**Returns:** (`table|nil`, `string|nil`) `{id, name, activity, last_message_at,
+  idle_secs?, started_at, running_secs, pending, pending_truncated?,
+  waiting_on}` or nil and an error. `activity` is `"working"`,
+  `"waiting"` (its answer waits on calls it moved) or `"idle"`.
+  `last_message_at` and `started_at` are Unix seconds (0 when the
+  transcript has no stamped message yet). `idle_secs` counts from the
+  last transcript message and is absent then. `pending` is the tool calls
+  with no result yet, `{id, name, input}` each, newest 16 when more are
+  out. `waiting_on` names the moved calls it waits on.
+
+**Example:**
+
+```lua
+local info, err = maki.task.inspect(ctx, input.id)
+if info and info.activity == "waiting" then print(info.waiting_on[1]) end
+```
+
 
 ## maki.text {#maki-text}
 

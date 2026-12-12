@@ -4,17 +4,20 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use maki_agent::SessionMailbox;
+use std::collections::HashSet;
+
+use maki_agent::{Activity, SessionMailbox};
 use maki_lua_macro::{lua_fn, lua_table};
-use maki_providers::RequestOptions;
+use maki_providers::{ContentBlock, Message, RequestOptions};
 use maki_storage::id::MakiId;
+use maki_storage::now_epoch;
 use mlua::{Either as LuaEither, Lua, LuaSerdeExt, Result as LuaResult, Table, UserDataRef, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::agent::{delivery, plugin_input};
 use crate::api::session::newest_messages_table;
 use crate::api::util::command::{TaskRequest, UiAction, ui_json_roundtrip};
-use crate::api::util::convert::TableExt;
+use crate::api::util::convert::{TableExt, json_to_lua_exact};
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::background::{BackgroundTasks, WaitOutcome};
@@ -28,6 +31,22 @@ const LAST_KEY: &str = "last";
 const NAME_KEY: &str = "name";
 const NAMES_SEP: &str = ", ";
 const TIMEOUT_KEY: &str = "timeout";
+const ACTIVITY_KEY: &str = "activity";
+const ID_KEY: &str = "id";
+const LAST_MESSAGE_AT_KEY: &str = "last_message_at";
+const IDLE_SECS_KEY: &str = "idle_secs";
+const PENDING_KEY: &str = "pending";
+const PENDING_TRUNCATED_KEY: &str = "pending_truncated";
+const STARTED_AT_KEY: &str = "started_at";
+const RUNNING_SECS_KEY: &str = "running_secs";
+const WAITING_ON_KEY: &str = "waiting_on";
+const INPUT_KEY: &str = "input";
+const WORKING_ACTIVITY: &str = "working";
+const WAITING_ACTIVITY: &str = "waiting";
+const IDLE_ACTIVITY: &str = "idle";
+/// Pending tool calls past this are dropped oldest-first; the rest still fit
+/// one llm_output.
+const MAX_PENDING: usize = 16;
 const KIND_KEY: &str = "kind";
 const OUTPUT_KEY: &str = "output";
 const FINISHED_KIND: &str = "finished";
@@ -339,6 +358,115 @@ async fn messages(
     ))
 }
 
+/// Newest answered-against stamp: the last message's `created_at` (epoch ms),
+/// scanned backwards past unstamped ones. 0 when none carries one.
+fn last_message_at(messages: &[Message]) -> u64 {
+    messages
+        .iter()
+        .rev()
+        .find_map(|message| message.created_at)
+        .map_or(0, |ms| ms / 1000)
+}
+
+struct Pending<'a> {
+    id: &'a str,
+    name: &'a str,
+    input: &'a serde_json::Value,
+}
+
+/// Tool calls no `ToolResult` anywhere answers, in transcript order.
+fn pending_calls<'a>(messages: &'a [Message]) -> Vec<Pending<'a>> {
+    let answered: HashSet<&str> = messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } if !answered.contains(id.as_str()) => Some(Pending { id, name, input }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Reports a moved subagent's activity, idle time and unanswered tool calls,
+/// so its parent can decide whether to keep waiting or stop it. Resolved like
+/// `messages`: only a subagent the calling agent's run reached. A subagent
+/// waiting on calls it moved reports them in `waiting_on`.
+///
+/// @param ctx LuaCtx The tool handler's ctx.
+/// @param id string Task id, from its receipt.
+/// @return (table|nil, string|nil) `{id, name, activity, last_message_at,
+///   idle_secs?, started_at, running_secs, pending, pending_truncated?,
+///   waiting_on}` or nil and an error. `activity` is `"working"`,
+///   `"waiting"` (its answer waits on calls it moved) or `"idle"`.
+///   `last_message_at` and `started_at` are Unix seconds (0 when the
+///   transcript has no stamped message yet). `idle_secs` counts from the
+///   last transcript message and is absent then. `pending` is the tool calls
+///   with no result yet, `{id, name, input}` each, newest 16 when more are
+///   out. `waiting_on` names the moved calls it waits on.
+/// @example
+/// local info, err = maki.task.inspect(ctx, input.id)
+/// if info and info.activity == "waiting" then print(info.waiting_on[1]) end
+#[lua_fn(guard = SessionRead)]
+async fn inspect(lua: Lua, ctx: UserDataRef<LuaCtx>, id: String) -> LuaResult<Pair<Table>> {
+    let asker = try_pair!(asker(&ctx, "maki.task.inspect"));
+    drop(ctx);
+    let registry = BackgroundTasks::of(&lua);
+    let probe = {
+        let control = try_pair!(registry.subagent(asker, &id));
+        Arc::clone(&control.transcript().load().messages)
+    };
+    let pending = pending_calls(&probe);
+    let pending_ids: Vec<String> = pending.iter().map(|call| call.id.to_owned()).collect();
+    let (info, control, waiting_on) = try_pair!(registry.subagent_ref(asker, &id, &pending_ids));
+    let now = now_epoch();
+    let last_at = last_message_at(&probe);
+    let activity = match control.activity() {
+        Activity::Running => WORKING_ACTIVITY,
+        Activity::Waiting => WAITING_ACTIVITY,
+        Activity::Idle => IDLE_ACTIVITY,
+    };
+    let out = lua.create_table()?;
+    out.set(ID_KEY, info.id.as_str())?;
+    out.set(NAME_KEY, info.name.as_str())?;
+    out.set(ACTIVITY_KEY, activity)?;
+    out.set(LAST_MESSAGE_AT_KEY, last_at)?;
+    if last_at > 0 {
+        out.set(IDLE_SECS_KEY, now.saturating_sub(last_at))?;
+    }
+    out.set(STARTED_AT_KEY, info.started_at)?;
+    out.set(RUNNING_SECS_KEY, now.saturating_sub(info.started_at))?;
+    let kept = pending.len().saturating_sub(MAX_PENDING);
+    let calls = lua.create_table_with_capacity(pending.len() - kept, 0)?;
+    for (index, call) in pending[kept..].iter().enumerate() {
+        let row = lua.create_table_with_capacity(0, 3)?;
+        row.set(ID_KEY, call.id)?;
+        row.set(NAME_KEY, call.name)?;
+        row.set(INPUT_KEY, json_to_lua_exact(&lua, call.input)?)?;
+        calls.raw_set(index + 1, row)?;
+    }
+    calls.set_metatable(Some(lua.array_metatable()))?;
+    out.set(PENDING_KEY, calls)?;
+    if kept > 0 {
+        out.set(PENDING_TRUNCATED_KEY, true)?;
+    }
+    let waiting = lua.create_table_with_capacity(waiting_on.len(), 0)?;
+    for (index, call) in waiting_on.iter().enumerate() {
+        waiting.raw_set(index + 1, call.as_str())?;
+    }
+    waiting.set_metatable(Some(lua.array_metatable()))?;
+    out.set(WAITING_ON_KEY, waiting)?;
+    Ok((Some(out), None))
+}
+
 lua_table! {
     /// The subagents of the focused session and their transcripts. Tasks are
     /// spawned by the `task` tool and addressed by an id that survives a reload.
@@ -349,7 +477,8 @@ lua_table! {
         tx: Option<UnboundedSender<UiAction>>,
         perms: &PluginPermissions,
     ),
-    DOCS [list(tx), focus(tx), remove(perms, tx), stop(tx), wait, send, messages(perms)]
+    DOCS [list(tx), focus(tx), remove(perms, tx), stop(tx), wait, send, messages(perms),
+        inspect(perms)]
 }
 
 #[cfg(test)]
@@ -365,8 +494,14 @@ mod tests {
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
 
+    use crate::background::{BackgroundInfo, BackgroundTask, Fire, Kind};
     use crate::runtime::{TaskCell, TaskScope, run_command_scoped};
+    use maki_agent::AgentMode;
     use maki_agent::cancel::CancelToken;
+    use maki_agent::tools::test_support::{stub_ctx_with, stub_seed};
+    use maki_agent::{SessionControl, SessionMailbox};
+    use maki_providers::{ContentBlock, Message, Role};
+    use maki_storage::sessions::HistorySnapshot;
 
     const TASK_ID: &str = "toolu_01";
     const DONE_ID: &str = "toolu_02";
@@ -633,6 +768,275 @@ mod tests {
         );
         assert_eq!(globals.get::<u32>("list_calls").unwrap(), 2);
     }
+
+    const PENDING_ID: &str = "toolu_pending";
+    const ANSWERED_ID: &str = "toolu_answered";
+    const STAMP_MS: u64 = 1_700_000_100_900;
+    const OLDER_STAMP_MS: u64 = 1_700_000_000_000;
+
+    fn use_block(id: &str, name: &str) -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: id.into(),
+            name: name.into(),
+            input: json!({ "command": name }),
+            thought_signature: None,
+            input_error: None,
+        }
+    }
+
+    fn result_block(id: &str) -> ContentBlock {
+        ContentBlock::ToolResult {
+            tool_use_id: id.into(),
+            content: "ok".into(),
+            is_error: false,
+            loaded_tools: Vec::new(),
+        }
+    }
+
+    fn stamped(role: Role, content: Vec<ContentBlock>, created_at: Option<u64>) -> Message {
+        Message {
+            role,
+            content,
+            created_at,
+            ..Default::default()
+        }
+    }
+
+    fn ids<'a>(pending: &[Pending<'a>]) -> Vec<&'a str> {
+        pending.iter().map(|call| call.id).collect()
+    }
+
+    #[test]
+    fn pending_excludes_answered_calls_anywhere() {
+        let messages = vec![
+            stamped(
+                Role::Assistant,
+                vec![
+                    use_block(ANSWERED_ID, "read"),
+                    use_block(PENDING_ID, "bash"),
+                ],
+                Some(STAMP_MS),
+            ),
+            stamped(Role::User, vec![result_block(ANSWERED_ID)], None),
+        ];
+        let pending = pending_calls(&messages);
+        assert_eq!(ids(&pending), [PENDING_ID]);
+        assert_eq!(pending[0].name, "bash");
+    }
+
+    #[test]
+    fn pending_keeps_transcript_order_and_duplicates() {
+        let messages = vec![
+            stamped(Role::Assistant, vec![use_block(PENDING_ID, "bash")], None),
+            stamped(Role::Assistant, vec![use_block(PENDING_ID, "bash")], None),
+            stamped(Role::User, vec![result_block("orphan")], None),
+        ];
+        assert_eq!(ids(&pending_calls(&messages)), [PENDING_ID, PENDING_ID]);
+        assert!(pending_calls(&[]).is_empty());
+    }
+
+    #[test_case(None, 0 ; "empty")]
+    #[test_case(Some(vec![stamped(Role::User, vec![], None)]), 0 ; "unstamped")]
+    #[test_case(
+        Some(vec![stamped(Role::User, vec![], Some(STAMP_MS))]),
+        STAMP_MS / 1000 ; "millis_to_secs"
+    )]
+    #[test_case(
+        Some(vec![
+            stamped(Role::User, vec![], Some(OLDER_STAMP_MS)),
+            stamped(Role::Assistant, vec![], None),
+        ]),
+        OLDER_STAMP_MS / 1000 ; "scans_past_unstamped_tail"
+    )]
+    #[test_case(
+        Some(vec![
+            stamped(Role::User, vec![], Some(OLDER_STAMP_MS)),
+            stamped(Role::Assistant, vec![], Some(STAMP_MS)),
+        ]),
+        STAMP_MS / 1000 ; "newest_stamp_wins"
+    )]
+    fn last_message_at_picks_the_newest_stamp(messages: Option<Vec<Message>>, expected: u64) {
+        let messages = messages.unwrap_or_default();
+        assert_eq!(last_message_at(&messages), expected);
+    }
+
+    const INSPECT_CALL_ID: &str = "toolu_inspect";
+    const CALL_ID_T: &str = "toolu_task";
+    const UNKNOWN_ID: &str = "toolu_missing";
+
+    fn inspect_control(has_stamps: bool) -> Arc<SessionControl> {
+        let control = Arc::new(SessionControl::default());
+        let messages = if has_stamps {
+            vec![
+                stamped(Role::User, vec![], Some(OLDER_STAMP_MS)),
+                stamped(
+                    Role::Assistant,
+                    vec![
+                        use_block(ANSWERED_ID, "read"),
+                        use_block(PENDING_ID, "bash"),
+                    ],
+                    Some(STAMP_MS),
+                ),
+                stamped(Role::User, vec![result_block(ANSWERED_ID)], None),
+            ]
+        } else {
+            vec![stamped(
+                Role::User,
+                vec![use_block(PENDING_ID, "bash")],
+                None,
+            )]
+        };
+        control
+            .transcript()
+            .store(Arc::new(HistorySnapshot::new(messages)));
+        control
+    }
+
+    fn call_entry(
+        chat: MakiId,
+        id: &str,
+        name: &str,
+        tool: &str,
+        control: Option<Arc<SessionControl>>,
+        mailbox: Option<SessionMailbox>,
+        started_at: u64,
+    ) -> BackgroundTask {
+        BackgroundTask {
+            info: BackgroundInfo {
+                id: id.to_owned(),
+                plugin: Arc::from("test"),
+                name: name.to_owned(),
+                kind: Kind::Call {
+                    tool: Arc::from(tool),
+                },
+                started_at,
+                cost: None,
+            },
+            session: chat,
+            task: None,
+            stopped: None,
+            control,
+            replied: false,
+            cancel: Fire::Owned(CancelToken::new().0),
+            mailbox,
+        }
+    }
+
+    /// A lua with the task table seeded like a coordinator's moved `task`
+    /// call: a live chat, a handler ctx reading the chat's mailbox, and the
+    /// registry holding the call entry (with {control}) plus, when
+    /// {with_sibling}, a running `bash` sibling call in the same chat.
+    fn inspect_lua(control: Arc<SessionControl>, with_sibling: bool) -> (Lua, MakiId) {
+        let lua = Lua::new();
+        let chat = MakiId::generate();
+        let mailbox = SessionMailbox::register(chat);
+        let _seed = mailbox.publish_seed(stub_seed(chat));
+        let task = create_task_table(&lua, None, &PluginPermissions::trusted()).unwrap();
+        lua.globals().set("task", task).unwrap();
+        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(INSPECT_CALL_ID));
+        ctx.mailbox = Some(mailbox.clone());
+        let ctx = lua.create_userdata(LuaCtx::handler(&ctx)).unwrap();
+        lua.globals().set("ctx", ctx).unwrap();
+        let registry = crate::background::BackgroundTasks::of(&lua);
+        registry
+            .register(call_entry(
+                chat,
+                CALL_ID_T,
+                SUBAGENT_NAME,
+                "task",
+                Some(control),
+                Some(mailbox.clone()),
+                OLDER_STAMP_MS / 1000,
+            ))
+            .unwrap();
+        if with_sibling {
+            registry
+                .register(call_entry(
+                    chat,
+                    PENDING_ID,
+                    "run tests",
+                    "bash",
+                    None,
+                    Some(mailbox),
+                    OLDER_STAMP_MS / 1000,
+                ))
+                .unwrap();
+        }
+        (lua, chat)
+    }
+
+    async fn inspect_call(lua: &Lua, id: &str) -> (Option<Table>, Option<String>) {
+        lua.globals().set("inspect_id", id).unwrap();
+        lua.load("return task.inspect(ctx, inspect_id)")
+            .eval_async()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn inspect_reads_a_moved_subagent() {
+        let (lua, _chat) = inspect_lua(inspect_control(true), true);
+        let (info, err) = inspect_call(&lua, CALL_ID_T).await;
+        assert_eq!(err, None);
+        let info = info.expect("inspect succeeds");
+        assert_eq!(info.get::<String>("id").unwrap(), CALL_ID_T);
+        assert_eq!(info.get::<String>("name").unwrap(), SUBAGENT_NAME);
+        assert_eq!(info.get::<String>("activity").unwrap(), "idle");
+        assert_eq!(info.get::<u64>("last_message_at").unwrap(), STAMP_MS / 1000);
+        assert!(info.get::<u64>("idle_secs").unwrap() > 0);
+        assert_eq!(
+            info.get::<u64>("started_at").unwrap(),
+            OLDER_STAMP_MS / 1000
+        );
+        assert!(info.get::<u64>("running_secs").unwrap() > 0);
+        let pending: Table = info.get("pending").unwrap();
+        assert_eq!(pending.raw_len(), 1);
+        let call: Table = pending.get(1).unwrap();
+        assert_eq!(call.get::<String>("id").unwrap(), PENDING_ID);
+        assert_eq!(call.get::<String>("name").unwrap(), "bash");
+        let input: Table = call.get("input").unwrap();
+        assert_eq!(input.get::<String>("command").unwrap(), "bash");
+        assert!(!info.contains_key("pending_truncated").unwrap());
+        let waiting_on: Table = info.get("waiting_on").unwrap();
+        assert_eq!(waiting_on.raw_len(), 0, "idle awaits nothing");
+    }
+
+    #[tokio::test]
+    async fn inspect_without_a_stamp_omits_idle_secs() {
+        let (lua, _chat) = inspect_lua(inspect_control(false), false);
+        let (info, err) = inspect_call(&lua, CALL_ID_T).await;
+        assert_eq!(err, None);
+        let info = info.expect("inspect succeeds");
+        assert_eq!(info.get::<u64>("last_message_at").unwrap(), 0);
+        assert!(!info.contains_key("idle_secs").unwrap());
+    }
+
+    #[tokio::test]
+    async fn inspect_unknown_id_lists_the_running_subagents() {
+        let (lua, _chat) = inspect_lua(inspect_control(true), true);
+        let (info, err) = inspect_call(&lua, UNKNOWN_ID).await;
+        assert!(info.is_none());
+        let err = err.expect("an error");
+        assert!(err.contains("no running background subagent"), "{err}");
+        assert!(err.contains(CALL_ID_T), "{err}");
+    }
+
+    #[tokio::test]
+    async fn inspect_refuses_another_runs_subagent() {
+        let (lua, _chat) = inspect_lua(inspect_control(true), false);
+        let stranger = SessionMailbox::register(MakiId::generate());
+        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(INSPECT_CALL_ID));
+        ctx.mailbox = Some(stranger);
+        let ctx = lua.create_userdata(LuaCtx::handler(&ctx)).unwrap();
+        lua.globals().set("ctx", ctx).unwrap();
+        let (info, err) = inspect_call(&lua, CALL_ID_T).await;
+        assert!(info.is_none());
+        let err = err.expect("an error");
+        assert!(err.contains("no running background subagent"), "{err}");
+        assert!(err.contains("none running"), "{err}");
+    }
+
+    /// Runs `plugins/task/picker.lua` against a fake `maki` that lists the main
 
     /// Runs `plugins/task/picker.lua` against a fake `maki` that lists the main
     /// chat, then {task_ids} in spawn order and, when {with_job}, one shared

@@ -73,6 +73,7 @@ return {
   ["maki.session.subagents"] = true,
   ["maki.session.windows"] = true,
   ["maki.task.focus"] = true,
+  ["maki.task.inspect"] = true,
   ["maki.task.list"] = true,
   ["maki.task.messages"] = true,
   ["maki.task.remove"] = true,

@@ -44,6 +44,10 @@ const MOVER_RECEIPT: &str = "mover moved";
 const MOVER_FINAL: &str = "true: nil";
 const DEFAULT_SLOTS: u64 = 8;
 const MESSAGE_TOOL: &str = "task_message";
+const INSPECT_TOOL: &str = "task_inspect";
+const INSPECT_CALL_ID: &str = "toolu_inspect";
+const INSPECTED: &str = "is working";
+const INSPECT_UNKNOWN: &str = "no running background subagent with id";
 const STOP_TOOL: &str = "task_stop";
 const MESSAGE_CALL_ID: &str = "toolu_message";
 const MESSAGE: &str = "the user added an IOC, check it too";
@@ -223,6 +227,13 @@ fn message(host: &Host, chat: MakiId, id: &str, interrupt: bool) -> (String, boo
         json!({ "id": id, "message": MESSAGE, "interrupt": interrupt }),
         &ctx,
     ))
+}
+
+/// Inspects task {id} as a model call of chat {chat}.
+fn inspect(host: &Host, chat: MakiId, id: &str) -> (String, bool) {
+    let (_run, run_token) = CancelToken::new();
+    let (ctx, _events) = call_ctx(&host.reg, chat, &run_token, INSPECT_CALL_ID);
+    done_text(&exec(&host.reg, INSPECT_TOOL, json!({ "id": id }), &ctx))
 }
 
 fn assert_refused(host: &Host, chat: MakiId, id: &str) {
@@ -453,6 +464,69 @@ fn ctx_background_without_a_seed_names_the_cause(session_up: bool, reason: &str)
 
     assert!(!result.backgrounded);
     assert_eq!(done_text(&result), (format!("nil: {reason}"), false));
+}
+
+/// Inspecting a running background task reports it by name and id, with
+/// nothing pending and nothing waited on.
+#[test]
+fn inspect_reports_a_running_background_task() {
+    let mut host = Host::task(Arc::new(ToolRegistry::new()));
+    let chat = Chat::live();
+    let parked = Parked::new(RESULT);
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, _events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx.provider = Arc::clone(&parked.provider);
+
+    assert!(exec(&host.reg, TASK_TOOL, task_input(), &ctx).backgrounded);
+    parked.wait_started();
+
+    let (output, failed) = inspect(&host, chat.id, CALL_ID);
+    assert!(!failed, "{output}");
+    assert!(
+        output.contains(&format!("{NAME} ({CALL_ID}) {INSPECTED}")),
+        "{output}"
+    );
+    assert!(output.contains("Running for "), "{output}");
+    assert!(!output.contains("Pending tool calls"), "{output}");
+    assert!(!output.contains("Waiting on:"), "{output}");
+
+    parked.release.send(()).unwrap();
+    assert_eq!(done_text(&host.task_done()), (RESULT.to_owned(), false));
+}
+
+/// An unknown id and another chat's task both read as not running here, and
+/// the error names the chat's own running tasks.
+#[test]
+fn inspect_refuses_tasks_the_caller_cannot_reach() {
+    let host = Host::task(Arc::new(ToolRegistry::new()));
+    let chat = Chat::live();
+    let other = Chat::live();
+    let parked = Parked::new(RESULT);
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, _events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx.provider = Arc::clone(&parked.provider);
+
+    assert!(exec(&host.reg, TASK_TOOL, task_input(), &ctx).backgrounded);
+    parked.wait_started();
+
+    let (output, failed) = inspect(&host, other.id, CALL_ID);
+    assert!(failed && output.starts_with(INSPECT_UNKNOWN), "{output}");
+    assert!(output.contains("none running"), "{output}");
+    let (output, failed) = inspect(&host, chat.id, SECOND_CALL_ID);
+    assert!(failed && output.starts_with(INSPECT_UNKNOWN), "{output}");
+    assert!(output.contains(CALL_ID), "{output}");
+
+    parked.release.send(()).unwrap();
+}
+
+/// Without `allow_background` the tool is not even offered, like
+/// `task_message`.
+#[test]
+fn inspect_is_not_offered_without_allow_background() {
+    let host = Host::task_with_opts(Arc::new(ToolRegistry::new()), false, DEFAULT_SLOTS);
+
+    assert!(host.reg.get(INSPECT_TOOL).is_none());
+    assert!(host.reg.get("task_message").is_none());
 }
 
 /// The receipt names the id `task_message` takes, and the subagent reads the
