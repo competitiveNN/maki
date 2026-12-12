@@ -2708,12 +2708,18 @@ where
             .retain(|id, _| keep.contains(id.as_str()));
     }
 
-    /// Whether the state is unreachable from the transcript: an id a result
-    /// block holds is not a call id, so it cannot be compared directly. A task
-    /// tab lists, or a plugin task running beside it, stays.
+    /// Whether the state is reachable from the transcript: an id a result
+    /// block holds is not a call id, so it cannot be compared directly. A
+    /// still-running run (or a plugin run beside the chat) stays listed; a
+    /// finished non-plugin run counts only when a remaining turn names its
+    /// call — counting it live merely because it is listed would strand it
+    /// forever, since `prune_orphans` keeps it only while running.
     fn reachable(&self, messages: &[M], id: &str, tool_ids: &impl Fn(&M) -> Vec<String>) -> bool {
         messages.iter().any(|m| tool_ids(m).iter().any(|t| t == id))
-            || self.subagents.iter().any(|sa| sa.tool_use_id == id)
+            || self
+                .subagents
+                .iter()
+                .any(|sa| sa.tool_use_id == id && (sa.ended_at.is_none() || sa.plugin.is_some()))
     }
 
     /// Whether state is unreachable from the transcript. A call whose result
@@ -3270,6 +3276,61 @@ mod tests {
 
         assert!(session.tool_outputs().contains_key("kept"));
         assert!(!session.tool_outputs().contains_key("orphan"));
+    }
+
+    /// A finished run whose id no remaining turn names as a call: a
+    /// workflow session's synthetic id, which no ToolDone matches. Its
+    /// transcript, listing and inner outputs are unreachable after a
+    /// compaction shrink, so all of it goes — `has_orphan_tool_state` must
+    /// not count a finished run live merely because it is still listed,
+    /// or it rides every rewrite and archive forever.
+    #[test]
+    fn checkpoint_adoption_prunes_a_finished_task_compaction_dropped() {
+        fn ids(m: &Value) -> Vec<String> {
+            m.as_str().into_iter().map(str::to_owned).collect()
+        }
+        let mut plain: TestSession = Session::new("model", "/p");
+        plain.push_message("kept".into());
+        plain.push_message("dropped".into());
+        plain.subagent_messages.insert(
+            "task-done".into(),
+            Arc::new(vec![Value::from("inner-tool")]),
+        );
+        plain.subagents.push(StoredSubagent {
+            tool_use_id: "task-done".into(),
+            name: "worker".into(),
+            model: None,
+            thinking: None,
+            fast: false,
+            plugin: None,
+            cost: None,
+            started_at: None,
+            ended_at: Some(1),
+        });
+        plain.insert_tool_output("task-done".into(), Arc::new(Value::Null));
+        plain.insert_tool_output("inner-tool".into(), Arc::new(Value::Null));
+        let mut session = Arc::new(plain);
+        let snapshot = HistorySnapshot::new(vec![Value::from("kept")]);
+        let meta = session.meta.clone();
+
+        Session::checkpoint(&mut session, Some(&snapshot), meta, Value::Null, ids);
+
+        assert!(
+            !session.subagent_messages().contains_key("task-done"),
+            "unreachable finished task transcript must prune"
+        );
+        assert!(
+            session.subagents().is_empty(),
+            "unreachable finished task must leave the listing"
+        );
+        assert!(
+            !session.tool_outputs().contains_key("task-done"),
+            "unreachable finished task output must prune"
+        );
+        assert!(
+            !session.tool_outputs().contains_key("inner-tool"),
+            "unreachable finished task inner output must prune"
+        );
     }
 
     /// A task moved to the background saves its transcript only when the
