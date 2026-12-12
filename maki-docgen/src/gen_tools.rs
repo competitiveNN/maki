@@ -19,7 +19,10 @@ const INERT_REACH: &str = "none";
 const UNDECLARED_REACH: &str = "undeclared";
 /// Tools a plugin registers only when one of its boolean options is on, as
 /// (plugin, option, tool).
-const OPTION_GATED_TOOLS: &[(&str, &str, &str)] = &[("task", "allow_background", "task_message")];
+const OPTION_GATED_TOOLS: &[(&str, &str, &str)] = &[
+    ("task", "allow_background", "task_message"),
+    ("task", "allow_background", "task_wait"),
+];
 
 pub(crate) const SECTIONS: &[(&str, &[&str])] = &[
     (
@@ -49,6 +52,7 @@ pub(crate) const SECTIONS: &[(&str, &[&str])] = &[
             "task",
             "task_stop",
             "task_message",
+            "task_wait",
             "todo_write",
             "memory",
             "skill",

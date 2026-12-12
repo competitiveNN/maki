@@ -965,7 +965,9 @@ mod tests {
     fn self_close_takes_nucleos_pools_with_it(readable: bool) {
         let (mut picker, index) = readable_picker(readable);
         index.publish(Vec::new(), true);
-        picker.tick();
+        // The pool teardown is done by tick() itself; this test asserts the
+        // teardown, not what tick reported.
+        let _ = picker.tick();
         assert!(picker.session.is_none());
 
         assert!(
