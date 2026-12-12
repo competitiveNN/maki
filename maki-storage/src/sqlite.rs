@@ -17,6 +17,11 @@ pub struct Database {
     conn: Connection,
 }
 
+/// Page cache per connection (KiB, negative = KiB). Small: DBs hold few rows.
+const SQLITE_CACHE_KIB: i32 = 512;
+/// Cap memory-mapped I/O for reads. File-backed pages, not anonymous heap.
+const SQLITE_MMAP_BYTES: i64 = 64 * 1024 * 1024;
+
 impl Database {
     /// Open (or create) a SQLite database at `path`, enabling WAL mode.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
@@ -24,15 +29,19 @@ impl Database {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
-        conn.execute_batch(
+        conn.execute_batch(&format!(
             "PRAGMA journal_mode = WAL; \
              PRAGMA synchronous = NORMAL; \
              PRAGMA foreign_keys = ON; \
-             PRAGMA cache_size = -512; \
+             PRAGMA cache_size = -{cache_kib}; \
              PRAGMA journal_size_limit = 4194304; \
              PRAGMA wal_autocheckpoint = 1000; \
-             PRAGMA temp_store = file; PRAGMA busy_timeout = 5000;",
-        )?;
+             PRAGMA temp_store = file; \
+             PRAGMA mmap_size = {mmap}; \
+             PRAGMA busy_timeout = 5000;",
+            cache_kib = SQLITE_CACHE_KIB,
+            mmap = SQLITE_MMAP_BYTES,
+        ))?;
         debug!(path = %path.display(), "opened sqlite database in WAL mode");
         Ok(Self { conn })
     }
@@ -385,7 +394,15 @@ mod tests {
             .query_one("PRAGMA cache_size", &[], |r| r.get(0))
             .unwrap()
             .unwrap();
-        assert_eq!(cache, -512);
+        assert_eq!(cache, -(SQLITE_CACHE_KIB as i64));
+        let mmap: i64 = db
+            .query_one("PRAGMA mmap_size", &[], |r| r.get(0))
+            .unwrap()
+            .unwrap();
+        // A no-op on platforms without mmap support returns the stored value
+        // on SQLite builds that accept it; either 0 or the cap is valid, but
+        // the pragma must not fail open.
+        assert!(mmap == 0 || mmap == SQLITE_MMAP_BYTES);
     }
 
     #[test]

@@ -1837,6 +1837,13 @@ where
     })?;
 
     rekey_bare_usage(&model, &mut usage_by_spec, usage_by_model);
+    messages.shrink_to_fit();
+    tool_outputs.shrink_to_fit();
+    subagent_messages.shrink_to_fit();
+    subagents.shrink_to_fit();
+    meta.session_rules.shrink_to_fit();
+    meta.pending_background.shrink_to_fit();
+    meta.queued_messages.shrink_to_fit();
 
     Ok(Session {
         version: SESSION_VERSION,
@@ -2229,9 +2236,27 @@ where
 {
     let file = File::open(path).map_err(StorageError::from)?;
     let _intern = crate::intern::Scope::enter();
-    let reader = BufReader::new(file);
+    // Large capacity: JSONL lines can be multi-MB (tool outputs/images) and
+    // the default 8KB BufReader would issue many tiny reads per line.
+    let reader = BufReader::with_capacity(256 * 1024, file);
     let mut session: Session<M, U, T> = load_jsonl_reader(reader, &path.display().to_string())?;
     session.title = normalize_title(&session.title);
+    // Freshly loaded: unique Arcs, but avoid Clone bounds from make_mut.
+    if let Some(v) = Arc::get_mut(&mut session.messages) {
+        v.shrink_to_fit();
+    }
+    session.tool_outputs.shrink_to_fit();
+    for msgs in session.subagent_messages.values_mut() {
+        if let Some(v) = Arc::get_mut(msgs) {
+            v.shrink_to_fit();
+        }
+    }
+    session.subagent_messages.shrink_to_fit();
+    session.usage_by_spec.shrink_to_fit();
+    session.subagents.shrink_to_fit();
+    session.meta.session_rules.shrink_to_fit();
+    session.meta.pending_background.shrink_to_fit();
+    session.meta.queued_messages.shrink_to_fit();
     Ok(session)
 }
 
@@ -2425,6 +2450,8 @@ where
         if drops_messages(&self.messages, &messages) {
             self.sealed_by = SealedBy::Compaction;
         }
+        let mut messages = messages;
+        messages.shrink_to_fit();
         self.messages = Arc::new(messages);
         self.touch_messages();
         self.rewrite_messages();
@@ -4541,6 +4568,23 @@ mod tests {
         let msgs = &session.messages;
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs.capacity(), 3);
+    }
+
+    /// Loaded sessions should not retain Vec growth slack from JSONL parsing.
+    #[test]
+    fn load_shrinks_message_capacity() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("model", "/p");
+        for i in 0..10 {
+            session.push_message(user_message(&format!("msg-{i}")));
+        }
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let mut loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.messages().len(), 10);
+        assert_eq!(Arc::strong_count(loaded.shared_messages()), 1);
+        let v = Arc::get_mut(&mut loaded.messages).expect("unique after load");
+        assert_eq!(v.capacity(), v.len());
     }
 
     #[test]
