@@ -9042,6 +9042,56 @@ fn an_at_edit_on_a_partial_head_still_taints() {
     );
 }
 
+/// An @-edit that shrinks `/usage` onto `/usag` still taints: `/usag` names
+/// no command, so Enter fuzzy-matches it and could run a neighbor instead
+/// of the command the user typed.
+#[test]
+fn a_plugin_shrinking_the_head_off_a_command_still_taints() {
+    let mut app = test_app();
+    type_keys(&mut app, "/usage @plu");
+    // Drop the `e` and replace the fragment in the same edit: the @-check
+    // would only see a shortened prefix, so the exemption must also hold
+    // for the after-head.
+    let end = app.input_box.buffer.value().len();
+    let edit = InputEdit {
+        caller: named(only(Permission::Input)).owned_by(Arc::from(SECOND_WRITER)),
+        ..planned_edit(&app, 5, end, " /home/fra/x")
+    };
+    apply_edit(&mut app, edit).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "/usag /home/fra/x");
+    assert!(
+        !app.input_box.buffer.writers().is_empty(),
+        "shrinking the head off its command must taint"
+    );
+    // An after-head that no longer names a command is the danger; probe
+    // it directly through Enter as well.
+    let err = press_enter(&mut app).unwrap_err();
+    assert!(err.contains("wrote part of this"), "{err}");
+}
+
+/// An `@` inside the head token must not launder a head rewrite: the last
+/// `@` of `/us@age` is inside the command word, so an edit confined to
+/// text after it could otherwise retarget what Enter runs.
+#[test]
+fn an_at_inside_the_head_cannot_launder_a_head_rewrite() {
+    let mut app = test_app();
+    type_keys(&mut app, "/us@age");
+    // Replace the tail after the @ with a different command spelling:
+    // `/us@age` -> `/us@yolo`. The head changes; the @-exemption must not
+    // cover it just because the edit starts after the @.
+    let len = app.input_box.buffer.value().len();
+    let edit = InputEdit {
+        caller: named(only(Permission::Input)).owned_by(Arc::from(SECOND_WRITER)),
+        ..planned_edit(&app, 4, len, "yolo")
+    };
+    apply_edit(&mut app, edit).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "/us@yolo");
+    assert!(
+        !app.input_box.buffer.writers().is_empty(),
+        "an @ inside the head must not exempt a head edit"
+    );
+}
+
 /// A plugin that rewrites the command head IS tainting (injection).
 #[test]
 fn a_plugin_rewriting_command_head_still_taints() {

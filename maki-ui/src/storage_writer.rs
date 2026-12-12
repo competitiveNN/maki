@@ -163,12 +163,45 @@ fn writer_gone() -> SessionError {
     StorageError::Io(io::Error::other("storage writer unavailable")).into()
 }
 
-/// Whether any stored tool output would change under [`prune_diff_outputs`].
-/// The writer tests this before cloning: `Arc::make_mut` on the Arc the live
-/// tab still shares deep-clones the whole session, so it must only run when
-/// something actually needs pruning.
+/// Whether any stored tool output would change under [`prune_diff_outputs`]:
+/// an oversized output, or a plain duplicate the main transcript already
+/// carries (see `prune_duplicate_tool_outputs`, which `needs_prune` alone
+/// does not cover). The writer tests this before cloning: `Arc::make_mut`
+/// on the Arc the live tab still shares deep-clones the whole session, so
+/// it must only run when something actually needs pruning.
 fn needs_prune(session: &AppSession) -> bool {
-    session.tool_outputs().values().any(|o| o.needs_prune())
+    // A duplicate needs the clone even though its text fits the cap; the
+    // under-cap cases the gate exists to avoid are the common ones.
+    let has_duplicate = session.messages().iter().any(|m| {
+        m.content.iter().any(|block| {
+            let maki_providers::ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                ..
+            } = block
+            else {
+                return false;
+            };
+            session
+                .tool_outputs()
+                .get(tool_use_id)
+                .is_some_and(|o| {
+                    let text = match o.as_ref() {
+                        maki_agent::ToolOutput::Plain(t)
+                        | maki_agent::ToolOutput::Markdown(t)
+                        | maki_agent::ToolOutput::ReadDir(t)
+                            if t.state.is_none() =>
+                        {
+                            &t.text
+                        }
+                        maki_agent::ToolOutput::Batch { text } => text,
+                        _ => return false,
+                    };
+                    text == content
+                })
+        })
+    });
+    has_duplicate || session.tool_outputs().values().any(|o| o.needs_prune())
 }
 
 /// Prunes full diff snapshots, then persists the session. The agent-side
@@ -591,6 +624,43 @@ mod tests {
             "under-cap output persisted whole"
         );
         assert_eq!(Arc::strong_count(&held), 1, "the writer released its Arc");
+    }
+
+    /// A duplicate plain output the main transcript already carries (no
+    /// output needs capping) must still be dropped: `needs_prune` only
+    /// covers caps, so gating on it alone would persist the redundant Out
+    /// record forever.
+    #[tokio::test]
+    async fn a_duplicate_output_only_is_pruned_before_the_writer_persists_it() {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let (mut session, claim) = fresh(&dir);
+        session.push_message(maki_providers::Message {
+            role: maki_providers::Role::User,
+            content: vec![maki_providers::ContentBlock::tool_result(
+                "toolu_dup",
+                "plain output",
+                false,
+            )],
+            ..Default::default()
+        });
+        session.insert_tool_output(
+            "toolu_dup".into(),
+            Arc::new(maki_agent::ToolOutput::Plain("plain output".into())),
+        );
+        let id = session.id;
+        assert!(
+            needs_prune(&session),
+            "a plain duplicate needs the prune even without a cap"
+        );
+        writer.send(Arc::new(session), claim);
+        drain(writer).await;
+
+        let loaded = AppSession::load(id, &dir).expect("reload");
+        assert!(
+            !loaded.tool_outputs().contains_key("toolu_dup"),
+            "the redundant Out record must not reach disk"
+        );
     }
 
     /// A disk that keeps failing warns once, not once per frame, and says so

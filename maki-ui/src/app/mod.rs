@@ -382,9 +382,14 @@ fn control_changed(palette: &CommandPalette, before: &str, after: &str) -> bool 
     let head_is_command = h.starts_with('/')
         && h.len() > 1
         && palette.has_command(h);
+    // The @ being completed must sit in the arguments, not inside the head
+    // token itself: `/us@age` would otherwise launder a head rewrite
+    // through the prefix check.
+    let at_in_args = b.rfind('@').is_some_and(|at| at > h.len());
     if b.starts_with('/')
         && a.starts_with('/')
         && head_is_command
+        && at_in_args
         && head(b).eq_ignore_ascii_case(head(a))
         && !a.contains('\n')
         && is_at_completion(b, a)
