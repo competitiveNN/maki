@@ -338,12 +338,15 @@ struct ParkedWait {
 }
 
 /// A model's stop/wait receiver on a moved call's final reply. Dropping it
-/// withdraws the park: the last receiver out drops the slot.
+/// withdraws the park: the last receiver out drops the slot. Once a timeout
+/// branch withdraws explicitly (via `try_withdraw_failed`), the drop must
+/// not withdraw again.
 struct Waiter {
     registry: BackgroundTasks,
     id: String,
     generation: u64,
     rx: watch::Receiver<Option<String>>,
+    withdrawn: bool,
 }
 
 impl Waiter {
@@ -358,7 +361,9 @@ impl Waiter {
 
 impl Drop for Waiter {
     fn drop(&mut self) {
-        self.registry.withdraw(&self.id, self.generation);
+        if !self.withdrawn {
+            self.registry.withdraw(&self.id, self.generation);
+        }
     }
 }
 
@@ -409,6 +414,7 @@ impl BackgroundTasks {
             id: id.to_owned(),
             generation: parked.generation,
             rx: parked.tx.subscribe(),
+            withdrawn: false,
         }
     }
 
@@ -429,6 +435,25 @@ impl BackgroundTasks {
         if parked.parked == 0 {
             waiters.remove(id);
         }
+    }
+
+    /// Atomically, under `entries` then `waiters`: if the entry is still
+    /// present and the watch holds no reply, withdraw `waiter`'s slot so a
+    /// concurrent `deliver` (which now takes the same locks in that order)
+    /// either handed the reply first (we see it and keep it) or finds no
+    /// parked waiter and queues the notice. Returns the watch's output when
+    /// handed, else `None` after withdrawing. Sets `waiter.withdrawn` so
+    /// its drop does not double-withdraw.
+    fn try_withdraw_failed(&self, waiter: &mut Waiter) -> Option<String> {
+        let _entries = self.locked();
+        if let Some(output) = waiter.output() {
+            return Some(output);
+        }
+        if _entries.iter().any(|e| e.info.id == waiter.id) {
+            self.withdraw(&waiter.id, waiter.generation);
+            waiter.withdrawn = true;
+        }
+        None
     }
 }
 
@@ -583,19 +608,24 @@ impl BackgroundTasks {
             .await
             .ok()
             .and_then(|_| reply.output());
-        // Re-check under the entries lock, as `wait_by_model` does: the
-        // reply can land in the gap between the deadline and here (or
-        // `drop_waiters` can have closed the watch), and `output()` alone
-        // cannot tell "still running" from "landed". A vanished entry means
-        // `deliver` settled it — take whatever the watch holds rather than
-        // reporting no output for a stop the model just made.
-        let entries = self.locked();
-        let still_running = entries.iter().any(|e| e.info.id == id);
-        stopped.output = if still_running {
-            arrived.or_else(|| reply.output())
+        // Re-check atomically (entries -> waiters, same order as `deliver`):
+        // withdraw under the entries lock so a reply landing in the gap is
+        // either seen here or queued as the run's notice by `deliver` —
+        // never handed to a slot this timeout just abandoned.
+        if let Some(output) = self.try_withdraw_failed(&mut reply) {
+            stopped.output = Some(output);
         } else {
-            reply.output().or(arrived)
-        };
+            let entries = self.locked();
+            let vanished = !entries.iter().any(|e| e.info.id == id);
+            stopped.output = if vanished {
+                reply.output().or(arrived)
+            } else {
+                arrived.or_else(|| reply.output())
+            };
+            if vanished {
+                reply.withdrawn = true;
+            }
+        }
         Ok(stopped)
     }
 
@@ -679,16 +709,17 @@ impl BackgroundTasks {
             },
             Ok(Err(_)) => Err(WAIT_RACED_END.to_owned()),
             Err(_) => {
-                // Re-check the reply under the entries lock: `deliver`
-                // settles untracked once it hands output to a parked
-                // waiter, so a vanished entry with no queued end means
-                // the reply landed in the gap and is published in the
-                // watch — never infer "still running" across that window
-                // or the output is dropped with the withdrew slot.
-                let entries = self.locked();
-                if let Some(output) = reply.output() {
+                // Re-check atomically (entries -> waiters, same order as
+                // `deliver`): a vanished entry with no queued end means the
+                // reply landed in the gap and is published in the watch —
+                // never infer "still running" across that window or the
+                // output is dropped with the withdrew slot. When the entry
+                // is still there, withdraw under the lock so a concurrent
+                // `deliver` queues the notice instead of handing to us.
+                if let Some(output) = self.try_withdraw_failed(&mut reply) {
                     return Ok(WaitOutcome::Finished { name, output });
                 }
+                let entries = self.locked();
                 let end = entries
                     .iter()
                     .find(|e| e.info.id == id)
@@ -741,14 +772,27 @@ impl BackgroundTasks {
         done: ToolDoneEvent,
         ui: Option<UnboundedSender<UiAction>>,
     ) {
-        let Some(task) = self.take(id) else {
-            tracing::debug!(id, "final reply of a background task that already settled");
-            return;
+        // Hold entries across take+hand (entries -> waiters, the documented
+        // order): a timed-out wait/stop withdraws under the same locks, so
+        // exactly one side wins the reply — never a hand-off to a slot a
+        // concurrent timeout just abandoned after reporting StillRunning.
+        let (task, handed) = {
+            let mut entries = self.locked();
+            let Some(at) = entries.iter().position(|e| e.info.id == id) else {
+                tracing::debug!(id, "final reply of a background task that already settled");
+                return;
+            };
+            let task = entries.remove(at);
+            let handed = task.mailbox.as_ref().is_some_and(|_| {
+                let output = done.output.as_text();
+                self.hand_to_waiter_locked(id, &output)
+            });
+            (task, handed)
         };
         task.cancel.finish();
         if let Some(mailbox) = &task.mailbox {
             let output = done.output.as_text();
-            if self.hand_to_waiter(id, &output) {
+            if handed {
                 mailbox.settle(id, None);
             } else {
                 let (text, display, end) = task.notice(&done, &output);
@@ -836,18 +880,11 @@ impl BackgroundTasks {
         self.update(id, |e| e.replied = true);
     }
 
-    /// Takes the entry out whole, so whoever gets it is the one that settles
-    /// it.
-    fn take(&self, id: &str) -> Option<BackgroundTask> {
-        let mut entries = self.locked();
-        let at = entries.iter().position(|e| e.info.id == id)?;
-        Some(entries.remove(at))
-    }
-
     /// Publishes the final reply to whoever parked on `id` — stop, wait, or
     /// both — and reports whether anyone was listening, so the run gets no
-    /// notice of the end then.
-    fn hand_to_waiter(&self, id: &str, output: &str) -> bool {
+    /// notice of the end then. Caller holds `entries` (lock order entries
+    /// -> waiters) so the hand-off is atomic vs a timeout's withdraw.
+    fn hand_to_waiter_locked(&self, id: &str, output: &str) -> bool {
         let waiters = lock(&self.waiters);
         let Some(parked) = waiters.get(id) else {
             return false;
@@ -1487,6 +1524,60 @@ pub(crate) mod tests {
             None => {
                 // The stop timed out before the reply: the run gets it.
                 assert_eq!(mailbox.drain().len(), 1);
+            }
+        }
+    }
+
+    /// Regression (48h audit): the timeout branch used to release `entries`
+    /// before `Waiter`'s drop withdrew, so a `deliver` landing in that gap
+    /// handed the reply to the abandoned slot and suppressed the notice.
+    /// Stress the zero-timeout race: every round must end with exactly one
+    /// owner (waiter output XOR one queued notice), never neither.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn model_wait_and_stop_deadline_race_never_loses_the_reply() {
+        for _ in 0..200 {
+            let session = MakiId::generate();
+            let (mailbox, _seed) = live(session);
+
+            let (registry, _token) = registry_with_call(session);
+            let deliver_registry = registry.clone();
+            let deliverer = tokio::spawn(async move {
+                deliver_registry.deliver(CALL_ID, done(OUTPUT, false), None);
+            });
+            let waited = registry
+                .wait_by_model(Some(session), CALL_ID, Duration::ZERO)
+                .await;
+            deliverer.await.unwrap();
+            match waited {
+                Ok(WaitOutcome::Finished { output, .. }) => {
+                    assert_eq!(output, OUTPUT);
+                    assert!(mailbox.drain().is_empty());
+                }
+                Ok(WaitOutcome::StillRunning { .. }) => {
+                    assert_eq!(mailbox.drain().len(), 1, "reply lost in deadline race");
+                }
+                Err(_) => assert_eq!(mailbox.drain().len(), 1),
+            }
+
+            let (registry, _token) = registry_with_call(session);
+            let deliver_registry = registry.clone();
+            let deliverer = tokio::spawn(async move {
+                deliver_registry.deliver(CALL_ID, done(OUTPUT, false), None);
+            });
+            let stopped = registry
+                .stop_by_model(Some(session), CALL_ID, Duration::ZERO)
+                .await;
+            deliverer.await.unwrap();
+            match stopped {
+                Ok(stopped) => match stopped.output.as_deref() {
+                    Some(output) => {
+                        assert_eq!(output, OUTPUT);
+                        assert!(mailbox.drain().is_empty());
+                    }
+                    None => assert_eq!(mailbox.drain().len(), 1, "reply lost in deadline race"),
+                },
+                // deliver won before the park: entry already gone, notice queued.
+                Err(_) => assert_eq!(mailbox.drain().len(), 1, "reply lost in deadline race"),
             }
         }
     }
