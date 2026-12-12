@@ -41,6 +41,16 @@ return {
     transport = "kagi", -- POST /api/v1/search, no free tier
     env = "KAGI_API_KEY",
   },
+  -- Self-hosted SearXNG is a plain GET /search?format=json, not an MCP call, so
+  -- it rides searxng.lua instead of the shared SSE parser. init.lua documented
+  -- "searxng" as a `provider` value and implemented the searcher, but the name
+  -- was missing here -- so `provider = "searxng"` aborted the plugin at load
+  -- with "unknown provider".
+  searxng = {
+    label = "SearXNG",
+    transport = "searxng",
+    env = "SEARXNG_BASE_URL",
+  },
   parallel = {
     label = "Parallel",
     endpoint = "https://api.parallel.ai/mcp",

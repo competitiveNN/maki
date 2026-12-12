@@ -183,7 +183,7 @@ local function search_searxng(query, num_results, time_range)
       "SearXNG returned invalid JSON: "
         .. (decode_err or NOT_AN_OBJECT_MSG)
         .. " (body: "
-        .. resp.body:sub(1, 200)
+        .. (resp.body or ""):sub(1, 200)
         .. ")"
   end
   return searxng.format_results(data, num_results)
@@ -244,7 +244,7 @@ maki.api.register_tool({
       return { llm_output = "error: query is required", is_error = true }
     end
 
-    local num_results = math.max(1, input.num_results or DEFAULT_NUM_RESULTS)
+    local num_results = math.min(100, math.max(1, math.floor(tonumber(input.num_results) or DEFAULT_NUM_RESULTS)))
 
     local text, err = search(query, num_results, input.time_range)
     if not text then

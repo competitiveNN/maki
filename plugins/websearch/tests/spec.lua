@@ -146,6 +146,14 @@ case("providers_count_argument_matches_the_backend", function()
   eq(providers.youcom.arguments(QUERY, 5).numResults, nil)
 end)
 
+-- "searxng" is documented as a provider value and has a searcher in init.lua,
+-- so the name must resolve here or the plugin refuses to load.
+case("providers_include_searxng_with_its_transport", function()
+  assert(providers.searxng, "searxng missing from the provider table")
+  eq(providers.searxng.transport, "searxng")
+  eq(providers.searxng.env, "SEARXNG_BASE_URL")
+end)
+
 -- ── kagi (POST /api/v1/search backend) ──
 
 local kagi = require("kagi")
@@ -313,6 +321,19 @@ case("searxng_format_results_bad_payload_is_error", function()
   -- would leave the model retrying blind.
   local _, why = searxng.format_results({ error = "Too many requests" }, 5)
   assert(why:find("Too many requests", 1, true), why)
+end)
+
+case("kagi_format_results_nil_body_is_error_not_raise", function()
+  local text, err = kagi.format_results(nil)
+  eq(text, nil, "nil body must not read as results")
+  assert(err and #err > 0, "nil body must carry a message")
+end)
+
+case("searxng_format_results_huge_num_results_still_caps", function()
+  local data = { results = {} }
+  for i = 1, 5 do table.insert(data.results, { title = "t" .. i, url = "https://example.com/" .. i }) end
+  local text = searxng.format_results(data, 1000000000)
+  assert(text:find("5. t5", 1, true), text)
 end)
 
 if #failures > 0 then

@@ -65,6 +65,7 @@ end
 -- /search body -> model-facing text. `limit` caps each category on its own,
 -- and every result Kagi sent is kept.
 function M.format_results(body)
+  body = type(body) == "string" and body or ""
   local parsed, decode_err = maki.json.decode(body, DECODE_OPTS)
   local preview = body:sub(1, BODY_PREVIEW_BYTES)
   if type(parsed) ~= "table" then
