@@ -56,7 +56,9 @@ use maki_storage::sessions::{SAVE_FAILED, SessionClaim, SessionError};
 
 /// The tabs keep their own name, but the type is the same one the drivers
 /// persist, by construction rather than by coincidence.
-pub use maki_agent::session::{StoredSession as AppSession, prune_diff_outputs};
+pub use maki_agent::session::{
+    StoredSession as AppSession, has_duplicate_tool_outputs, prune_diff_outputs,
+};
 
 /// A session a tab has open, with the right to write it. Kept as one value so a
 /// tab never gets a session without its claim, and the claim follows the

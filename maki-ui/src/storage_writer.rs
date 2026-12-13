@@ -28,8 +28,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::warn;
 
-use crate::AppSession;
-use crate::prune_diff_outputs;
+use crate::{AppSession, has_duplicate_tool_outputs, prune_diff_outputs};
 
 const SAVE_FAILED_PREFIX: &str = "Session save failed";
 const SAVE_RECOVERED: &str = "Session save recovered";
@@ -165,43 +164,13 @@ fn writer_gone() -> SessionError {
 
 /// Whether any stored tool output would change under [`prune_diff_outputs`]:
 /// an oversized output, or a plain duplicate the main transcript already
-/// carries (see `prune_duplicate_tool_outputs`, which `needs_prune` alone
-/// does not cover). The writer tests this before cloning: `Arc::make_mut`
+/// carries (see [`has_duplicate_tool_outputs`], which `ToolOutput::needs_prune`
+/// alone does not cover). The writer tests this before cloning: `Arc::make_mut`
 /// on the Arc the live tab still shares deep-clones the whole session, so
-/// it must only run when something actually needs pruning.
+/// it must only run when something actually needs pruning. The duplicate
+/// predicate is the agent funnel's own, so both gates agree by construction.
 fn needs_prune(session: &AppSession) -> bool {
-    // A duplicate needs the clone even though its text fits the cap; the
-    // under-cap cases the gate exists to avoid are the common ones.
-    let has_duplicate = session.messages().iter().any(|m| {
-        m.content.iter().any(|block| {
-            let maki_providers::ContentBlock::ToolResult {
-                tool_use_id,
-                content,
-                ..
-            } = block
-            else {
-                return false;
-            };
-            session
-                .tool_outputs()
-                .get(tool_use_id)
-                .is_some_and(|o| {
-                    let text = match o.as_ref() {
-                        maki_agent::ToolOutput::Plain(t)
-                        | maki_agent::ToolOutput::Markdown(t)
-                        | maki_agent::ToolOutput::ReadDir(t)
-                            if t.state.is_none() =>
-                        {
-                            &t.text
-                        }
-                        maki_agent::ToolOutput::Batch { text } => text,
-                        _ => return false,
-                    };
-                    text == content
-                })
-        })
-    });
-    has_duplicate || session.tool_outputs().values().any(|o| o.needs_prune())
+    has_duplicate_tool_outputs(session) || session.tool_outputs().values().any(|o| o.needs_prune())
 }
 
 /// Prunes full diff snapshots, then persists the session. The agent-side
