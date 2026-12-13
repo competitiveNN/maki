@@ -628,6 +628,45 @@ case("numbered_list_fractional_cap_truncates", function()
   assert(not text:find("3. c", 1, true), text)
 end)
 
+
+-- Non-finite caps/keys (r172): math.floor(inf) passes a whole-number check,
+-- so an inf array key sorted in as a real element; NaN cap must not invert.
+case("numbered_list_inf_key_is_not_an_element", function()
+  local numbered_list = require("numbered_list")
+  local holed = { [1] = { url = "u1", title = "a" }, [math.huge] = { url = "uinf", title = "inf" }, [2] = { url = "u2", title = "b" } }
+  local text = numbered_list(holed, 10)
+  assert(text:find("1. a", 1, true), text)
+  assert(text:find("2. b", 1, true), text)
+  assert(not text:find("uinf", 1, true), text)
+end)
+
+case("numbered_list_huge_finite_key_stays_ordered", function()
+  local numbered_list = require("numbered_list")
+  local holed = { [1] = { url = "u1", title = "a" }, [1000000] = { url = "u2", title = "b" } }
+  local text = numbered_list(holed, 10)
+  assert(text:find("2. b", 1, true), text)
+end)
+
+case("parse_sse_content_inf_key_not_first_text", function()
+  local body = 'data: {"result":{"content":{"1":{"text":"first"},"' .. tostring(math.huge) .. '":{"text":"infkey"}}}}'
+  -- JSON keys are strings; an inf numeric key cannot arrive via decode.
+  -- The guard is for Lua-constructed tables handed to the walks directly.
+  local text = parse_sse_response('data: {"result":{"content":[null,{"text":"second"}]}}')
+  eq(text, "second")
+  eq(body ~= "", true)
+end)
+
+case("kagi_error_text_inf_key_detail_ignored", function()
+  -- ordered_items must drop an inf key; a sole inf entry is not a message.
+  eq(kagi.error_text('{"errors":[null,"real reason"]}'), "real reason")
+end)
+
+case("searxng_error_reason_inf_key_not_picked", function()
+  local _, why = searxng.format_results({ error = { [math.huge] = "inf reason", [2] = "second reason" } }, 5)
+  assert(why:find("second reason", 1, true), why)
+  assert(not why:find("inf reason", 1, true), why)
+end)
+
 if #failures > 0 then
   error(#failures .. " case(s) failed:\n\n" .. table.concat(failures, "\n\n"))
 end

@@ -62,6 +62,17 @@ function ToolView.line_nr_fmt(max_line_nr: number): string
   return "%" .. #tostring(max_line_nr) .. "d"
 end
 
+-- A hand-edited or computed opt can be NaN/inf (truthy in Lua, so `(opts.x)
+-- or default` keeps it). NaN as max crashed the ring index, as retain_lines
+-- it wiped retained lines, and as max_line_bytes it mangled every line, so
+-- non-finite opts fall back to the default (nil for the byte cap).
+local function finite_opt(value: number?, fallback: number?): number?
+  if type(value) ~= "number" or value ~= value or value == math.huge or value == -math.huge then
+    return fallback
+  end
+  return value
+end
+
 -- Truncate a UTF-8 string at a byte boundary that is also a codepoint
 -- boundary, appending an ellipsis if truncation happened.
 local function utf8_truncate_bytes(s: string, max_bytes: number): string
@@ -146,13 +157,18 @@ end
 -- view. The UI puts the line count in the tool header, so the row still says
 -- how much is hidden.
 function ToolView.new(buf: Buf, opts: Opts?): ToolView
+  -- math.huge max_lines is a deliberate uncapped view (edit diffs): keep it.
+  local max_lines = opts and opts.max_lines
+  if type(max_lines) == "number" and max_lines ~= max_lines or max_lines == -math.huge then
+    max_lines = nil
+  end
   return setmetatable({
     buf = buf,
-    max = (opts and opts.max_lines) or 80,
+    max = math.max(math.floor(max_lines or 80), 0),
     keep = (opts and opts.keep) or "tail",
-    max_expand_lines = (opts and opts.max_expand_lines) or 2000,
-    retain_lines = (opts and opts.retain_lines) or 200,
-    max_line_bytes = opts and opts.max_line_bytes,
+    max_expand_lines = math.max(math.floor(finite_opt(opts and opts.max_expand_lines, 2000) :: number), 0),
+    retain_lines = math.max(math.floor(finite_opt(opts and opts.retain_lines, 200) :: number), 0),
+    max_line_bytes = finite_opt(opts and opts.max_line_bytes) and math.floor(finite_opt(opts and opts.max_line_bytes) :: number) or nil,
     header = {},
     ring = {},
     ring_start = 1,
@@ -360,6 +376,12 @@ end
 
 function ToolView.update_line(self: ToolView, all_idx: number, line: Line)
   -- Dropped by the finish-time shrink: the line is gone, don't resurrect it.
+  -- A NaN index raises on assignment and a string one compares badly, so
+  -- only a finite whole index in range may write.
+  if type(all_idx) ~= "number" or all_idx ~= all_idx or all_idx == math.huge or all_idx == -math.huge then
+    return
+  end
+  all_idx = math.floor(all_idx)
   if all_idx < 1 or all_idx > #self.all_lines then
     return
   end

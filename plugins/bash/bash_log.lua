@@ -130,6 +130,17 @@ end
 --- forever keeps only the latest set on disk. The rest come back oldest
 --- first by mtime, with size then name when the filesystem reports no time.
 function M.files_to_delete(files, keep)
+  -- keep is a code-owned constant today, but a NaN/fractional/negative keep
+  -- indexed past the end (nil .name) and a non-table files raised on #.
+  if type(files) ~= "table" then
+    return {}
+  end
+  if type(keep) ~= "number" or keep ~= keep or keep == -math.huge then
+    keep = 0
+  elseif keep == math.huge then
+    return {}
+  end
+  keep = math.max(math.floor(keep), 0)
   local n = #files
   if n <= keep then
     return {}
@@ -138,30 +149,44 @@ function M.files_to_delete(files, keep)
   for i = 1, n do
     sorted[i] = files[i]
   end
+  -- Non-numeric or NaN mtime/size (a stat that reported neither) must not
+  -- raise the comparator: table.sort aborts the whole sweep on a bad
+  -- comparison, and NaN compares false both ways, corrupting the order.
+  local function num(v)
+    if type(v) ~= "number" or v ~= v then
+      return nil
+    end
+    return v
+  end
   table.sort(sorted, function(a, b)
-    if a.mtime and b.mtime then
-      if a.mtime ~= b.mtime then
-        return a.mtime > b.mtime
+    local am, bm = num(a.mtime), num(b.mtime)
+    if am and bm then
+      if am ~= bm then
+        return am > bm
       end
-    elseif a.mtime then
+    elseif am then
       return true
-    elseif b.mtime then
+    elseif bm then
       return false
     end
-    if a.size and b.size then
-      if a.size ~= b.size then
-        return a.size > b.size
+    local as, bs = num(a.size), num(b.size)
+    if as and bs then
+      if as ~= bs then
+        return as > bs
       end
-    elseif a.size then
+    elseif as then
       return true
-    elseif b.size then
+    elseif bs then
       return false
     end
-    return a.name > b.name
+    return tostring(a.name) > tostring(b.name)
   end)
   local deletes = {}
   for i = keep + 1, n do
-    deletes[#deletes + 1] = sorted[i].name
+    local entry = sorted[i]
+    if entry and entry.name ~= nil then
+      deletes[#deletes + 1] = entry.name
+    end
   end
   return deletes
 end

@@ -55,7 +55,13 @@ maki.api.register_tool({
     return state and state.name and { header = header_buf(state.name) } or {}
   end,
   handler = function(input, ctx)
-    local waited, err = maki.task.wait(ctx, input.id, input.timeout and { timeout = input.timeout } or nil)
+    -- A non-finite timeout must not become an instant give-up (the host
+    -- clamps NaN to 0): drop it and wait indefinitely, like an omitted one.
+    local timeout = tonumber(input.timeout)
+    if timeout ~= nil and (timeout ~= timeout or timeout == math.huge or timeout == -math.huge) then
+      timeout = nil
+    end
+    local waited, err = maki.task.wait(ctx, input.id, timeout and { timeout = timeout } or nil)
     if not waited then
       return { llm_output = err, is_error = true }
     end

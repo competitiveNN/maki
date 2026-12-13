@@ -786,7 +786,9 @@ maki.api.register_tool({
             log = opened
             log_open_count = log_open_count + 1
             if log_open_count % LOG_SWEEP_EVERY_OPENS == 0 then
-              local _, sweep_err = pcall(sweep_log_dir, maki.fs.dirname(path), path)
+              local _, sweep_err = pcall(function()
+                return sweep_log_dir(maki.fs.dirname(path), path)
+              end)
               if sweep_err then
                 warn_sweep_failed(tostring(sweep_err))
               end

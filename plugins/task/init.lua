@@ -118,8 +118,14 @@ local function handler(input, ctx)
     -- Only a top-level call can move; a spawn (not a scoped run, whose 60 s
     -- deadline would cap a long timeout) is cancelled when the handler returns.
     -- Clamped to a week so a huge timeout still sleeps instead of overflowing.
-    local timeout_s = input.timeout
-    if timeout_s == nil and Runner.allow_background then
+    -- tonumber passes NaN/inf through (and coerces "1e999" to inf): NaN
+    -- failed the > 0 guard silently, inf armed the week clamp. Only a
+    -- finite real number counts; anything else present disables the timer.
+    local timeout_s = tonumber(input.timeout)
+    if timeout_s ~= nil and (timeout_s ~= timeout_s or timeout_s == math.huge or timeout_s == -math.huge) then
+      timeout_s = nil
+    end
+    if timeout_s == nil and input.timeout == nil and Runner.allow_background then
       timeout_s = Runner.default_timeout
     end
     if

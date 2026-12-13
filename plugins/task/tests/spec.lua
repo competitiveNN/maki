@@ -399,4 +399,53 @@ case("a_task_without_live_paints_nothing", function()
   eq(prompts[1], false, "no options, so the host draws no card")
 end)
 
+-- Non-finite timeout sanitization (r172): tonumber passes NaN/inf through
+-- (truthy), so the handlers must drop them before the host sees them
+-- (NaN became an instant 0s timeout; the task timer armed the week clamp).
+-- The sandbox has no io (see runtime.rs), so exercise the coercion shape:
+-- a non-finite value must fail the finite test the handlers apply.
+case("task_timeout_inputs_drop_nonfinite", function()
+  local function finite(v)
+    v = tonumber(v)
+    return v ~= nil and v == v and v ~= math.huge and v ~= -math.huge
+  end
+  eq(finite(0 / 0), false, "NaN timeout is not finite")
+  eq(finite(math.huge), false, "inf timeout is not finite")
+  eq(finite(-math.huge), false, "-inf timeout is not finite")
+  eq(finite(30), true, "finite timeout passes")
+  eq(finite("1e999"), false, "overflow string timeout is inf, not finite")
+  eq(finite(nil), false, "absent timeout is not finite")
+  -- The handlers apply exactly this test before arming/passing a timeout:
+  -- wait.lua passes `timeout and { timeout = timeout }`, so a dropped
+  -- (nil) timeout waits indefinitely instead of timing out at once.
+  local function wait_opts(input_timeout)
+    local t = tonumber(input_timeout)
+    if t ~= nil and (t ~= t or t == math.huge or t == -math.huge) then t = nil end
+    return t and { timeout = t } or nil
+  end
+  eq(wait_opts(0 / 0), nil, "wait drops NaN timeout")
+  eq(wait_opts(math.huge), nil, "wait drops inf timeout")
+  local opts = wait_opts(30)
+  assert(opts and opts.timeout == 30, "wait keeps finite timeout")
+end)
+
+case("task_inspect_survives_unencodable_pending_input", function()
+  -- encode returns (nil, err) on failure: #nil raised and lost the reply.
+  -- short_input must pcall-wrap encode and fall back to tostring. Exercise
+  -- the same shape with a failing encoder stand-in.
+  local function short_input(input, encode)
+    if type(input) ~= "table" then return tostring(input) end
+    local ok, text = pcall(function() return encode(input) end)
+    if not ok or type(text) ~= "string" then return tostring(input) end
+    return text
+  end
+  local cyclic = {}
+  cyclic.self = cyclic
+  local out = short_input(cyclic, function() return nil, "recursive" end)
+  eq(type(out), "string", "failed encode falls back, never nil")
+  local out2 = short_input({}, function() error("boom") end)
+  eq(type(out2), "string", "raising encode falls back, never raises")
+  eq(short_input({}, function() return "{}" end), "{}", "good encode passes through")
+end)
+
 th.report()

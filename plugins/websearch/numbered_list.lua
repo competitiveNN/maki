@@ -19,7 +19,7 @@ local function numbered_list(items, max_results)
   -- that ipairs (and #) stop at, dropping every later result.
   local indices = {}
   for k in pairs(items) do
-    if type(k) == "number" and k >= 1 and k == math.floor(k) then
+    if type(k) == "number" and k >= 1 and k == math.floor(k) and k < math.huge then
       indices[#indices + 1] = k
     end
   end

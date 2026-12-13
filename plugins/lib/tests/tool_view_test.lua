@@ -361,5 +361,66 @@ do
   eq(#view.all_lines, 3, "update_line non-positive keeps length")
 end
 
+
+-- Non-finite/fractional opts (r172): NaN max crashed the ring index, NaN
+-- retain wiped retained lines, NaN max_line_bytes mangled lines to "…".
+do
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 0 / 0, retain_lines = 0 / 0, max_expand_lines = 0 / 0, max_line_bytes = 0 / 0 })
+  append_n(view, 5)
+  view:finish()
+  eq(view.max, 80, "NaN max_lines falls back to 80")
+  eq(view.retain_lines, 200, "NaN retain_lines falls back to 200")
+  eq(view.max_expand_lines, 2000, "NaN max_expand_lines falls back to 2000")
+  eq(view.max_line_bytes, nil, "NaN max_line_bytes falls back to uncapped")
+  eq(#view.all_lines, 5, "NaN retain keeps lines (no wipe)")
+  eq(buf.lines[1], "line1", "NaN byte cap leaves lines intact")
+end
+
+-- Fractional retain must floor, not keep a fractional count (7.5 shown).
+do
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 3, retain_lines = 2.5 })
+  append_n(view, 10)
+  view:finish()
+  eq(view.retain_lines, 2, "fractional retain floors")
+  eq(#view.all_lines, 2, "fractional retain keeps floored count")
+  eq(view.all_skipped, 8, "fractional retain counts drops exactly")
+end
+
+-- Negative retain/max_expand clamp to 0 instead of inflating counts.
+do
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 3, retain_lines = -5, max_expand_lines = -1 })
+  append_n(view, 4)
+  view:finish()
+  eq(view.retain_lines, 0, "negative retain clamps to 0")
+  eq(view.max_expand_lines, 0, "negative max_expand clamps to 0")
+  eq(view.all_skipped, 4, "negative caps count drops without inflation")
+end
+
+-- inf max_lines stays the deliberate uncapped view (edit diffs pass it).
+do
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = math.huge, keep = "head" })
+  append_n(view, 3)
+  eq(view.max, math.huge, "inf max_lines stays uncapped")
+  eq(#buf.lines, 3, "inf max_lines shows all lines")
+end
+
+-- update_line with NaN/string/fractional index must not raise.
+do
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 3, retain_lines = 10 })
+  append_n(view, 3)
+  local ok_nan = pcall(function() view:update_line(0 / 0, "nan") end)
+  ok(ok_nan, "update_line(NaN) is a no-op, not a raise")
+  local ok_str = pcall(function() view:update_line("1", "str") end)
+  ok(ok_str, "update_line(string) is a no-op, not a raise")
+  eq(view.all_lines[1], "line1", "bad update_line wrote nothing")
+  view:update_line(1.5, "frac")
+  eq(view.all_lines[1], "frac", "fractional update_line floors to a whole line")
+end
+
 print(string.format("tool_view: %d passed, %d failed", T.pass, T.fail))
 if T.fail > 0 then os.exit(1) end

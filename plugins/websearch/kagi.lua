@@ -62,7 +62,7 @@ end
 local function ordered_items(t)
   local indices = {}
   for k in pairs(t) do
-    if type(k) == "number" and k >= 1 and k == math.floor(k) then
+    if type(k) == "number" and k >= 1 and k == math.floor(k) and k < math.huge then
       indices[#indices + 1] = k
     end
   end

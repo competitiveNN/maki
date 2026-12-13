@@ -52,7 +52,7 @@ local function error_reason(data)
     -- First entry in index order: a luanil null at [1] is a hole.
     local best_idx, best_val
     for k, v in pairs(why) do
-      if type(k) == "number" and k >= 1 and k == math.floor(k) then
+      if type(k) == "number" and k >= 1 and k == math.floor(k) and k < math.huge then
         if not best_idx or k < best_idx then
           best_idx, best_val = k, v
         end

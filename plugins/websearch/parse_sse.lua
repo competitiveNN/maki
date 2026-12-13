@@ -27,7 +27,7 @@ local function extract_text(parsed)
   if type(content) == "table" then
     local indices = {}
     for k in pairs(content) do
-      if type(k) == "number" and k >= 1 and k == math.floor(k) then
+      if type(k) == "number" and k >= 1 and k == math.floor(k) and k < math.huge then
         indices[#indices + 1] = k
       end
     end
@@ -57,7 +57,7 @@ local function failure_message(parsed)
         -- luanil hole at [1]: scan numeric keys in order.
         local indices = {}
         for k in pairs(err) do
-          if type(k) == "number" and k >= 1 and k == math.floor(k) then
+          if type(k) == "number" and k >= 1 and k == math.floor(k) and k < math.huge then
             indices[#indices + 1] = k
           end
         end

@@ -15,7 +15,14 @@ local function short_input(input)
   if type(input) ~= "table" then
     return tostring(input)
   end
-  local text = maki.json.encode(input)
+  -- encode returns (nil, err) on failure (recursive/too-deep tables): #
+  -- of nil would raise and lose the whole inspection.
+  local ok, text = pcall(function()
+    return maki.json.encode(input)
+  end)
+  if not ok or type(text) ~= "string" then
+    return tostring(input)
+  end
   if #text > MAX_INPUT_CHARS then
     text = text:sub(1, MAX_INPUT_CHARS) .. "…"
   end

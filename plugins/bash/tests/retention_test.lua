@@ -31,7 +31,7 @@ end
 local blog = slurp("plugins/bash/bash_log.lua")
 local pred_src = extract_block(blog, "function M.files_to_delete")
 local M = {}
-assert(load(pred_src, "files_to_delete", "t", { M = M, table = table }))()
+assert(load(pred_src, "files_to_delete", "t", { M = M, table = table, type = type, math = math, tostring = tostring }))()
 local files_to_delete = M.files_to_delete
 
 check("under cap keeps all", #files_to_delete(seq(10, function(i) return {name="f"..i..".log", mtime=i, size=1} end), 64) == 0)
@@ -235,6 +235,38 @@ do
   local release_src = extract_block(blog3, "function M.release(")
   check("release decrements a shared registration",
     release_src:find("active_paths", 1, true) ~= nil and (release_src:find("%- 1", 1, false) ~= nil or release_src:find("count", 1, true) ~= nil))
+end
+
+
+-- Non-finite keep / bad stat fields (r172): fractional/negative keep indexed
+-- nil .name, NaN keep deleted nothing, string mtime aborted the comparator.
+do
+  local five = seq(5, function(i) return {name="f"..i..".log", mtime=i, size=1} end)
+  check("keep=inf deletes nothing", #files_to_delete(five, math.huge) == 0)
+  check("keep=NaN deletes all (fail-closed to 0 keep)", #files_to_delete(five, 0/0) == 5)
+  check("keep=-1 deletes all without nil index", #files_to_delete(five, -1) == 5)
+  local d25 = files_to_delete(five, 2.5)
+  check("keep=2.5 floors to 2", #d25 == 3, tostring(#d25))
+  check("keep=string does not raise", #files_to_delete(five, "2") == 5)
+  check("files=nil does not raise", #files_to_delete(nil, 2) == 0)
+  local dnan = files_to_delete({
+    {name="a.log", mtime=0/0, size=1},
+    {name="b.log", mtime=1, size=1},
+    {name="c.log", mtime=2, size=1},
+  }, 1)
+  check("NaN mtime sorts as timeless, no raise", #dnan == 2)
+  local dstr = files_to_delete({
+    {name="a.log", mtime="x", size=1},
+    {name="b.log", mtime=1, size=1},
+    {name="c.log", mtime=2, size=1},
+  }, 1)
+  check("string mtime does not abort sweep", #dstr == 2)
+  local dnoname = files_to_delete({
+    {mtime=1, size=1},
+    {name="b.log", mtime=2, size=1},
+    {name="c.log", mtime=3, size=1},
+  }, 1)
+  check("nameless entry skipped, no nil name returned", #dnoname == 1 and dnoname[1] == "b.log")
 end
 
 io.write(fails == 0 and "\nALL PASS\n" or ("\n" .. fails .. " FAILED\n"))

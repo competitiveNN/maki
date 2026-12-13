@@ -295,7 +295,14 @@ maki.api.register_tool({
       return { llm_output = "error: query is required", is_error = true }
     end
 
-    local num_results = math.min(100, math.max(1, math.floor(tonumber(input.num_results) or DEFAULT_NUM_RESULTS)))
+    -- tonumber coerces "1e999" to inf and passes NaN through (truthy), and
+    -- math.floor/max/min propagate NaN: a NaN count reached the backends'
+    -- JSON encoding as null/false limits. Coerce non-finite to the default.
+    local requested = tonumber(input.num_results)
+    if requested == nil or requested ~= requested or requested == math.huge or requested == -math.huge then
+      requested = DEFAULT_NUM_RESULTS
+    end
+    local num_results = math.min(100, math.max(1, math.floor(requested)))
 
     local text, err = search(query, num_results, input.time_range)
     if not text then
