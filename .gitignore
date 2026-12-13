@@ -9,3 +9,4 @@ runs.csv
 AGENTS.local.md
 *.snap.new
 *.pending-snap
+worktrees/
