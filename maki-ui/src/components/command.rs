@@ -713,6 +713,7 @@ impl CommandPalette {
     /// out (too many args, a bang it does not read) clears the palette,
     /// so Enter would not run it — it sends the text as a message instead.
     pub(crate) fn offers_for(&self, head: &str, text: &str) -> bool {
+        let head = head.strip_suffix('!').unwrap_or(head);
         let Some(stripped) = text.strip_prefix(COMMAND_PREFIX) else {
             return false;
         };

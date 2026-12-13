@@ -14380,3 +14380,23 @@ fn a_requested_compaction_wins_its_single_taker(status: Status, claimed: bool) {
         );
     }
 }
+
+/// Regression: a bang command's @-completion must be able to stay untainted;
+/// the exemption has to strip the trailing `!` when looking the head up.
+#[test]
+fn a_bang_command_at_completion_can_stay_untainted() {
+    let mut app = test_app();
+    type_keys(&mut app, "/packupdate! @plu");
+    let start = app.input_box.buffer.value().find("@plu").unwrap();
+    let len = app.input_box.buffer.value().len();
+    let edit = InputEdit {
+        caller: named(only(Permission::Input)).owned_by(Arc::from(SECOND_WRITER)),
+        ..planned_edit(&app, start, len, "/home/fra/x")
+    };
+    apply_edit(&mut app, edit).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "/packupdate! /home/fra/x");
+    assert!(
+        app.input_box.buffer.writers().is_empty(),
+        "bang command arg completion must not taint"
+    );
+}

@@ -379,22 +379,25 @@ fn control_changed(palette: &CommandPalette, before: &str, after: &str) -> bool 
     // palette fuzzy-matches the partial head and an @-edit could retarget
     // what runs.
     let h = head(b);
-    let head_is_command = h.starts_with('/')
-        && h.len() > 1
-        && palette.has_command(h);
-    // The @ being completed must sit in the arguments, not inside the head
-    // token itself: `/us@age` would otherwise launder a head rewrite
-    // through the prefix check.
+    let (h_base, b_bang) = h
+        .strip_suffix('!')
+        .map_or((h, false), |w| (w, true));
+    let a_head = head(a);
+    let (a_base, a_bang) = a_head
+        .strip_suffix('!')
+        .map_or((a_head, false), |w| (w, true));
+    let head_is_command = h_base.starts_with('/')
+        && h_base.len() > 1
+        && palette.has_command(h_base);
     let at_in_args = b.rfind('@').is_some_and(|at| at > h.len());
     if b.starts_with('/')
         && a.starts_with('/')
         && head_is_command
         && at_in_args
-        && head(b).eq_ignore_ascii_case(head(a))
-        // The completed text must still be the command Enter would run:
-        // an arg on a zero-arg command rules it out, the palette clears,
-        // and Enter sends the line as a message instead.
-        && palette.offers_for(h, a)
+        && h_base.eq_ignore_ascii_case(a_base)
+        && b_bang == a_bang
+        && palette.offers_for(h_base, a)
+        && !b.contains('\n')
         && !a.contains('\n')
         && is_at_completion(b, a)
     {

@@ -979,25 +979,29 @@ impl MessagesPanel {
         is_retained: impl Fn(&K) -> bool,
     ) {
         while map.len() > cap {
-            let mut evicted = false;
-            let mut rotated = 0;
-            while rotated < order.len() {
-                let Some(id) = order.pop_front() else { break };
-                if is_retained(&id) {
-                    order.push_back(id);
-                    rotated += 1;
-                } else {
-                    map.remove(&id);
-                    evicted = true;
-                    break;
-                }
-            }
-            if !evicted {
-                // All remaining entries are retained; boundedness wins.
-                if let Some(id) = order.pop_front() {
-                    map.remove(&id);
-                }
-            }
+            // Prefer an entry that is neither retained nor still present in
+            // the map's view; fall back to the oldest present entry, and
+            // finally to any map key, so the loop always makes progress even
+            // when `order` and `map` have drifted apart.
+            let candidate = order
+                .iter()
+                .find(|id| map.contains_key(*id) && !is_retained(*id))
+                .cloned()
+                .or_else(|| {
+                    order
+                        .iter()
+                        .find(|id| map.contains_key(*id))
+                        .cloned()
+                })
+                .or_else(|| {
+                    map.keys()
+                        .find(|id| !is_retained(*id))
+                        .cloned()
+                })
+                .or_else(|| map.keys().next().cloned());
+            let Some(id) = candidate else { break };
+            map.remove(&id);
+            order.retain(|existing| existing != &id);
         }
     }
 

@@ -3858,3 +3858,15 @@ fn expanded_tools_stays_bounded() {
         panel.expanded_tools.len()
     );
 }
+
+/// Regression: a drifted `order` (missing map keys) must not stall the prune;
+/// boundedness still has to win.
+#[test]
+fn prune_finished_tool_state_makes_progress_on_drifted_order() {
+    let mut map: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
+    map.insert("a".into(), 0);
+    map.insert("b".into(), 0);
+    let mut order = std::collections::VecDeque::new();
+    MessagesPanel::prune_finished_tool_state(&mut map, &mut order, 1, |_| true);
+    assert!(map.len() <= 1, "prune must make progress: {}", map.len());
+}
