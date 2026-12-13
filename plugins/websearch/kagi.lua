@@ -15,6 +15,23 @@ local CATEGORIES = { "search", "news", "video", "podcast", "image" }
 local HIGHLIGHT_TAGS = { "</?strong>", '<span class="ln%-search%-highlight">', "</span>" }
 local NAMED_ENTITIES = { amp = "&", lt = "<", gt = ">", quot = '"', apos = "'", nbsp = " " }
 
+-- Codepoint -> UTF-8 bytes. The host sandbox is Luau (which has utf8), but
+-- the plugin test suites run under LuaJIT 5.1, which has no utf8 stdlib, so
+-- encoding by hand keeps the module usable in both. The surrounding pattern
+-- guard rejects out-of-range codes.
+local function utf8_encode(cp)
+  if cp < 0x80 then
+    return string.char(cp)
+  elseif cp < 0x800 then
+    return string.char(0xC0 + math.floor(cp / 0x40), 0x80 + cp % 0x40)
+  elseif cp < 0x10000 then
+    return string.char(0xE0 + math.floor(cp / 0x1000), 0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
+  else
+    return string.char(0xF0 + math.floor(cp / 0x40000), 0x80 + math.floor(cp / 0x1000) % 0x40,
+      0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
+  end
+end
+
 -- An entity it does not know returns nil, which leaves the text as it was.
 local function decode_entity(entity)
   local hex = entity:match("^#[xX](%x+)$")
@@ -23,12 +40,12 @@ local function decode_entity(entity)
     return NAMED_ENTITIES[entity]
   end
   local code = tonumber(digits, hex and 16 or 10)
-  -- Surrogates (U+D800-U+DFFF) and NUL have no valid UTF-8 scalar; utf8.char
-  -- raises on them, aborting the whole result list. Leave untouched.
-  if not code or code <= 0 or code > MAX_CODEPOINT or (code >= 0xD800 and code <= 0xDFFF) then
-    return nil
-  end
-  return utf8.char(code)
+  if not code or code < 0 or code > MAX_CODEPOINT then return nil end
+  -- Surrogates (U+D800-U+DFFF) and NUL have no valid UTF-8 scalar; encoding
+  -- them yields bytes the host String constructor rejects, aborting the
+  -- whole result list. Leave such entities untouched like unknown ones.
+  if code == 0 or (code >= 0xD800 and code <= 0xDFFF) then return nil end
+  return utf8_encode(code)
 end
 
 local function clean(text)

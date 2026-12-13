@@ -57,6 +57,19 @@ case("parse_sse_crlf_line_endings", function()
   eq(parse_sse_response(body), "crlf result")
 end)
 
+case("parse_sse_lone_cr_line_endings", function()
+  -- WHATWG SSE allows CR alone as a line terminator; splitting on LF only
+  -- merged CR-separated events into one undecodable "data:" payload.
+  local ev = sse_line({ jsonrpc = "2.0", result = { content = { { text = "cr-only" } } } })
+  eq(parse_sse_response(ev .. "\r" .. ev .. "\r"), "cr-only")
+  eq(parse_sse_response("event: message\r" .. ev .. "\r\r"), "cr-only")
+end)
+
+case("parse_sse_mixed_line_endings", function()
+  local ev = make_sse("mixed")
+  eq(parse_sse_response("event: a\r\n" .. ev .. "\r" .. ev .. "\n"), "mixed")
+end)
+
 case("parse_sse_empty_body", function()
   eq(parse_sse_response(""), NO_RESULTS_MSG)
 end)
@@ -137,15 +150,17 @@ local providers = require("providers")
 -- that forgets one would only blow up mid request, against the live server.
 case("providers_carry_what_init_consumes", function()
   for name, p in pairs(providers) do
-    assert(type(p.label) == "string", name .. " is missing label")
-    assert(type(p.env) == "string", name .. " is missing env")
-    if p.transport ~= nil then
-      eq(p.transport, name, name .. " has an unknown transport")
-    else
-      for _, field in ipairs({ "endpoint", "auth_header", "tool" }) do
-        assert(type(p[field]) == "string", name .. " is missing " .. field)
+    if type(p) == "table" then -- skip the lookup helper
+      assert(type(p.label) == "string", name .. " is missing label")
+      assert(type(p.env) == "string", name .. " is missing env")
+      if p.transport ~= nil then
+        eq(p.transport, name, name .. " has an unknown transport")
+      else
+        for _, field in ipairs({ "endpoint", "auth_header", "tool" }) do
+          assert(type(p[field]) == "string", name .. " is missing " .. field)
+        end
+        eq(p.arguments(QUERY, 5).query, QUERY, name .. " must pass the query through")
       end
-      eq(p.arguments(QUERY, 5).query, QUERY, name .. " must pass the query through")
     end
   end
 end)
@@ -164,6 +179,17 @@ case("providers_include_searxng_with_its_transport", function()
   assert(providers.searxng, "searxng missing from the provider table")
   eq(providers.searxng.transport, "searxng")
   eq(providers.searxng.env, "SEARXNG_BASE_URL")
+end)
+
+-- init.lua resolves the user's provider string through lookup(), so a padded
+-- or upper-case value must select the same backend, not abort the load.
+case("providers_lookup_trims_and_lowercases_the_name", function()
+  eq(providers.lookup("EXA"), providers.exa)
+  eq(providers.lookup("  SearXNG "), providers.searxng)
+  eq(providers.lookup("kagi"), providers.kagi)
+  eq(providers.lookup("   "), nil, "a blank name must not resolve")
+  eq(providers.lookup(nil), nil)
+  eq(providers.lookup("bogus"), nil)
 end)
 
 -- ── enabled_providers (the gate init.lua applies to `provider`) ──
@@ -196,6 +222,20 @@ case("enabled_providers_restricts_to_the_listed_names", function()
   assert(enabled_providers.is_enabled(list, "searxng"), "padding must be trimmed")
   assert(enabled_providers.is_enabled(list, "kagi"), "kagi must be enabled")
   eq(enabled_providers.is_enabled(list, "tavily"), false, "an unlisted provider must be disabled")
+end)
+
+-- Provider names match case-insensitively: "EXA" must not read as disabled
+-- (and init.lua lowercases the provider lookup to match).
+case("enabled_providers_matches_case_insensitively", function()
+  assert(enabled_providers.is_enabled("exa,searxng", "EXA"), "upper-case name must match")
+  assert(enabled_providers.is_enabled("EXA, SearXNG", "searxng"), "upper-case list must match")
+end)
+
+case("enabled_providers_trims_the_provider_name", function()
+  assert(enabled_providers.is_enabled("exa,searxng", " EXA "), "a padded name must match after trim+lower")
+  assert(enabled_providers.is_enabled("exa", "exa "), "a trailing space must match")
+  eq(enabled_providers.is_enabled("exa", " tavily "), false, "a padded unlisted name stays disabled")
+  eq(enabled_providers.is_enabled("exa", nil), false, "a nil name stays disabled")
 end)
 
 -- ── kagi (POST /api/v1/search backend) ──
@@ -418,6 +458,27 @@ case("kagi_clean_entity_edges", function()
     assert(ok, "clean must not throw on malformed entity: " .. tostring(text))
     assert(text:find("&#", 1, true) or text:find("&bogus;", 1, true), "malformed entity should remain literal: " .. text)
   end
+end)
+
+-- The hand-rolled utf8 encoder must carry codepoints beyond the BMP (the
+-- LuaJIT test environment has no utf8 stdlib) and honour the hex marker's
+-- case while leaving surrogate and out-of-range codes literal.
+case("kagi_numeric_entities_beyond_bmp_encode_as_utf8", function()
+  local text = kagi.format_results(
+    '{"data":{"search":[{"url":"https://x.example","title":"a&#x1F600;b","snippet":"s"}]}}')
+  -- U+1F600 -> F0 9F 98 80
+  assert(text:find("a\240\159\152\128b", 1, true), text)
+end)
+
+case("kagi_numeric_entities_hex_case_and_decimal_surrogate", function()
+  local text = kagi.format_results(
+    '{"data":{"search":[{"url":"https://x.example","title":"&#X41;&#55296;&#x10FFFF;&#x110000;","snippet":"s"}]}}')
+  -- &#X41; decodes (hex marker is case-insensitive), the decimal surrogate and
+  -- the out-of-range codepoint stay literal, U+10FFFF is 4 bytes.
+  assert(text:find("A", 1, true), text)
+  assert(text:find("&#55296;", 1, true), text)
+  assert(text:find("&#x110000;", 1, true), text)
+  assert(text:find("\244\143\191\191", 1, true), text)
 end)
 
 if #failures > 0 then

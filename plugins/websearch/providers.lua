@@ -4,7 +4,7 @@
 -- is a plain GET /search?format=json (searxng.lua), and kagi a POST to its
 -- Search API (kagi.lua).
 
-return {
+local M = {
   exa = {
     label = "Exa AI",
     endpoint = "https://mcp.exa.ai/mcp",
@@ -121,3 +121,14 @@ return {
     end,
   },
 }
+
+-- Resolve a user-typed provider name: trim and lower-case it first, so a
+-- padded or upper-case value (" EXA ") selects the same backend instead of
+-- aborting the load with "unknown provider".
+function M.lookup(name)
+  local key = tostring(name or ""):match("^%s*(.-)%s*$"):lower()
+  if key == "" then return nil end
+  return M[key]
+end
+
+return M

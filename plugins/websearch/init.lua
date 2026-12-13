@@ -19,8 +19,10 @@ local output_limits = require("maki.output_limits")
 local function provider_desc()
   local names, envs = {}, {}
   for name, backend in pairs(providers) do
-    names[#names + 1] = string.format('"%s" (%s)', name, backend.label)
-    envs[#envs + 1] = backend.env
+    if type(backend) == "table" then -- skip the lookup helper
+      names[#names + 1] = string.format('"%s" (%s)', name, backend.label)
+      envs[#envs + 1] = backend.env
+    end
   end
   table.sort(names)
   table.sort(envs)
@@ -56,11 +58,16 @@ local opts = maki.api.register_options(output_limits.extend({
   },
 }))
 
-local provider = providers[opts.provider]
+-- Provider names are lower-case keys in providers.lua; accept any case or
+-- padding the user typed (" EXA ") instead of aborting the load with
+-- "unknown provider".
+local provider = providers.lookup(opts.provider)
 if not provider then
   local names = {}
-  for name in pairs(providers) do
-    table.insert(names, '"' .. name .. '"')
+  for name, p in pairs(providers) do
+    if type(p) == "table" then
+      table.insert(names, '"' .. name .. '"')
+    end
   end
   table.sort(names)
   error(
@@ -78,7 +85,7 @@ local function check_enabled_names(list)
   for entry in string.gmatch(list, '([^,]+)') do
     local name = entry:match('^%s*(.-)%s*$')
     -- A typo would otherwise surface as "the provider you want is disabled".
-    if name ~= '' and not providers[name] then
+    if name ~= '' and not providers[name:lower()] then
       error('websearch: plugins.websearch.enabled_providers names an unknown provider "' .. name .. '"')
     end
   end

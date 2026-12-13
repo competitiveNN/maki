@@ -10,8 +10,9 @@ local function is_enabled(enabled_providers, name)
   if list == "" then
     return true
   end
+  local wanted = trim(tostring(name or "")):lower()
   for entry in string.gmatch(list, "([^,]+)") do
-    if trim(entry) == name then
+    if trim(entry):lower() == wanted then
       return true
     end
   end

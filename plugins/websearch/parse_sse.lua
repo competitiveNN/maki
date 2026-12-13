@@ -31,10 +31,11 @@ end
 
 local function parse_sse_response(body)
   if type(body) ~= "string" then return NO_RESULTS_MSG end
-  for raw in body:gmatch("[^\n]+") do
-    local line = raw:gsub("\r$", "")
-    -- SSE allows an optional single space after "data:" and CRLF endings;
-    -- "^data: (.+)" dropped no-space events and captured the trailing \r.
+  -- SSE line terminators are LF, CRLF, or a lone CR, so split on both CR and
+  -- LF: splitting on LF only merged CR-separated events into one undecodable
+  -- "data:" payload.
+  for line in body:gmatch("[^\r\n]+") do
+    -- SSE allows an optional single space after "data:".
     local data = line:match("^data:%s?(.*)$")
     data = data and data:gsub("%s+$", "")
     if data and data ~= "" then
