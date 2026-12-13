@@ -247,15 +247,17 @@ async fn wait(
     id: String,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Table>> {
-    let timeout = match opts
-        .as_ref()
-        .map(|opts| opts.opt::<f64>(TIMEOUT_KEY))
-        .transpose()
-    {
-        Ok(timeout) => timeout.flatten(),
-        Err(e) => {
+    // Read the raw value first: `opt::<f64>` goes through Lua coercion, so
+    // a numeric string would pass as a number. Only a real Lua number (or
+    // an integer) counts; anything else present is an error, not a wait.
+    let timeout = match opts.as_ref().and_then(|opts| opts.raw_get::<Value>(TIMEOUT_KEY).ok()) {
+        None | Some(Value::Nil) => None,
+        Some(Value::Number(n)) => Some(n),
+        Some(Value::Integer(n)) => Some(n as f64),
+        Some(other) => {
             return Ok(err_pair(format!(
-                "maki.task.wait: timeout must be a number: {e}"
+                "maki.task.wait: timeout must be a number, got {}",
+                other.type_name()
             )));
         }
     };
@@ -845,6 +847,23 @@ mod tests {
             .await
             .unwrap();
         assert!(waited.is_none(), "a bad timeout must not wait");
+        let err = err.expect("an error naming the bad timeout");
+        assert!(err.contains("timeout"), "{err}");
+    }
+
+    /// Regression: mlua reads an `f64` through Lua coercion, so a numeric
+    /// string like `"30"` would slip past the number check and wait 30 s
+    /// instead of erroring like every other non-number. Only real numbers
+    /// pass; strings error even when they parse.
+    #[tokio::test]
+    async fn wait_with_a_string_timeout_errors_instead_of_coercing() {
+        let (lua, _chat) = inspect_lua(inspect_control(true), false);
+        let (waited, err): (Option<Table>, Option<String>) = lua
+            .load("return task.wait(ctx, 'toolu_missing', { timeout = '30' })")
+            .eval_async()
+            .await
+            .unwrap();
+        assert!(waited.is_none(), "a string timeout must not wait");
         let err = err.expect("an error naming the bad timeout");
         assert!(err.contains("timeout"), "{err}");
     }

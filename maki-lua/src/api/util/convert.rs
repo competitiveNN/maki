@@ -272,7 +272,10 @@ fn json_to_lua_inner(
         JsonValue::Object(map) => {
             let table = lua.create_table_with_capacity(0, map.len())?;
             let mut local_cut = false;
-            let mut saw_truncated = false;
+            // A real `truncated` payload key keeps its value or stays
+            // absent when the budget dies before it; the synthetic flag
+            // only fills a table whose source never carried the key.
+            let real_truncated = map.contains_key("truncated");
             for (key, val) in map {
                 if spent(budget) {
                     local_cut = true;
@@ -286,12 +289,9 @@ fn json_to_lua_inner(
                     local_cut = true;
                     *cut = true;
                 }
-                saw_truncated |= key == "truncated";
                 table.set(key.as_str(), value)?;
             }
-            // A real `truncated` payload key keeps its value; the synthetic
-            // flag only fills a table that has none.
-            if local_cut && !saw_truncated {
+            if local_cut && !real_truncated {
                 table.set("truncated", true)?;
             }
             Value::Table(table)
@@ -1106,6 +1106,35 @@ mod tests {
         let back = lua_to_json_within(&lua, &value, &big).unwrap();
         let obj = back.as_object().unwrap();
         assert_eq!(obj["truncated"], serde_json::json!(false));
+    }
+
+    /// Regression: a real `truncated` key that sorts after a value eating
+    /// the whole budget is never emitted, so the loop must not stamp the
+    /// synthetic flag in its place — an untouched pass-through would hand
+    /// back a fabricated `truncated: true` the template never carried.
+    /// serde_json's sorted map puts the big `a` first here.
+    #[test]
+    fn bounded_conversion_keeps_a_real_truncated_key_the_budget_never_reached() {
+        let lua = Lua::new();
+        let big = serde_json::json!({
+            "a": "x".repeat(MAX_CONVERT_BYTES),
+            "truncated": false,
+        });
+        let value = json_to_lua_bounded(&lua, &big).unwrap();
+        let table = value.as_table().unwrap();
+        assert!(
+            table.raw_get::<mlua::Value>("truncated").unwrap().is_nil(),
+            "budget died before the real key; no synthetic flag may stand in"
+        );
+        // The key past the budget is simply gone (the cut working as
+        // designed), and nothing fabricates a `truncated` in its place:
+        // back-conversion must not invent `\"truncated\": true` either.
+        let back = lua_to_json_within(&lua, &value, &big).unwrap();
+        let obj = back.as_object().unwrap();
+        assert!(
+            !obj.contains_key("truncated"),
+            "no fabricated flag may stand in for the dropped key: {back}"
+        );
     }
 
     /// The exact path everywhere else relies on has no budget at all.
