@@ -994,6 +994,9 @@ impl MessagesPanel {
             let Some(id) = candidate else { break };
             map.remove(&id);
             order.retain(|existing| existing != &id);
+            // Drop stale order keys with no map entry so `order` stays a
+            // mirror of the map keys; drift otherwise wastes later scans.
+            order.retain(|existing| map.contains_key(existing));
         }
     }
 

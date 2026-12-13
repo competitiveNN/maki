@@ -376,8 +376,15 @@ fn control_changed(palette: &CommandPalette, before: &str, after: &str) -> bool 
     }
     // Any line break (not just `\n`) hides a second visual line; the palette
     // splits on every Unicode whitespace, so `\r`, U+2028/29, U+0085 count too.
+    // Invisible separators count too: VT/FF/NBSP-family whitespace, ZWSP and
+    // NUL all sit at an argument boundary while hiding it on screen.
     fn has_line_break(s: &str) -> bool {
-        s.contains(['\n', '\r', '\u{2028}', '\u{2029}', '\u{85}'])
+        s.chars().any(|c| {
+            c == '\n' || c == '\r' || c == '\u{2028}' || c == '\u{2029}' || c == '\u{85}'
+                || c == '\u{b}' || c == '\u{c}' || c == '\u{a0}' || c == '\u{1680}'
+                || ('\u{2000}'..='\u{200a}').contains(&c) || c == '\u{202f}'
+                || c == '\u{205f}' || c == '\u{3000}' || c == '\u{200b}' || c == '\0'
+        })
     }
     fn head(s: &str) -> &str { s.split_whitespace().next().unwrap_or("") }
     // The head must name a registered command exactly; otherwise Enter's
@@ -424,7 +431,9 @@ fn is_at_completion(b: &str, a: &str) -> bool {
     let tail = &a[at..];
     // The fragment the user typed stays a single token too: `@plu` cannot
     // grow a second word behind the completion.
-    !b[at..].contains(char::is_whitespace) && !tail.chars().any(char::is_whitespace)
+    // Invisible separators/control chars hide a break too (see has_line_break).
+    let bad = |c: char| c.is_whitespace() || c == '\u{200b}' || c == '\0' || c.is_control();
+    !b[at..].chars().any(bad) && !tail.chars().any(bad)
 }
 
 /// Why Enter may not send {what} the plugins that wrote {buffer} left

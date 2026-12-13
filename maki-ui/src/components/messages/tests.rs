@@ -3886,3 +3886,21 @@ fn prune_never_evicts_a_retained_key_behind_duplicate_order() {
     assert!(map.contains_key("fresh"), "the just-recorded entry must survive");
     assert_eq!(map.len(), 4);
 }
+
+/// Regression (r172-f): `prune_finished_tool_state` retained stale `order`
+/// keys whose map entry was already evicted, so `order` drifted from `map`
+/// keys and every later prune paid full scans. Each eviction now also drops
+/// stale order keys (map-membership retain).
+#[test]
+fn prune_drops_stale_order_keys_on_eviction() {
+    let mut map: std::collections::HashMap<String, i32> =
+        (0..5).map(|i| (format!("t{i}"), i)).collect();
+    let mut order: std::collections::VecDeque<String> =
+        ["ghost".into(), "t0".into(), "t1".into(), "t2".into()].into_iter().collect();
+    MessagesPanel::prune_finished_tool_state(&mut map, &mut order, 3, |_| false);
+    assert_eq!(map.len(), 3);
+    assert!(
+        order.iter().all(|k| map.contains_key(k)),
+        "stale order keys pruned: order={order:?}"
+    );
+}

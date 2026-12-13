@@ -14423,3 +14423,33 @@ fn a_plugin_line_break_before_the_at_still_taints(sep: char) {
         "a line break in earlier args must taint: {sep:?}"
     );
 }
+
+/// Regression (r172-f): the @-exemption's one-line guard covered only
+/// \n \r U+2028/29 U+0085, so a NUL or VT/FF/NBSP-family separator (and ZWSP)
+/// before the `@` hid a second argument boundary the palette parses while
+/// the exemption still passed. Fixture: /btw arg1<sep>arg2 @plu -> completion
+/// fills the @ fragment only; the exemption must taint (writers non-empty),
+/// because <sep> already splits the "one-token" tail into two tokens.
+#[test_case('\0'      ; "nul")]
+#[test_case('\u{b}'   ; "vertical_tab")]
+#[test_case('\u{c}'   ; "form_feed")]
+#[test_case('\u{a0}'  ; "nbsp")]
+#[test_case('\u{202f}' ; "narrow_nbsp")]
+#[test_case('\u{200b}' ; "zwsp")]
+#[test_case('\u{2007}' ; "figure_space")]
+fn a_plugin_invisible_separator_before_the_at_still_taints(sep: char) {
+    let mut app = test_app();
+    type_keys(&mut app, &format!("/btw first{sep}rest @plu"));
+    let start = app.input_box.buffer.value().find("@plu").unwrap();
+    let len = app.input_box.buffer.value().len();
+    let edit = InputEdit {
+        caller: named(only(Permission::Input)).owned_by(Arc::from(SECOND_WRITER)),
+        ..planned_edit(&app, start, len, "/home/fra/x")
+    };
+    apply_edit(&mut app, edit).unwrap();
+    assert!(
+        !app.input_box.buffer.writers().is_empty(),
+        "invisible separator before @ must taint (sep U+{:04X})",
+        sep as u32
+    );
+}
