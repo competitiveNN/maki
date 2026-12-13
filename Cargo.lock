@@ -4191,6 +4191,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.4",
  "insta",
+ "memmap2",
  "reqwest",
  "rusqlite",
  "serde",

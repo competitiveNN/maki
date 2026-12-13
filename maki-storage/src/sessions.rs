@@ -9,7 +9,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -916,7 +916,7 @@ enum LogRecord<M, U, T> {
         #[serde(default, skip_serializing)]
         usage_by_model: HashMap<String, StoredTokenUsage>,
         #[serde(flatten)]
-        meta: SessionMeta,
+        meta: Box<SessionMeta>,
     },
 }
 
@@ -1603,7 +1603,7 @@ where
             subagents: session.subagents.clone(),
             usage_by_spec: session.usage_by_spec.clone(),
             usage_by_model: HashMap::new(),
-            meta: session.meta.clone(),
+            meta: Box::new(session.meta.clone()),
         },
     )?;
     Ok(buf)
@@ -1838,7 +1838,7 @@ where
                 subagents = m_subagents;
                 usage_by_spec = m_usage_by_spec;
                 usage_by_model = m_usage_by_model;
-                meta = m_meta;
+                meta = *m_meta;
             }
         }
     }
@@ -2257,11 +2257,22 @@ where
     T: DeserializeOwned,
 {
     let file = File::open(path).map_err(StorageError::from)?;
+    let display = path.display().to_string();
     let _intern = crate::intern::Scope::enter();
-    // Large capacity: JSONL lines can be multi-MB (tool outputs/images) and
-    // the default 8KB BufReader would issue many tiny reads per line.
-    let reader = BufReader::with_capacity(256 * 1024, file);
-    let mut session: Session<M, U, T> = load_jsonl_reader(reader, &path.display().to_string())?;
+    // Map the JSONL when the filesystem allows it: the parsed session is
+    // identical either way, but the raw bytes then ride as clean file pages the
+    // kernel can evict and re-read, instead of anonymous heap they cannot
+    // leave. Fallback covers empty and special files, which have no mapping.
+    // Safe: the mapping is read-only, is unmapped before this function returns,
+    // and a file truncated after `File::open` only risks a SIGBUS inside a
+    // maki-exclusive claim, which a concurrent writer cannot hold.
+    let mapped = unsafe { memmap2::Mmap::map(&file) }.ok();
+    let mut session: Session<M, U, T> = match mapped.as_ref().map(|m| m.as_ref()) {
+        Some(bytes) => load_jsonl_reader(Cursor::new(bytes), &display),
+        // Large capacity: JSONL lines can be multi-MB (tool outputs/images) and
+        // the default 8KB BufReader would issue many tiny reads per line.
+        None => load_jsonl_reader(BufReader::with_capacity(256 * 1024, file), &display),
+    }?;
     session.title = normalize_title(&session.title);
     // Freshly loaded: unique Arcs, but avoid Clone bounds from make_mut.
     if let Some(v) = Arc::get_mut(&mut session.messages) {
@@ -3587,6 +3598,62 @@ mod tests {
         assert_eq!(loaded.messages().len(), 1);
         assert_eq!(loaded.version, SESSION_VERSION);
         assert_eq!(loaded.subagent_messages["tool-1"].len(), 2);
+    }
+
+    /// Regression: the load funnels parse through a file mapping so the raw
+    /// JSONL bytes ride as evictable file pages instead of anonymous heap. The
+    /// mapped path must return the same session the buffered one did.
+    #[test]
+    fn load_parses_a_mapped_session_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("anthropic/claude-sonnet-4", "/project");
+        session.push_message(user_message("mapped hello"));
+        session.insert_tool_output("toolu_1".into(), Arc::new(json!({"text": "out"})));
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.messages().len(), 1);
+        assert_eq!(loaded.messages()[0], user_message("mapped hello"));
+        assert_eq!(loaded.tool_outputs()["toolu_1"], Arc::new(json!({"text": "out"})));
+    }
+
+    /// A file with no length has no mapping: the fallback must take it and
+    /// answer with the same error the buffered path always did, not a panic or
+    /// a silently empty session.
+    #[test]
+    fn an_unmappable_session_file_falls_back_to_the_buffered_reader() {
+        let tmp = TempDir::new().unwrap();
+        let session: TestSession = Session::new("anthropic/claude-sonnet-4", "/project");
+        let path = jsonl_path(tmp.path(), session.id);
+        std::fs::write(&path, b"").unwrap();
+
+        let error = TestSession::read_only_from(session.id, tmp.path()).unwrap_err();
+        assert!(
+            matches!(error, super::SessionError::Storage(StorageError::NotFound(_)))
+                || matches!(error, super::SessionError::MissingHeader { .. }),
+            "an empty session file must still fail the documented way: {error:?}"
+        );
+    }
+
+    /// The rewind picker's archive reads travel the same mapping: a sealed
+    /// window has to load whole, from its archive file.
+    #[test]
+    fn archive_in_loads_a_mapped_archive_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("anthropic/claude-sonnet-4", "/project");
+        session.push_message(user_message("sealed away"));
+        let archive_dir = dir.join(super::ARCHIVE_DIR).join(session.id.to_string());
+        std::fs::create_dir_all(&archive_dir).unwrap();
+        write_full_session(
+            &mut std::fs::File::create(archive_dir.join("3.jsonl")).unwrap(),
+            &session,
+        )
+        .unwrap();
+
+        let loaded = TestSession::archive_in(session.id, 3, dir).unwrap().unwrap();
+        assert_eq!(loaded.messages(), session.messages());
     }
 
     #[test]
