@@ -391,6 +391,10 @@ fn control_changed(palette: &CommandPalette, before: &str, after: &str) -> bool 
         && head_is_command
         && at_in_args
         && head(b).eq_ignore_ascii_case(head(a))
+        // The completed text must still be the command Enter would run:
+        // an arg on a zero-arg command rules it out, the palette clears,
+        // and Enter sends the line as a message instead.
+        && palette.offers_for(h, a)
         && !a.contains('\n')
         && is_at_completion(b, a)
     {

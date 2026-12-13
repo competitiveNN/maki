@@ -707,6 +707,32 @@ impl CommandPalette {
         self.find_item(name).is_some()
     }
 
+    /// Whether {text} (the sent text) is one Enter would run as exactly
+    /// {head} (case-insensitive): the palette's own parse of the head and
+    /// arg count must still offer that command. A head the input rules
+    /// out (too many args, a bang it does not read) clears the palette,
+    /// so Enter would not run it — it sends the text as a message instead.
+    pub(crate) fn offers_for(&self, head: &str, text: &str) -> bool {
+        let Some(stripped) = text.strip_prefix(COMMAND_PREFIX) else {
+            return false;
+        };
+        let parts: Vec<&str> = stripped.split_whitespace().collect();
+        let raw_word = parts.first().copied().unwrap_or(stripped);
+        let (cmd_word, bang) = raw_word
+            .strip_suffix('!')
+            .map_or((raw_word, false), |word| (word, true));
+        if !format!("/{cmd_word}").eq_ignore_ascii_case(head) {
+            return false;
+        }
+        let Some(item) = self.find_item(head) else {
+            return false;
+        };
+        if bang && !matches!(item.command_type, CommandType::Builtin(cmd) if cmd.bang) {
+            return false;
+        }
+        parts.len().saturating_sub(1) <= item.max_args
+    }
+
     /// Exact name lookup, case-insensitive like typing, but never fuzzy: an
     /// alias names one command on purpose, and a typo should report itself
     /// instead of running the closest neighbor.

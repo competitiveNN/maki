@@ -9092,6 +9092,30 @@ fn an_at_inside_the_head_cannot_launder_a_head_rewrite() {
     );
 }
 
+/// Regression: an `@` completion on a zero-arg command (`/usage @plu`)
+/// must taint. The completed text is no longer the palette's `/usage`:
+/// one argument rules it out, the palette clears, and Enter sends the
+/// line as a plain message the writer never had to pass for.
+#[test]
+fn an_at_completion_on_a_zero_arg_command_still_taints() {
+    let mut app = test_app();
+    type_keys(&mut app, "/usage @plu");
+    let start = app.input_box.buffer.value().find("@plu").unwrap();
+    let len = app.input_box.buffer.value().len();
+    let edit = InputEdit {
+        caller: named(only(Permission::Input)).owned_by(Arc::from(SECOND_WRITER)),
+        ..planned_edit(&app, start, len, "/home/fra/x")
+    };
+    apply_edit(&mut app, edit).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "/usage /home/fra/x");
+    assert!(
+        !app.input_box.buffer.writers().is_empty(),
+        "completing an arg on a zero-arg command must taint"
+    );
+    let err = press_enter(&mut app).unwrap_err();
+    assert!(err.contains("wrote part of this"), "{err}");
+}
+
 /// A plugin that rewrites the command head IS tainting (injection).
 #[test]
 fn a_plugin_rewriting_command_head_still_taints() {
@@ -9112,11 +9136,12 @@ fn a_plugin_rewriting_command_head_still_taints() {
 /// edit. Enter resolves `/usagex` by fuzzy match, which can pick a
 /// different command than the head names, so the @-completion exemption
 /// must not cover a head change. An arg-only edit that leaves the head
-/// naming a registered command exactly stays untainted.
+/// naming a registered command exactly (and still offered with its new
+/// arg count) stays untainted.
 #[test]
 fn a_plugin_growing_the_head_past_the_registered_name_still_taints() {
     let mut app = test_app();
-    type_keys(&mut app, "/usage @plu");
+    type_keys(&mut app, "/cd @plu");
     let start = app.input_box.buffer.value().find("@plu").unwrap();
     let len = app.input_box.buffer.value().len();
     let edit = InputEdit {
@@ -9124,8 +9149,9 @@ fn a_plugin_growing_the_head_past_the_registered_name_still_taints() {
         ..planned_edit(&app, start, len, "/home/fra/x")
     };
     apply_edit(&mut app, edit).unwrap();
-    assert_eq!(app.input_box.buffer.value(), "/usage /home/fra/x");
-    // Head unchanged, change confined to the @-fragment: untainted.
+    assert_eq!(app.input_box.buffer.value(), "/cd /home/fra/x");
+    // Head unchanged, change confined to the @-fragment, and /cd still
+    // offered with one arg: untainted.
     assert!(
         app.input_box.buffer.writers().is_empty(),
         "arg-only edit stays untainted"
