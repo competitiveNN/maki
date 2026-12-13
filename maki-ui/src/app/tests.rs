@@ -9154,7 +9154,45 @@ fn an_at_completion_on_a_zero_arg_command_still_taints() {
     assert!(err.contains("wrote part of this"), "{err}");
 }
 
-/// A plugin that rewrites the command head IS tainting (injection).
+/// Defense in depth: the @-exemption now asks the palette about both texts.
+/// This fixture is over `/goal`'s arg cap, so Enter would send it as a plain
+/// message and the writer keeps it tainted.
+#[test]
+fn an_at_edit_on_text_the_palette_would_not_offer_still_taints() {
+    let dir = tmp_state();
+    let mut app = build_app_with_lua(
+        dir.clone(),
+        Arc::new(test_writer(dir)),
+        LuaCommandReader::from_commands(vec![LuaCommandInfo {
+            name: "/goal".into(),
+            description: "Set a goal".into(),
+            plugin: "planner".into(),
+            reach: trusted(),
+            max_args: 1,
+        }]),
+    );
+    // "/goal a @plu": two arguments already, so Enter sends the line as a
+    // plain message, not as /goal.
+    type_keys(&mut app, "/goal a @plu");
+    let start = app.input_box.buffer.value().find("@plu").unwrap();
+    let len = app.input_box.buffer.value().len();
+    let edit = InputEdit {
+        caller: named(only(Permission::Input)).owned_by(Arc::from(SECOND_WRITER)),
+        ..planned_edit(&app, start, len, "/home/fra/x")
+    };
+    apply_edit(&mut app, edit).unwrap();
+    assert_eq!(app.input_box.buffer.value(), "/goal a /home/fra/x");
+    // Neither side is /goal as Enter would run it.
+    assert!(!app.command_palette.offers_for("/goal", "/goal a @plu"));
+    assert!(!app.command_palette.offers_for("/goal", "/goal a /home/fra/x"));
+    assert!(
+        !app.input_box.buffer.writers().is_empty(),
+        "a before text the palette would not offer must taint"
+    );
+    let err = press_enter(&mut app).unwrap_err();
+    assert!(err.contains("wrote part of this"), "{err}");
+}
+
 #[test]
 fn a_plugin_rewriting_command_head_still_taints() {
     let mut app = test_app();

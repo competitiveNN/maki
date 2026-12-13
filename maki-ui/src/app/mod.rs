@@ -408,6 +408,9 @@ fn control_changed(palette: &CommandPalette, before: &str, after: &str) -> bool 
         && at_in_args
         && h_base.eq_ignore_ascii_case(a_base)
         && b_bang == a_bang
+        // The exemption needs the palette's command on either side: an edit
+        // whose before text Enter would send as a plain message must taint.
+        && palette.offers_for(h_base, b)
         && palette.offers_for(h_base, a)
         && !has_line_break(b)
         && !has_line_break(a)
