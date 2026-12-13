@@ -8976,16 +8976,11 @@ fn a_submit_needs_the_grants_of_the_writer_too() {
     assert_eq!(app.input_box.buffer.value(), SHELL_LINE);
 }
 
-/// An @-completion that only fills an argument of an already-typed slash
-/// command must not taint the buffer: the user chose the command, the
-/// completion merely inserted a path. The writer cannot hold /goal's reach,
-/// but the command head is unchanged so Enter resolves it as the user's.
-#[test]
-fn a_completion_arg_edit_does_not_taint_a_slash_command() {
-    // /goal is a lua-registered command; register it so the head names a
-    // command exactly and the @-arg exemption applies.
-    let dir = StateDir::from_path(env::temp_dir());
-    let mut app = build_app_with_lua(
+/// A tab whose `/goal` command is Lua-registered, so an @-arg edit can leave
+/// the head naming that command exactly.
+fn goal_completion_app() -> App {
+    let dir = tmp_state();
+    build_app_with_lua(
         dir.clone(),
         Arc::new(test_writer(dir)),
         LuaCommandReader::from_commands(vec![LuaCommandInfo {
@@ -8995,7 +8990,16 @@ fn a_completion_arg_edit_does_not_taint_a_slash_command() {
             reach: trusted(),
             max_args: usize::MAX,
         }]),
-    );
+    )
+}
+
+/// An @-completion that only fills an argument of an already-typed slash
+/// command must not taint the buffer: the user chose the command, the
+/// completion merely inserted a path. The writer cannot hold /goal's reach,
+/// but the command head is unchanged so Enter resolves it as the user's.
+#[test]
+fn a_completion_arg_edit_does_not_taint_a_slash_command() {
+    let mut app = goal_completion_app();
     // User typed the command.
     type_keys(&mut app, "/goal start @plu");
     // Completion plugin accepts: replaces the @mention with a path (arg-only).
@@ -9018,6 +9022,40 @@ fn a_completion_arg_edit_does_not_taint_a_slash_command() {
     assert!(
         !flash.contains("wrote part of this"),
         "completion arg edit tainted a slash command: {flash}"
+    );
+}
+
+/// End-to-end: an arg-only @-completion edit leaves `/goal` untainted, so
+/// Enter clears the input and dispatches the completed command to the Lua
+/// host, not a refusal that leaves it behind.
+#[test]
+fn a_completion_arg_edit_dispatches_the_goal_command() {
+    let mut app = goal_completion_app();
+    let probe = probe_events(&mut app);
+
+    type_keys(&mut app, "/goal start @plu");
+    let before = app.input_box.buffer.value().len();
+    let start = app.input_box.buffer.value().find("@plu").unwrap();
+    let edit = InputEdit {
+        caller: named(only(Permission::Input)).owned_by(Arc::from(SECOND_WRITER)),
+        ..planned_edit(&app, start, before, "/home/fra/.config/maki/plugins/")
+    };
+    apply_edit(&mut app, edit).unwrap();
+
+    let submitted = press_enter(&mut app);
+    assert!(
+        submitted.is_ok(),
+        "Enter did not submit /goal after a completion arg edit: {submitted:?}"
+    );
+    assert_eq!(app.input_box.buffer.value(), "");
+    assert_eq!(
+        probe.try_recv_command(),
+        Some((
+            "/goal".to_owned(),
+            "start /home/fra/.config/maki/plugins/".to_owned(),
+            0
+        )),
+        "the completed /goal command never reached the Lua host"
     );
 }
 
