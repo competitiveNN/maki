@@ -165,6 +165,9 @@ impl Database {
 #[derive(Debug, Clone)]
 pub struct DatabasePool {
     inner: Arc<Mutex<Database>>,
+    /// Registry key captured at `get_pool` time; `None` for a directly
+    /// constructed pool that was never registered.
+    key: Option<Arc<str>>,
 }
 
 impl DatabasePool {
@@ -172,7 +175,14 @@ impl DatabasePool {
     pub fn new(path: &Path) -> Result<Self, StorageError> {
         Ok(Self {
             inner: Arc::new(Mutex::new(Database::open(path)?)),
+            key: None,
         })
+    }
+
+    /// The registry key this pool was opened under, for eviction that
+    /// must not re-derive the key from a path string (cwd may have moved).
+    pub fn pool_key(&self) -> Option<Arc<str>> {
+        self.key.clone()
     }
 
     /// Number of live `DatabasePool` clones sharing this connection.
@@ -230,12 +240,15 @@ fn registry() -> &'static Mutex<HashMap<String, RegistryEntry>> {
     POOL_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Get or create a shared database pool for the given path.
-pub fn get_pool(path: &Path) -> Result<DatabasePool, StorageError> {
-    // Canonicalize so equivalent spellings of one file share a pool. A
-    // not-yet-created database cannot canonicalize; its parent can (the open
-    // below creates both anyway), so key by canonical parent + file name
-    // rather than by the raw spelling.
+/// Registry key for `path`. SQLite special paths (`:memory:`, `""`) name
+/// no file: they key by literal spelling and never touch the filesystem
+/// for keying (canonicalizing their parent would bake cwd into the key,
+/// splits one logical DB across cwds, and creates dirs as a side effect).
+fn pool_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw == ":memory:" || raw.is_empty() {
+        return raw.into_owned();
+    }
     let key_path = match path.canonicalize() {
         Ok(p) => p,
         Err(_) => {
@@ -252,7 +265,16 @@ pub fn get_pool(path: &Path) -> Result<DatabasePool, StorageError> {
             }
         }
     };
-    let key = key_path.to_string_lossy().to_string();
+    key_path.to_string_lossy().into_owned()
+}
+
+/// Get or create a shared database pool for the given path.
+pub fn get_pool(path: &Path) -> Result<DatabasePool, StorageError> {
+    // Canonicalize so equivalent spellings of one file share a pool. A
+    // not-yet-created database cannot canonicalize; its parent can (the open
+    // below creates both anyway), so key by canonical parent + file name
+    // rather than by the raw spelling.
+    let key = pool_key(path);
     let mut reg = registry()
         .lock()
         .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?;
@@ -278,7 +300,8 @@ pub fn get_pool(path: &Path) -> Result<DatabasePool, StorageError> {
     {
         reg.remove(&lru_key);
     }
-    let pool = DatabasePool::new(path)?;
+    let mut pool = DatabasePool::new(path)?;
+    pool.key = Some(Arc::from(key.as_str()));
     reg.insert(
         key,
         RegistryEntry {
@@ -298,35 +321,25 @@ pub fn get_pool(path: &Path) -> Result<DatabasePool, StorageError> {
 /// Returns whether the pool is now unregistered (already gone, or evicted);
 /// `false` only while a live handle still holds it.
 pub fn evict_pool(path: &Path) -> Result<bool, StorageError> {
-    let key_path = match path.canonicalize() {
-        Ok(p) => p,
-        Err(_) => {
-            let parent = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            match std::fs::create_dir_all(parent).and_then(|()| parent.canonicalize()) {
-                Ok(canon) => match path.file_name() {
-                    Some(name) => canon.join(name),
-                    None => path.to_path_buf(),
-                },
-                Err(_) => path.to_path_buf(),
-            }
-        }
-    };
-    let key = key_path.to_string_lossy().to_string();
+    evict_pool_key(&pool_key(path))
+}
+
+/// Evict by the key the pool was opened under. A handle whose cwd moved
+/// since open must close through this, not by re-deriving a key from its
+/// raw path string.
+pub fn evict_pool_key(key: &str) -> Result<bool, StorageError> {
     let mut reg = registry()
         .lock()
         .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?;
     // Already gone (idle/LRU eviction removed it first): ready for a reopen,
     // so it reports success too — the entry is evictable/absent either way.
-    let gone = !reg.contains_key(&key);
+    let gone = !reg.contains_key(key);
     let evictable = gone
         || reg
-            .get(&key)
+            .get(key)
             .is_some_and(|entry| entry.pool.strong_count() <= 1);
     if evictable {
-        reg.remove(&key);
+        reg.remove(key);
     }
     Ok(evictable)
 }
@@ -364,6 +377,154 @@ mod pool_tests {
 
         drop(held);
         assert!(evict_pool(&path).unwrap(), "unheld pool must evict");
+    }
+
+    /// Regression (r171): `get_pool` canonicalizes a not-yet-created
+    /// parent (creating it), but `evict_pool` re-derives the key from the
+    /// path as spelled at close time. A handle opened by one spelling and
+    /// closed after a cwd change (or via a different relative spelling)
+    /// then evicts under the wrong key, leaving the pooled connection to
+    /// the unlinked inode registered. Eviction must hit the same key the
+    /// open used.
+    #[test]
+    #[serial_test::serial]
+    fn evict_pool_uses_the_openers_key_across_spellings() {
+        clear_pools();
+        let tmp = tempfile::tempdir().unwrap();
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(tmp.path()).unwrap();
+        let rel = Path::new("sub").join("db.sqlite");
+        let held = get_pool(&rel).unwrap();
+        drop(held);
+        // Evict via the absolute spelling of the same file.
+        let abs = tmp.path().join("sub").join("db.sqlite");
+        assert!(evict_pool(&abs).unwrap(), "absolute evict must hit rel key");
+        // A fresh open must not resurrect the evicted entry's connection
+        // identity as a second registered pool for the same file.
+        let reopened = get_pool(&abs).unwrap();
+        let rel_again = get_pool(&rel).unwrap();
+        assert!(
+            std::ptr::eq(&*reopened.inner, &*rel_again.inner),
+            "rel/abs opens must share one pool after evict"
+        );
+        drop(reopened);
+        drop(rel_again);
+        std::env::set_current_dir(prev_cwd).unwrap();
+        clear_pools();
+    }
+
+    /// Regression (r171): a relative db path opened under one cwd keys by
+    /// that cwd's canonical parent. `DbHandle::close` re-derives the key
+    /// from the raw path string; after the process changes cwd (a `/cd`
+    /// between open and close) the re-derived key names a different file,
+    /// so eviction misses and the stale connection stays registered.
+    /// Closing through the pool's own key must hit regardless of cwd.
+    #[test]
+    #[serial_test::serial]
+    fn pool_evict_by_key_hits_after_a_cwd_change() {
+        clear_pools();
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(tmp.path()).unwrap();
+        let held = get_pool(Path::new("db.sqlite")).unwrap();
+        let opener_key = held.pool_key().expect("registered pool carries its key");
+        // Record the identity only via address: holding the Arc itself
+        // would keep the pool non-evictable.
+        let stale_ptr = Arc::as_ptr(&held.inner) as usize;
+        drop(held);
+        std::env::set_current_dir(other.path()).unwrap();
+        // Re-deriving from the raw relative path now keys under `other`:
+        // it reports success (absent there) but leaves the stale entry.
+        assert!(evict_pool(Path::new("db.sqlite")).unwrap());
+        std::env::set_current_dir(tmp.path()).unwrap();
+        let reopened = get_pool(Path::new("db.sqlite")).unwrap();
+        assert_eq!(
+            stale_ptr,
+            Arc::as_ptr(&reopened.inner) as usize,
+            "raw-path evict after cwd change misses (the bug DbHandle had)"
+        );
+        drop(reopened);
+        std::env::set_current_dir(other.path()).unwrap();
+        assert!(
+            evict_pool_key(&opener_key).unwrap(),
+            "key-based evict must hit regardless of cwd"
+        );
+        std::env::set_current_dir(tmp.path()).unwrap();
+        let fresh = get_pool(Path::new("db.sqlite")).unwrap();
+        assert_ne!(
+            stale_ptr,
+            Arc::as_ptr(&fresh.inner) as usize,
+            "key-based evict must unregister the stale pool"
+        );
+        drop(fresh);
+        std::env::set_current_dir(prev_cwd).unwrap();
+        clear_pools();
+    }
+
+    /// Regression (r171): SQLite special paths (`:memory:`, `""`) are not
+    /// files. The custom pool keying canonicalizes their parent (creating
+    /// `.` dirs as a side effect) and joins the file name, so `:memory:`
+    /// keys as `<cwd>/:memory:` — and `Database::open`'s
+    /// `create_dir_all(parent)` plus `Connection::open` then treats it as
+    /// a relative file path the pool happily registers, colliding with a
+    /// real file literally named `:memory:`. Two opens expected to be
+    /// private in-memory DBs share one pooled file connection instead.
+    /// Special paths must key by their literal spelling and never touch
+    /// the filesystem for keying.
+    #[test]
+    #[serial_test::serial]
+    fn pool_key_treats_sqlite_special_paths_literally() {
+        clear_pools();
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(tmp.path()).unwrap();
+        let mem = Path::new(":memory:");
+        let pool1 = get_pool(mem).unwrap();
+        let first_ptr = Arc::as_ptr(&pool1.inner) as usize;
+        pool1
+            .with_conn(|db| {
+                db.execute("CREATE TABLE t (x INTEGER)", &[])?;
+                Ok(())
+            })
+            .unwrap();
+        drop(pool1);
+        // Same literal special path from a different cwd is the same
+        // in-memory database name: it must hit the same pool entry (and
+        // its table), not key by cwd and open a second connection.
+        std::env::set_current_dir(other.path()).unwrap();
+        let pool2 = get_pool(mem).unwrap();
+        assert_eq!(
+            first_ptr,
+            Arc::as_ptr(&pool2.inner) as usize,
+            ":memory: must key by literal spelling, not cwd"
+        );
+        // Evict by the literal path must unregister it (handle dropped
+        // above leaves only the registry ref, so eviction succeeds).
+        drop(pool2);
+        assert!(
+            evict_pool(mem).unwrap(),
+            "literal evict must hit the :memory: entry"
+        );
+        let pool3 = get_pool(mem).unwrap();
+        let has_table = pool3
+            .with_read(|db| {
+                let n: Option<i64> = db.query_one(
+                    "SELECT count(*) FROM sqlite_master WHERE name='t'",
+                    &[],
+                    |r| r.get(0),
+                )?;
+                Ok(n.unwrap_or(0) > 0)
+            })
+            .unwrap_or(false);
+        assert!(
+            !has_table,
+            "after evict, :memory: must be a fresh private database"
+        );
+        drop(pool3);
+        std::env::set_current_dir(prev_cwd).unwrap();
+        clear_pools();
     }
 }
 

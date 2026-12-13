@@ -91,9 +91,20 @@ impl mlua::UserData for DbHandle {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
+            let key = taken.as_ref().and_then(|p| p.pool_key());
             drop(taken);
-            maki_storage::sqlite::evict_pool(std::path::Path::new(&this.path))
-                .map_err(storage_err)?;
+            match &key {
+                // Evict under the key the pool was opened under: re-deriving
+                // from the path string keys by the *current* cwd, which may
+                // have moved since open (e.g. a `/cd`) and would miss.
+                Some(k) => {
+                    maki_storage::sqlite::evict_pool_key(k).map_err(storage_err)?;
+                }
+                None => {
+                    maki_storage::sqlite::evict_pool(std::path::Path::new(&this.path))
+                        .map_err(storage_err)?;
+                }
+            }
             Ok(())
         });
     }

@@ -34,6 +34,9 @@ const MAX_JSON_DEPTH: usize = 128;
 /// past this a payload is cut instead of copied whole. Well above the 50 KiB
 /// default tool output cap, so ordinary payloads stay exact.
 pub(crate) const MAX_CONVERT_BYTES: usize = 256 * 1024;
+/// Table slots a bounded conversion reserves up front; Luau grows the
+/// table amortized for elements that actually fit the budget.
+const BOUNDED_CAP: usize = 64;
 
 /// An `Option<T>` that reads `maki.NIL` as `None`. mlua reads any non-nil
 /// value as `Some`, so a field from `maki.json.decode` that held null would
@@ -247,7 +250,14 @@ fn json_to_lua_inner(
             Value::String(lua.create_string(kept)?)
         }
         JsonValue::Array(items) => {
-            let table = lua.create_table_with_capacity(items.len(), 0)?;
+            // Bounded: reserve a small fixed cap, not the whole source —
+            // elements past the budget are dropped and must not pre-allocate.
+            let cap = if budget.is_some() {
+                items.len().min(BOUNDED_CAP)
+            } else {
+                items.len()
+            };
+            let table = lua.create_table_with_capacity(cap, 0)?;
             let mut local_cut = false;
             for (idx, item) in items.iter().enumerate() {
                 if spent(budget) {
@@ -270,7 +280,12 @@ fn json_to_lua_inner(
             Value::Table(table)
         }
         JsonValue::Object(map) => {
-            let table = lua.create_table_with_capacity(0, map.len())?;
+            let cap = if budget.is_some() {
+                map.len().min(BOUNDED_CAP)
+            } else {
+                map.len()
+            };
+            let table = lua.create_table_with_capacity(0, cap)?;
             let mut local_cut = false;
             // A real `truncated` payload key keeps its value or stays
             // absent when the budget dies before it; the synthetic flag
@@ -1025,6 +1040,28 @@ mod tests {
         assert_eq!(table.raw_get::<String>(1).unwrap(), "x".repeat(each));
         // Dropped elements are reported, not silent.
         assert_eq!(table.raw_get::<bool>("truncated").unwrap(), true);
+    }
+
+    /// Regression (r171): the bounded path reserved table capacity for the
+    /// whole source container before spending any budget, so a payload
+    /// whose first element eats the budget (dropping the rest) still
+    /// pre-allocated slots for every dropped element — heap the budget
+    /// exists to prevent. Capacity must be capped, not follow the source.
+    #[test]
+    fn bounded_conversion_does_not_preallocate_for_dropped_elements() {
+        let lua = Lua::new();
+        let mut items = vec![serde_json::json!("x".repeat(MAX_CONVERT_BYTES))];
+        items.extend((0..1_000_000).map(|_| serde_json::json!("")));
+        let before = lua.used_memory();
+        let value = json_to_lua_bounded(&lua, &serde_json::json!(items)).unwrap();
+        let table = value.as_table().unwrap();
+        assert_eq!(table.raw_len(), 1, "budget spent by the first element");
+        assert_eq!(table.raw_get::<bool>("truncated").unwrap(), true);
+        let growth = lua.used_memory().saturating_sub(before);
+        assert!(
+            growth < 4 * 1024 * 1024,
+            "bounded conversion pre-allocated {growth} bytes for dropped elements"
+        );
     }
 
     /// A cut over-budget object flags itself; a payload that fits does not,
