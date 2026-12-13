@@ -36,7 +36,9 @@ pub type StoredSession = Session<Message, TokenUsage, ToolOutput>;
 /// segments a reload rebuilds from the record. `loaded_tools` on the record
 /// stays too: the result block copies it, but a tool_search/call that loaded
 /// deferred tools rebuilds its display from the record's list, so dropping
-/// it loses the load names. An id that also appears in a
+/// it loses the load names. `Markdown` and `ReadDir` stay too: they are
+/// display flavors the result text does not carry (the reload synthesizes a
+/// `Plain` row without the record). An id that also appears in a
 /// subagent transcript stays regardless: a task tab renders its rows from the
 /// Out records after a reload, so a shared id must not lose its record just
 /// because the main transcript duplicates it. Idempotent.
@@ -78,7 +80,10 @@ pub fn has_duplicate_tool_outputs(session: &StoredSession) -> bool {
             return false;
         };
         let text = match output.as_ref() {
-            ToolOutput::Plain(t) | ToolOutput::Markdown(t) | ToolOutput::ReadDir(t)
+            // Only Plain drops: Markdown and ReadDir are display flavors the
+            // result text does not carry, so a reload would rebuild the row
+            // as Plain and lose the rendering (and ReadDir's annotation).
+            ToolOutput::Plain(t)
                 if t.state.is_none()
                     && t.instructions.as_deref().is_none_or(|b| b.is_empty())
                     && t.loaded_tools.is_empty() =>
@@ -126,7 +131,11 @@ pub fn prune_duplicate_tool_outputs(session: &mut StoredSession) {
                 continue;
             };
             let text = match output.as_ref() {
-                ToolOutput::Plain(t) | ToolOutput::Markdown(t) | ToolOutput::ReadDir(t)
+                // Only Plain drops: Markdown and ReadDir are display flavors
+                // the result text does not carry, so a reload would rebuild
+                // the row as Plain and lose the rendering (and ReadDir's
+                // annotation).
+                ToolOutput::Plain(t)
                     if t.state.is_none()
                         && t.instructions.as_deref().is_none_or(|b| b.is_empty())
                         && t.loaded_tools.is_empty() =>
@@ -1360,6 +1369,69 @@ mod tests {
         assert!(
             !session.tool_outputs().contains_key("toolu_empty"),
             "an empty-instructions duplicate must still drop"
+        );
+    }
+
+    /// Regression (r170): `Markdown` is a display flavor, not text. The
+    /// ToolResult carries only the words, so dropping the record loses the
+    /// flavor a reload rebuilds the row from (`build_loaded_tool` then
+    /// synthesizes `Plain`). `ReadDir` differs the same way: its flavor
+    /// decides the "N entries" annotation a reload recomputes.
+    #[test]
+    fn prune_keeps_markdown_and_readdir_flavor_duplicates() {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.push_message(Message {
+            role: Role::User,
+            content: vec![ContentBlock::tool_result(
+                "toolu_md",
+                "# Title\n\nbody",
+                false,
+            )],
+            ..Default::default()
+        });
+        session.insert_tool_output(
+            "toolu_md".into(),
+            Arc::new(ToolOutput::Markdown("# Title\n\nbody".into())),
+        );
+        session.push_message(Message {
+            role: Role::User,
+            content: vec![ContentBlock::tool_result("toolu_dir", "a.rs\nb.rs", false)],
+            ..Default::default()
+        });
+        session.insert_tool_output(
+            "toolu_dir".into(),
+            Arc::new(ToolOutput::ReadDir("a.rs\nb.rs".into())),
+        );
+        session.push_message(Message {
+            role: Role::User,
+            content: vec![ContentBlock::tool_result("toolu_plain", "plain body", false)],
+            ..Default::default()
+        });
+        session.insert_tool_output(
+            "toolu_plain".into(),
+            Arc::new(ToolOutput::Plain("plain body".into())),
+        );
+
+        prune_diff_outputs(&mut session);
+
+        assert!(
+            session.tool_outputs().contains_key("toolu_md"),
+            "a Markdown output was dropped as a duplicate, losing its flavor"
+        );
+        assert!(
+            matches!(
+                session.tool_outputs().get("toolu_md").map(Arc::as_ref),
+                Some(ToolOutput::Markdown(_))
+            ),
+            "the Markdown record must survive intact"
+        );
+        assert!(
+            session.tool_outputs().contains_key("toolu_dir"),
+            "a ReadDir output was dropped as a duplicate, losing its flavor"
+        );
+        assert!(
+            !session.tool_outputs().contains_key("toolu_plain"),
+            "a Plain duplicate must still drop"
         );
     }
 
