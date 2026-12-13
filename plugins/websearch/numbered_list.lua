@@ -4,9 +4,14 @@ local NO_RESULTS_MSG = require("constants").NO_RESULTS_MSG
 -- date, when the backend sends one), then the url and the snippet, which
 -- SearXNG calls content. Entries without a url are skipped.
 local function numbered_list(items, max_results)
+  if type(items) ~= "table" then items = {} end
+  local max = max_results
+  if type(max) ~= "number" or max ~= max or max < 0 then
+    max = math.huge
+  end
   local lines, n = {}, 0
   for _, item in ipairs(items) do
-    if n < max_results and type(item) == "table" and type(item.url) == "string" and item.url ~= "" then
+    if n < max and type(item) == "table" and type(item.url) == "string" and item.url ~= "" then
       n = n + 1
       local title = type(item.title) == "string" and item.title or item.url
       if type(item.published) == "string" then

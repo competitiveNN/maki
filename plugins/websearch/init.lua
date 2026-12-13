@@ -85,7 +85,7 @@ local function check_enabled_names(list)
   for entry in string.gmatch(list, '([^,]+)') do
     local name = entry:match('^%s*(.-)%s*$')
     -- A typo would otherwise surface as "the provider you want is disabled".
-    if name ~= '' and not providers[name:lower()] then
+    if name ~= '' and type(providers[name:lower()]) ~= "table" then
       error('websearch: plugins.websearch.enabled_providers names an unknown provider "' .. name .. '"')
     end
   end

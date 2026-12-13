@@ -8,8 +8,10 @@ local UNKNOWN_ERROR_MSG = "unknown error"
 local DECODE_OPTS = { luanil = { object = true, array = true } }
 
 local function extract_text(parsed)
-  local content = parsed.result and parsed.result.content
-  local text = type(content) == "table" and content[1] and content[1].text
+  local result = type(parsed.result) == "table" and parsed.result
+  local content = result and result.content
+  local first = type(content) == "table" and content[1]
+  local text = type(first) == "table" and first.text
   if type(text) == "string" and #text > 0 then
     return text
   end
@@ -24,7 +26,7 @@ local function failure_message(parsed)
     local message = type(err) == "table" and err.message or err
     return MCP_ERROR_PREFIX .. (type(message) == "string" and message or UNKNOWN_ERROR_MSG)
   end
-  if parsed.result and parsed.result.isError then
+  if type(parsed.result) == "table" and parsed.result.isError then
     return MCP_TOOL_ERROR_PREFIX .. (extract_text(parsed) or UNKNOWN_ERROR_MSG)
   end
 end
@@ -36,7 +38,7 @@ local function parse_sse_response(body)
   -- "data:" payload.
   for line in body:gmatch("[^\r\n]+") do
     -- SSE allows an optional single space after "data:".
-    local data = line:match("^data:%s?(.*)$")
+    local data = line:match("^data: ?(.*)$")
     data = data and data:gsub("%s+$", "")
     if data and data ~= "" then
       local parsed, parse_err = maki.json.decode(data, DECODE_OPTS)

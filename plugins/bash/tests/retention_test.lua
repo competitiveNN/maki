@@ -210,6 +210,8 @@ do
   check("cancel hook releases", cancel_block and cancel_block:find("release", 1, true) ~= nil)
   check("cancel hook does not yield on drain", not (cancel_block and cancel_block:find("log:drain()", 1, true)))
   check("cancel hook guards finishing", cancel_block and cancel_block:find("finishing", 1, true) ~= nil)
+  local finish_block = init2:match("local function finish%([^)]+%)(.-)ctx:finish%(")
+  check("finish hook releases after drain", finish_block and finish_block:find("bash_log.release%(log%)", 1, false) ~= nil)
 end
 
 io.write(fails == 0 and "\nALL PASS\n" or ("\n" .. fails .. " FAILED\n"))

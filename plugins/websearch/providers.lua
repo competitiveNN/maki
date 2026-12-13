@@ -128,7 +128,9 @@ local M = {
 function M.lookup(name)
   local key = tostring(name or ""):match("^%s*(.-)%s*$"):lower()
   if key == "" then return nil end
-  return M[key]
+  local v = M[key]
+  if type(v) ~= "table" then return nil end
+  return v
 end
 
 return M

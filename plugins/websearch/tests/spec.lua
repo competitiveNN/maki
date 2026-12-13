@@ -192,6 +192,31 @@ case("providers_lookup_trims_and_lowercases_the_name", function()
   eq(providers.lookup("bogus"), nil)
 end)
 
+-- lookup must not resolve the helper itself (or any non-table entry):
+-- a function passes init's truthiness check, then crashes on .tool/.env.
+case("providers_lookup_rejects_non_table_entries", function()
+  eq(providers.lookup("lookup"), nil)
+  eq(providers.lookup("LOOKUP"), nil)
+  eq(providers.lookup(" lookup "), nil)
+end)
+
+-- numbered_list must survive nil items / nil or non-number caps (local parity):
+-- callers hand it decoded payloads and user-supplied counts.
+case("numbered_list_nil_items_and_caps_are_no_results", function()
+  local numbered_list = require("numbered_list")
+  eq(numbered_list(nil, 5), NO_RESULTS_MSG)
+  eq(numbered_list({ { url = "u", title = "t" } }, nil), "1. t\n   u\n   ")
+  eq(numbered_list({ { url = "u", title = "t" } }, "5"), "1. t\n   u\n   ")
+end)
+
+-- A tab after "data:" is payload leading whitespace: JSON.parse skips it,
+-- so the event still parses (local behaves the same — only the exact
+-- single-space strip is deliberate, hence `"data: ?"` not `"%s?"`).
+case("parse_sse_data_with_tab_after_colon", function()
+  local ev = sse_line({ jsonrpc = "2.0", result = { content = { { text = "tabbed" } } } })
+  eq(parse_sse_response(ev:gsub("^data: ", "data:\t")), "tabbed")
+end)
+
 -- ── enabled_providers (the gate init.lua applies to `provider`) ──
 
 local enabled_providers = require("enabled_providers")
@@ -279,6 +304,17 @@ case("kagi_format_results_lists_known_categories_in_order", function()
   )
 end)
 
+case("parse_sse_non_table_result_and_content_do_not_raise", function()
+  -- A server can send well-formed JSON of the wrong shape ("result":42,
+  -- "content":[42]); indexing a scalar there crashed the handler instead
+  -- of falling through to no-results/error handling.
+  eq(parse_sse_response('data: {"result":42}'), NO_RESULTS_MSG)
+  eq(parse_sse_response('data: {"result":{"content":[42]}}'), NO_RESULTS_MSG)
+  local text, err = parse_sse_response('data: {"result":{"isError":true,"content":[42]}}')
+  eq(text, nil)
+  assert(err and err:find("unknown error", 1, true), tostring(err))
+end)
+
 case("kagi_format_results_decodes_entities_once", function()
   local body = '{"data":{"search":[{"url":"https://a.example","title":"t","snippet":'
     .. '"it&#39;s &#x41;&quot;b&quot; <span class=\\"ln-search-highlight\\">x</span> &amp;lt; &bogus; &#99999999;"}]}}'
@@ -326,6 +362,8 @@ case("searxng_encode_param_escapes_query_chars", function()
   eq(searxng.encode_param("a+b=c#d"), "a%2Bb%3Dc%23d")
   -- Lua patterns are byte-based, so each UTF-8 byte is escaped on its own.
   eq(searxng.encode_param("héllo"), "h%C3%A9llo")
+  -- nil must encode as empty, not the literal text "nil" in the query URL.
+  eq(searxng.encode_param(nil), "")
 end)
 
 case("searxng_resolve_base_prefers_option_over_env", function()

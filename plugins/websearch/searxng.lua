@@ -14,6 +14,7 @@ end
 -- Percent-encode everything outside the RFC 3986 unreserved set; queries
 -- carry spaces, ampersands and unicode.
 function M.encode_param(s)
+  if s == nil then return "" end
   return (tostring(s):gsub("[^%w%-_.~]", function(c)
     return string.format("%%%02X", c:byte())
   end))

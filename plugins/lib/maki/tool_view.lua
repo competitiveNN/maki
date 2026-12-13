@@ -405,15 +405,14 @@ end
 
 -- Call once after the last append so the collapsed notice renders.
 function ToolView.finish(self: ToolView)
+  local before_skipped = self.all_skipped
   self:shrink()
-  -- Collapsed notice condition: the ring lost lines (skipped) OR the
-  -- expandable buffer lost lines (all_skipped). Checking only `skipped`
-  -- missed the shrink with max_lines=inf: the ring capped at nothing, so
-  -- skipped stayed 0 while all_skipped grew, and the collapsed rows kept
-  -- their stale pre-shrink render with no "(N lines omitted)" notice --
-  -- exactly what plugins/edit's no-truncation invariant forbids.
-  if (self.keep == "head" or self.max == 0)
-    and (self.skipped > 0 or self.all_skipped > 0) then
+  -- Flush when the collapsed render is stale: head/max0 views never flushed
+  -- trailing appends, and a shrink changes the totals for every keep mode
+  -- (tail with an uncapped ring kept showing all pre-shrink lines).
+  if ((self.keep == "head" or self.max == 0)
+    and (self.skipped > 0 or self.all_skipped > 0))
+    or (self.all_skipped > before_skipped and not self.expanded) then
     self:flush()
   end
 end

@@ -335,5 +335,19 @@ do
   eq(view:visible_count(), 3, "visible_count agrees: all 3 lines shown")
 end
 
+-- Tail keep with an uncapped ring: finish shrinks all_lines but the collapsed
+-- rows must re-render, or the buf keeps the pre-shrink lines with no notice
+-- while visible_count already reports the retained count.
+do
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = math.huge, keep = "tail", retain_lines = 10 })
+  append_n(view, 50)
+  view:finish()
+  eq(view:visible_count(), 10, "tail/huge: visible_count is the retained ring")
+  eq(#buf.lines, 11, "tail/huge: buf re-renders with the collapsed notice")
+  eq(buf.lines[1][1][1], "... (40 lines) (click to expand)", "tail/huge: notice counts the shrink")
+  eq(buf.lines[2], "line41", "tail/huge: oldest retained line follows the notice")
+end
+
 print(string.format("tool_view: %d passed, %d failed", T.pass, T.fail))
 if T.fail > 0 then os.exit(1) end
