@@ -250,8 +250,10 @@ async fn wait(
     // Read the raw value first: `opt::<f64>` goes through Lua coercion, so
     // a numeric string would pass as a number. Only a real Lua number (or
     // an integer) counts; anything else present is an error, not a wait.
+    // `maki.NIL` counts as absent, like every `TableExt::opt` read.
     let timeout = match opts.as_ref().and_then(|opts| opts.raw_get::<Value>(TIMEOUT_KEY).ok()) {
         None | Some(Value::Nil) => None,
+        Some(other) if other.is_null() => None,
         Some(Value::Number(n)) => Some(n),
         Some(Value::Integer(n)) => Some(n as f64),
         Some(other) => {
@@ -865,6 +867,46 @@ mod tests {
             .unwrap();
         assert!(waited.is_none(), "a string timeout must not wait");
         let err = err.expect("an error naming the bad timeout");
+        assert!(err.contains("timeout"), "{err}");
+    }
+
+    /// Regression: `maki.NIL` (a JSON null a layer carried through) must
+    /// read as an absent timeout, like every `TableExt::opt` read — the
+    /// raw-value match used for type strictness matched only `nil`, so
+    /// the sentinel errored as "got lightuserdata" instead of waiting
+    /// with the call's own deadline.
+    #[tokio::test]
+    async fn wait_with_a_nil_sentinel_timeout_reads_as_absent() {
+        let (lua, _chat) = inspect_lua(inspect_control(true), false);
+        lua.globals()
+            .set("nil_sentinel", mlua::Value::NULL)
+            .unwrap();
+        let (waited, err): (Option<Table>, Option<String>) = lua
+            .load("return task.wait(ctx, 'toolu_missing', { timeout = nil_sentinel })")
+            .eval_async()
+            .await
+            .unwrap();
+        // Absent timeout => proceeds to id lookup, which errors naming
+        // the missing task, NOT the timeout type.
+        let err = err.expect("missing-id error");
+        assert!(
+            !err.contains("timeout must be a number"),
+            "NIL sentinel must count as absent, got: {err}"
+        );
+        assert!(waited.is_none());
+    }
+
+    /// A boolean timeout is a type error too, never Lua truthiness.
+    #[tokio::test]
+    async fn wait_with_a_bool_timeout_errors_instead_of_coercing() {
+        let (lua, _chat) = inspect_lua(inspect_control(true), false);
+        let (waited, err): (Option<Table>, Option<String>) = lua
+            .load("return task.wait(ctx, 'toolu_missing', { timeout = true })")
+            .eval_async()
+            .await
+            .unwrap();
+        assert!(waited.is_none());
+        let err = err.expect("error naming bad timeout");
         assert!(err.contains("timeout"), "{err}");
     }
 
