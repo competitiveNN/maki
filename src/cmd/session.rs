@@ -442,6 +442,7 @@ mod tests {
         SessionSummary {
             id: MakiId::generate(),
             title: title.to_owned(),
+            symbol: None,
             cwd: cwd.to_owned(),
             updated_at,
             last_message_at: updated_at,
