@@ -314,15 +314,25 @@ do
   eq(notice, "... (4 lines) (click to expand)", "shrink+overflow no double-count")
 end
 
--- A single hidden line that was dropped from the expand buffer must not index nil.
+-- A single hidden line that was dropped from the expand buffer must not index nil,
+-- and a ring that outgrew the expand buffer (max_expand_lines < max) must not
+-- show a phantom notice: every line is visible, so hidden is 0, matching
+-- visible_count.
 do
   local buf = mock_buf()
   local view = ToolView.new(buf, { max_lines = 10, keep = "head", max_expand_lines = 2, retain_lines = 2 })
   append_n(view, 3)
   view:finish()
-  -- collapsed shows ring (3 lines) but expand buffer kept 2; hidden = (2-3)? clamp to 0
-  -- actually ring_count=3, all_lines after shrink=2, all_skipped becomes 1
-  ok(#buf.lines > 0, "single-hidden-dropped: renders without error")
+  -- ring_count=3 > #all_lines=2 (expand buffer capped); all_skipped=1, so the
+  -- clamped-then-summed formula showed "(1 line)" while all 3 lines rendered.
+  local notice = nil
+  for _, line in ipairs(buf.lines) do
+    if type(line) == "table" and type(line[1]) == "table" and tostring(line[1][1]):find("click to expand") then
+      notice = line[1][1]
+    end
+  end
+  eq(notice, nil, "no phantom notice when the ring outgrew the expand buffer")
+  eq(view:visible_count(), 3, "visible_count agrees: all 3 lines shown")
 end
 
 print(string.format("tool_view: %d passed, %d failed", T.pass, T.fail))

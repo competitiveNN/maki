@@ -309,14 +309,15 @@ function ToolView.flush(self: ToolView)
     -- Collapsed notice: total lines not shown = lines dropped from the
     -- expandable buffer plus retained lines outside the visible ring. Before
     -- shrink this equals `skipped`; after shrink `skipped` was reset when the
-    -- ring was rebuilt, so derive it from the retained counts instead.
-    -- (#all_lines - ring_count) can be negative when the ring still holds
-    -- lines the expand buffer already dropped (max_expand_lines < max).
+    -- ring was rebuilt, so derive it from the retained counts instead. The
+    -- same total as visible_count: clamping the ring term before the sum
+    -- would double-count when the ring holds lines the expand buffer already
+    -- dropped (max_expand_lines < max) -- all_skipped already paid for those.
     local hidden_from_ring = #self.all_lines - self.ring_count
-    if hidden_from_ring < 0 then
-      hidden_from_ring = 0
-    end
     local hidden = self.all_skipped + hidden_from_ring
+    if hidden < 0 then
+      hidden = 0
+    end
     local notice: Line?
     if hidden >= 2 then
       notice = { { "... (" .. hidden .. " lines) (click to expand)", "dim" } }
