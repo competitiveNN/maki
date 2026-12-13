@@ -142,6 +142,14 @@ case("parse_sse_non_object_json_is_error", function()
   assert(err and err:find("SSE JSON parse error", 1, true), "got: " .. tostring(err))
 end)
 
+case("parse_sse_non_object_json_array_is_error", function()
+  -- A top-level JSON array decodes to a table with numeric keys; it is not
+  -- a JSON object and must read as a parse error, not "no results".
+  local text, err = parse_sse_response("data: [1,2]")
+  eq(text, nil)
+  assert(err and err:find("SSE JSON parse error", 1, true), "got: " .. tostring(err))
+end)
+
 case("parse_sse_leading_bom_is_ignored", function()
   -- WHATWG SSE: a leading U+FEFF must be ignored; otherwise a BOM'd stream's
   -- only event read as no-results.
@@ -590,6 +598,34 @@ end)
 
 case("kagi_error_text_null_hole_does_not_drop_later_messages", function()
   eq(kagi.error_text('{"errors":[{"message":"m1"},null,{"message":"m2"}]}'), "m1; m2")
+end)
+
+case("kagi_error_text_surfaces_numeric_and_string_details", function()
+  -- Wrong-shape details must not silently drop the server's reason.
+  eq(kagi.error_text('{"errors":[{"code":429}]}'), "429")
+  eq(kagi.error_text('{"errors":["plain reason"]}'), "plain reason")
+  eq(kagi.error_text('{"errors":"oops"}'), "oops")
+end)
+
+case("searxng_format_results_holed_error_array_surfaces_reason", function()
+  -- error_reason must scan numeric keys, not only [1]: a null first
+  -- element (luanil hole) hid every later entry.
+  local _, why = searxng.format_results({ error = { [3] = "third reason" } }, 5)
+  assert(why:find("third reason", 1, true), why)
+  local _, why2 = searxng.format_results({ error = { [2] = { message = "second reason" } } }, 5)
+  assert(why2:find("second reason", 1, true), why2)
+end)
+
+case("numbered_list_fractional_cap_truncates", function()
+  local numbered_list = require("numbered_list")
+  local text = numbered_list({
+    { url = "https://a.example", title = "a" },
+    { url = "https://b.example", title = "b" },
+    { url = "https://c.example", title = "c" },
+  }, 2.5)
+  assert(text:find("1. a", 1, true), text)
+  assert(text:find("2. b", 1, true), text)
+  assert(not text:find("3. c", 1, true), text)
 end)
 
 if #failures > 0 then

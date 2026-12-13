@@ -84,13 +84,20 @@ function M.error_text(body)
   if type(body) ~= "string" then return nil end
   local parsed = maki.json.decode(body, DECODE_OPTS)
   local errors = type(parsed) == "table" and (parsed.errors or parsed.error)
+  if type(errors) == "string" or type(errors) == "number" then
+    local trace = type(parsed.meta) == "table" and parsed.meta.trace
+    return tostring(errors) .. (type(trace) == "string" and (" (trace id: " .. trace .. ")") or "")
+  end
   if type(errors) ~= "table" then
     return nil
   end
   local messages = {}
   for _, detail in ipairs(ordered_items(errors)) do
-    local message = type(detail) == "table" and (detail.message or detail.code)
-    if type(message) == "string" then
+    local message = type(detail) == "table" and (detail.message or detail.code) or detail
+    if type(message) == "number" then
+      message = tostring(message)
+    end
+    if type(message) == "string" and message ~= "" then
       table.insert(messages, message)
     end
   end

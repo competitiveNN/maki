@@ -45,9 +45,27 @@ local function error_reason(data)
     return tostring(why)
   end
   if type(why) == "table" then
-    local inner = why.message or why.code or why.error or why[1]
+    local inner = why.message or why.code or why.error
     if type(inner) == "string" or type(inner) == "number" then
       return tostring(inner)
+    end
+    -- First entry in index order: a luanil null at [1] is a hole.
+    local best_idx, best_val
+    for k, v in pairs(why) do
+      if type(k) == "number" and k >= 1 and k == math.floor(k) then
+        if not best_idx or k < best_idx then
+          best_idx, best_val = k, v
+        end
+      end
+    end
+    if type(best_val) == "string" or type(best_val) == "number" then
+      return tostring(best_val)
+    end
+    if type(best_val) == "table" then
+      local nested = best_val.message or best_val.code or best_val.error
+      if type(nested) == "string" or type(nested) == "number" then
+        return tostring(nested)
+      end
     end
   end
 end

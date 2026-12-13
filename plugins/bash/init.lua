@@ -766,7 +766,13 @@ maki.api.register_tool({
     -- and an overflow from opening the log twice.
     local function open_log()
       local permit = log_gate:acquire()
-      if not log and not log_err then
+      -- A log opened after finish/cancel began would register a path nobody
+      -- releases again (the finish hooks release only the log they drained);
+      -- drop any such late registration instead of opening a new one.
+      if (finishing or finished) and not log and not log_err then
+        log_err = FINISHED_ERR
+      end
+      if not log and not log_err and not finishing and not finished then
         local session = ctx:session_id()
         local path
         if session then
@@ -849,7 +855,7 @@ maki.api.register_tool({
           use_tail()
         end
       end
-      if collected and not log and not log_err and not collected:fits(bytes) then
+      if collected and not log and not log_err and not finishing and not finished and not collected:fits(bytes) then
         open_log()
       end
       if collected then

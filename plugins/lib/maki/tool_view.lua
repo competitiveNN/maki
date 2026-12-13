@@ -360,7 +360,7 @@ end
 
 function ToolView.update_line(self: ToolView, all_idx: number, line: Line)
   -- Dropped by the finish-time shrink: the line is gone, don't resurrect it.
-  if all_idx > #self.all_lines then
+  if all_idx < 1 or all_idx > #self.all_lines then
     return
   end
   line = truncate_line(line, self.max_line_bytes)

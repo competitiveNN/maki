@@ -9,6 +9,7 @@ local function numbered_list(items, max_results)
   if type(max) ~= "number" or max ~= max then
     max = math.huge
   end
+  max = math.floor(max)
   -- A negative cap is not "unlimited": it selects nothing.
   if max < 0 then
     max = 0

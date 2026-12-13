@@ -7,6 +7,17 @@ local UNKNOWN_ERROR_MSG = "unknown error"
 -- Null fields read as absent, so `parsed.error ~= nil` means a real error.
 local DECODE_OPTS = { luanil = { object = true, array = true } }
 
+-- A decoded JSON value is an object only if all its keys are strings (or it
+-- is empty); arrays decode to tables with numeric keys and must not be
+-- treated as a JSON object.
+local function is_object(t)
+  if type(t) ~= "table" then return false end
+  for k in pairs(t) do
+    if type(k) ~= "string" then return false end
+  end
+  return true
+end
+
 local function extract_text(parsed)
   local result = type(parsed.result) == "table" and parsed.result
   local content = result and result.content
@@ -39,8 +50,35 @@ end
 local function failure_message(parsed)
   local err = parsed.error
   if err ~= nil then
-    local message = type(err) == "table" and err.message or err
-    return MCP_ERROR_PREFIX .. (type(message) == "string" and message or UNKNOWN_ERROR_MSG)
+    local message
+    if type(err) == "table" then
+      message = err.message or err.code or err.error
+      if message == nil then
+        -- luanil hole at [1]: scan numeric keys in order.
+        local indices = {}
+        for k in pairs(err) do
+          if type(k) == "number" and k >= 1 and k == math.floor(k) then
+            indices[#indices + 1] = k
+          end
+        end
+        table.sort(indices)
+        for _, idx in ipairs(indices) do
+          local v = err[idx]
+          if v ~= nil then message = v; break end
+        end
+      end
+    else
+      message = err
+    end
+    if type(message) == "table" then
+      message = message.message or message.code or message.error
+    end
+    if type(message) == "string" or type(message) == "number" or type(message) == "boolean" then
+      message = tostring(message)
+    else
+      message = nil
+    end
+    return MCP_ERROR_PREFIX .. (message or UNKNOWN_ERROR_MSG)
   end
   if type(parsed.result) == "table" and parsed.result.isError then
     return MCP_TOOL_ERROR_PREFIX .. (extract_text(parsed) or UNKNOWN_ERROR_MSG)
@@ -60,7 +98,7 @@ local function parse_sse_response(body)
     data = data and data:gsub("%s+$", "")
     if data and data ~= "" then
       local parsed, parse_err = maki.json.decode(data, DECODE_OPTS)
-      if type(parsed) ~= "table" then
+      if not is_object(parsed) then
         return nil, "SSE JSON parse error: " .. (parse_err or NOT_AN_OBJECT_MSG)
       end
       local failure = failure_message(parsed)

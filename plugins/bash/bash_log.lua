@@ -24,7 +24,12 @@ Log.__index = Log
 --- call's final drain; a mid-call drain (background move) must NOT release.
 function M.release(log)
   if log then
-    M.active_paths[log.path] = nil
+    local count = M.active_paths[log.path]
+    if type(count) == "number" and count > 1 then
+      M.active_paths[log.path] = count - 1
+    else
+      M.active_paths[log.path] = nil
+    end
   end
 end
 
@@ -34,15 +39,15 @@ function M.open(path, max_bytes)
   -- Registered before the file exists: a concurrent sweep that lists the dir
   -- after the create but before a post-create registration would unlink the
   -- fresh log. A failed open drops it again.
-  M.active_paths[path] = true
+  M.active_paths[path] = (tonumber(M.active_paths[path]) or 0) + 1
   local made, err = maki.fs.mkdir(maki.fs.dirname(path), { parents = true })
   if not made then
-    M.active_paths[path] = nil
+    M.release({ path = path })
     return nil, err
   end
   local emptied, write_err = maki.fs.write(path, "")
   if not emptied then
-    M.active_paths[path] = nil
+    M.release({ path = path })
     return nil, write_err
   end
   return setmetatable({

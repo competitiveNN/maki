@@ -349,5 +349,17 @@ do
   eq(buf.lines[2], "line41", "tail/huge: oldest retained line follows the notice")
 end
 
+-- update_line with a non-positive index must not write outside all_lines.
+do
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 3, keep = "tail", retain_lines = 10 })
+  append_n(view, 3)
+  view:update_line(0, "zero")
+  view:update_line(-1, "neg")
+  eq(view.all_lines[0], nil, "update_line(0) is a no-op")
+  eq(view.all_lines[-1], nil, "update_line(-1) is a no-op")
+  eq(#view.all_lines, 3, "update_line non-positive keeps length")
+end
+
 print(string.format("tool_view: %d passed, %d failed", T.pass, T.fail))
 if T.fail > 0 then os.exit(1) end

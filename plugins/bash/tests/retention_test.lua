@@ -186,12 +186,12 @@ end
 do
   local blog2 = slurp("plugins/bash/bash_log.lua")
   local open_src = extract_block(blog2, "function M.open(")
-  local reg_pos = open_src:find("M.active_paths%[path%] = true", 1, false)
+  local reg_pos = open_src:find("M.active_paths%[path%] =", 1, false)
   local mkdir_pos = open_src:find("maki%.fs%.mkdir", 1, false)
   local write_pos = open_src:find("maki%.fs%.write%(path", 1, false)
   check("M.open registers before mkdir", reg_pos ~= nil and mkdir_pos ~= nil and reg_pos < mkdir_pos)
   check("M.open registers before write", reg_pos ~= nil and write_pos ~= nil and reg_pos < write_pos)
-  check("M.open unregisters on mkdir failure", open_src:find("M.active_paths%[path%] = nil", 1, false) ~= nil)
+  check("M.open unregisters on mkdir failure", open_src:find("M.release", 1, true) ~= nil)
 end
 
 -- sweep must re-check the live set immediately before each unlink.
@@ -212,6 +212,29 @@ do
   check("cancel hook guards finishing", cancel_block and cancel_block:find("finishing", 1, true) ~= nil)
   local finish_block = init2:match("local function finish%([^)]+%)(.-)ctx:finish%(")
   check("finish hook releases after drain", finish_block and finish_block:find("bash_log.release%(log%)", 1, false) ~= nil)
+end
+
+-- A log opened after finish/cancel (suspended open, or a late capture) must
+-- not stay registered forever: nobody releases it again.
+do
+  local init3 = slurp("plugins/bash/init.lua")
+  local open_block = init3:match("local function open_log%(.-local function use_tail")
+  check("open_log releases when already finishing",
+    open_block and open_block:find("FINISHED_ERR", 1, true) ~= nil)
+  check("open_log guards on finishing/finished",
+    open_block and open_block:find("finishing", 1, true) ~= nil and open_block:find("finished", 1, true) ~= nil)
+  local capture_block = init3:match("local function capture%(.-local function final_output")
+  check("capture does not open a log once finishing",
+    capture_block and capture_block:find("finishing", 1, true) ~= nil and capture_block:find("open_log", 1, true) ~= nil)
+end
+
+-- Two opens of one path (colliding call ids) share the registration: the
+-- first release must not unprotect the second live log.
+do
+  local blog3 = slurp("plugins/bash/bash_log.lua")
+  local release_src = extract_block(blog3, "function M.release(")
+  check("release decrements a shared registration",
+    release_src:find("active_paths", 1, true) ~= nil and (release_src:find("%- 1", 1, false) ~= nil or release_src:find("count", 1, true) ~= nil))
 end
 
 io.write(fails == 0 and "\nALL PASS\n" or ("\n" .. fails .. " FAILED\n"))
