@@ -54,12 +54,18 @@ async fn main() {
     // return them. Lower the default purge delay to 0 (immediate purge) only
     // when the user has not set it: mi_option_set_default is a no-op for
     // options already initialized from the environment.
-    // mi_option_purge_delay == 15 in mimalloc's mi_option_t enum.
+    // Also reclaim segment heaps more eagerly: the default generic_collect
+    // interval (10000 generic allocs) lets whole thread heaps stay abandoned
+    // across maki's many short-lived threads (tool spawns, the highlight
+    // thread's jobs), so the freed pages stay resident.
+    // mi_option_purge_delay == 15 and mi_option_generic_collect == 36 in
+    // mimalloc's mi_option_t enum.
     unsafe extern "C" {
         fn mi_option_set_default(option: libc::c_int, value: libc::c_long);
     }
     unsafe {
         mi_option_set_default(15, 0);
+        mi_option_set_default(36, 500);
     }
     color_eyre::install().ok();
     let _exit = ExitOnPanic;
