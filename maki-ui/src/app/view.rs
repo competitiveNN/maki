@@ -297,7 +297,11 @@ impl App {
             // indicator to avoid rendering issues with VS16 on some terminals.
             let top_right_hint = panel_hint.or_else(|| {
                 use unicode_width::UnicodeWidthStr;
-                let (in_use, title) = (self.computer_in_use, self.state.session.title.as_str());
+                let (in_use, title) =
+                    (self.computer_in_use, self.state.session.title.as_str());
+                // The symbol is the session's stable identity across title
+                // rewrites, so it leads the hint and is never truncated.
+                let symbol = self.state.session.symbol.as_deref().unwrap_or("");
                 // "🖥" (U+1F5A5) is text-style; "🖥️" adds VS16 (U+FE0F) for color emoji.
                 // Text-style is single-width and more compatible with terminal rendering.
                 let indicator = if in_use { "🖥" } else { "💤" };
@@ -306,9 +310,20 @@ impl App {
                 // for the title. Leave at least 2 cells for the border corners.
                 let available = layout.input_area.width as usize;
                 let indicator_width = format!(" {indicator} ").width();
-                let max_title = available.saturating_sub(indicator_width).saturating_sub(2);
+                let symbol_width = if symbol.is_empty() {
+                    0
+                } else {
+                    format!("{symbol} ").width()
+                };
+                let max_title = available
+                    .saturating_sub(indicator_width)
+                    .saturating_sub(symbol_width)
+                    .saturating_sub(2);
                 let truncated_title = truncate_title_tail(title, max_title);
                 let mut spans = vec![Span::styled(format!(" {indicator} "), style)];
+                if !symbol.is_empty() {
+                    spans.push(Span::styled(format!("{symbol} "), style));
+                }
                 if !truncated_title.is_empty() {
                     spans.push(Span::styled(format!("{truncated_title} "), style));
                 }
@@ -708,4 +723,57 @@ mod tests {
             }
         }
     }
+
+
+
+    #[test]
+    fn a_symbol_leads_the_top_right_hint_and_title_fits_remaining_width() {
+        use crate::app::tests::test_app;
+
+        let mut app = test_app();
+        app.state.session_mut().title =
+            "A very long session title that should truncate here".into();
+        app.state.session_mut().set_symbol("SYM".into());
+
+        let backend = ratatui::backend::TestBackend::new(40, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| {
+            app.view(f);
+        })
+        .unwrap();
+        let buf = terminal.backend().buffer();
+        let row: String = (0..buf.area.width)
+            .filter_map(|x| buf.cell((x, 16)).map(|c| c.symbol()))
+            .collect::<Vec<_>>()
+            .join("");
+
+        assert!(row.contains("SYM"), "symbol missing from {row:?}");
+        let sym_pos = row.find("SYM").unwrap();
+        let title_pos = row.find('\u{2026}').unwrap();
+        assert!(sym_pos < title_pos, "symbol must lead the hint: {row:?}");
+    }
+
+    #[test]
+    fn a_missing_symbol_leaves_the_top_right_hint_unchanged() {
+        use crate::app::tests::test_app;
+
+        let mut app = test_app();
+        app.state.session_mut().title =
+            "A very long session title that should truncate here".into();
+
+        let backend = ratatui::backend::TestBackend::new(40, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| {
+            app.view(f);
+        })
+        .unwrap();
+        let buf = terminal.backend().buffer();
+        let row: String = (0..buf.area.width)
+            .filter_map(|x| buf.cell((x, 16)).map(|c| c.symbol()))
+            .collect::<Vec<_>>()
+            .join("");
+
+        assert!(!row.contains("SYM"), "no symbol should appear: {row:?}");
+    }
+
 }

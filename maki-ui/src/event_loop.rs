@@ -303,6 +303,7 @@ fn live_entry(app: &App, focused: bool) -> serde_json::Value {
     json!({
         "id": session.id,
         "title": session.title,
+        "symbol": session.symbol.clone().unwrap_or_default(),
         "status": status.as_str(),
         "attention": status.attention().map(Attention::message),
         "resumable": session_has_content(session),
@@ -3459,6 +3460,18 @@ mod tests {
         assert_eq!(waiting["status"], STATUS_NEEDS_INPUT);
         assert_eq!(waiting["attention"], asked.message());
         assert_eq!(waiting["resumable"], true);
+    }
+
+    #[test]
+    fn a_live_entry_carries_the_session_symbol() {
+        let mut app = test_app();
+        app.state.session_mut().set_symbol("AB".into());
+        let set = live_entry(&app, true);
+        assert_eq!(set["symbol"], "AB");
+
+        let app = test_app();
+        let unset = live_entry(&app, true);
+        assert_eq!(unset["symbol"], "");
     }
 
     const PACK_ANSWER: &str = "prepared";
