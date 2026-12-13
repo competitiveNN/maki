@@ -159,7 +159,48 @@ check("live log is never swept", not live_removed["call001.log"])
 check("live log rotation is never swept", not live_removed["call001.log.1"])
 bash_log.active_paths["/bash/call001.log"] = nil
 
--- cancelled finish must also release the live-path guard and drain (init.lua logic).
+-- A file that becomes active between the listing and the unlink must survive:
+-- the sweep only re-checks the live set, not the stat it already took.
+do
+  -- Simulate a concurrent open registering the path while the sweep is
+  -- between its listing-time is_active check and its rm.
+  local meta_orig = maki.fs.metadata
+  maki.fs.metadata = function(p)
+    local name = p:match("[^/]+$")
+    if name == "call010.log" then
+      bash_log.active_paths["/bash/call010.log"] = true
+    end
+    return meta_orig(p)
+  end
+  fake.removed = {}
+  sweep_log_dir("/bash", "/bash/opened.log")
+  local mid_removed = {}
+  for _, n in ipairs(fake.removed) do mid_removed[n] = true end
+  check("concurrent-open live log survives sweep", not mid_removed["call010.log"])
+  bash_log.active_paths["/bash/call010.log"] = nil
+  maki.fs.metadata = meta_orig
+end
+
+-- M.open must register the path before creating the file, so a concurrent
+-- sweep cannot unlink a fresh log that has not been registered yet.
+do
+  local blog2 = slurp("plugins/bash/bash_log.lua")
+  local open_src = extract_block(blog2, "function M.open(")
+  local reg_pos = open_src:find("M.active_paths%[path%] = true", 1, false)
+  local mkdir_pos = open_src:find("maki%.fs%.mkdir", 1, false)
+  local write_pos = open_src:find("maki%.fs%.write%(path", 1, false)
+  check("M.open registers before mkdir", reg_pos ~= nil and mkdir_pos ~= nil and reg_pos < mkdir_pos)
+  check("M.open registers before write", reg_pos ~= nil and write_pos ~= nil and reg_pos < write_pos)
+  check("M.open unregisters on mkdir failure", open_src:find("M.active_paths%[path%] = nil", 1, false) ~= nil)
+end
+
+-- sweep must re-check the live set immediately before each unlink.
+do
+  local init2 = slurp("plugins/bash/init.lua")
+  local sweep_src2 = extract_block(init2, "local function sweep_log_dir(")
+  check("sweep re-checks is_active before rm", sweep_src2:find("if not is_active%(full%) then", 1, false) ~= nil)
+end
+
 do
   local init2 = slurp("plugins/bash/init.lua")
   -- simulate the cancel hook body we rely on: drain + release when log present.

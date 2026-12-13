@@ -31,15 +31,20 @@ end
 --- Creates the log file (and its directories), emptying any older file there.
 --- Returns the log, or nil plus an error message.
 function M.open(path, max_bytes)
+  -- Registered before the file exists: a concurrent sweep that lists the dir
+  -- after the create but before a post-create registration would unlink the
+  -- fresh log. A failed open drops it again.
+  M.active_paths[path] = true
   local made, err = maki.fs.mkdir(maki.fs.dirname(path), { parents = true })
   if not made then
+    M.active_paths[path] = nil
     return nil, err
   end
   local emptied, write_err = maki.fs.write(path, "")
   if not emptied then
+    M.active_paths[path] = nil
     return nil, write_err
   end
-  M.active_paths[path] = true
   return setmetatable({
     path = path,
     max_bytes = max_bytes,

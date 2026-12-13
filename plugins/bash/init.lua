@@ -293,9 +293,15 @@ local function sweep_log_dir(dir, keep_path)
   end
   local rm_err
   for _, name in ipairs(bash_log.files_to_delete(files, LOG_RETAIN_FILES)) do
-    local removed, err = maki.fs.rm(maki.fs.joinpath(dir, name), { force = true })
-    if not removed and not rm_err then
-      rm_err = err
+    local full = maki.fs.joinpath(dir, name)
+    -- An open that landed after the listing re-registers the path here: the
+    -- live set is the only guard a concurrent open cannot race past, so
+    -- re-check it right before the unlink.
+    if not is_active(full) then
+      local removed, err = maki.fs.rm(full, { force = true })
+      if not removed and not rm_err then
+        rm_err = err
+      end
     end
   end
   return rm_err
