@@ -4,6 +4,13 @@ use maki_storage::sqlite::DatabasePool;
 use maki_storage::StorageError;
 use mlua::{Lua, Result as LuaResult, Table, Value};
 
+/// Row cap for `query`: past this the call errors instead of materializing
+/// the whole result set into the shared Lua heap.
+const MAX_DB_ROWS: usize = 10_000;
+/// Per-cell byte cap (TEXT/BLOB), and total result byte cap across cells.
+const MAX_DB_CELL_BYTES: usize = 1024 * 1024;
+const MAX_DB_RESULT_BYTES: usize = 8 * 1024 * 1024;
+
 struct DbHandle {
     /// Taken on `close()`: releasing this handle's strong ref is what lets
     /// the pool entry actually evict (registry holds one ref, so a close
@@ -47,6 +54,9 @@ impl mlua::UserData for DbHandle {
                 // Collect rows under the pool lock, then build Lua values
                 // after it: create_string can fail, and the lock must not
                 // be held across a Lua allocation that could re-enter.
+                // Bounded: a plugin query must not materialize an unbounded
+                // result set (every row, every text/blob byte) into the
+                // shared Lua heap before it ever sees the values.
                 let rows: Vec<Vec<rusqlite::types::Value>> = this
                     .pool()?
                     .with_conn(|db| {
@@ -57,14 +67,54 @@ impl mlua::UserData for DbHandle {
                                 let mut out = Vec::with_capacity(ncols);
                                 for i in 0..ncols {
                                     let v: rusqlite::types::Value = row.get(i)?;
+                                    match &v {
+                                        rusqlite::types::Value::Text(s)
+                                            if s.len() > MAX_DB_CELL_BYTES =>
+                                        {
+                                            return Err(rusqlite::Error::ToSqlConversionFailure(
+                                                "db query cell exceeds byte cap".into(),
+                                            ));
+                                        }
+                                        rusqlite::types::Value::Blob(b)
+                                            if b.len() > MAX_DB_CELL_BYTES =>
+                                        {
+                                            return Err(rusqlite::Error::ToSqlConversionFailure(
+                                                "db query cell exceeds byte cap".into(),
+                                            ));
+                                        }
+                                        rusqlite::types::Value::Real(f)
+                                            if !f.is_finite() =>
+                                        {
+                                            return Err(rusqlite::Error::ToSqlConversionFailure(
+                                                "db query cell is non-finite".into(),
+                                            ));
+                                        }
+                                        _ => {}
+                                    }
                                     out.push(v);
                                 }
                                 Ok(out)
                             })
                             .map_err(StorageError::Sqlite)?;
                         let mut collected = Vec::new();
+                        let mut cell_bytes: usize = 0;
                         for row in rows {
-                            collected.push(row.map_err(StorageError::Sqlite)?);
+                            let row = row.map_err(StorageError::Sqlite)?;
+                            for cell in &row {
+                                if let rusqlite::types::Value::Text(s) = cell {
+                                    cell_bytes = cell_bytes.saturating_add(s.len());
+                                } else if let rusqlite::types::Value::Blob(b) = cell {
+                                    cell_bytes = cell_bytes.saturating_add(b.len());
+                                }
+                            }
+                            if collected.len() >= MAX_DB_ROWS
+                                || cell_bytes > MAX_DB_RESULT_BYTES
+                            {
+                                return Err(StorageError::Io(std::io::Error::other(
+                                    "db query result exceeds caps (rows/bytes)",
+                                )));
+                            }
+                            collected.push(row);
                         }
                         Ok(collected)
                     })
@@ -131,7 +181,10 @@ fn lua_to_rusqlite(v: Value) -> LuaResult<rusqlite::types::Value> {
         Value::Nil => Ok(rusqlite::types::Value::Null),
         Value::Boolean(b) => Ok(rusqlite::types::Value::Integer(if b { 1 } else { 0 })),
         Value::Integer(i) => Ok(rusqlite::types::Value::Integer(i)),
-        Value::Number(n) => Ok(rusqlite::types::Value::Real(n)),
+        // NaN/Inf have no SQLite REAL: rusqlite binds them as NULL silently,
+        // corrupting the value the plugin meant to store. Refuse instead.
+        Value::Number(n) if n.is_finite() => Ok(rusqlite::types::Value::Real(n)),
+        Value::Number(_) => Err(mlua::Error::runtime("non-finite number parameter")),
         Value::String(s) => Ok(rusqlite::types::Value::Text(s.to_str()?.to_string())),
         _ => Err(mlua::Error::runtime("unsupported param type")),
     }

@@ -220,6 +220,16 @@ impl DatabasePool {
     }
 }
 
+impl Drop for DatabasePool {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.inner) == 1
+            && let Some(key) = self.key.clone()
+        {
+            evict_entry_on_last_drop(key, Arc::as_ptr(&self.inner));
+        }
+    }
+}
+
 /// Maximum number of pooled connections kept in the registry. Entries beyond
 /// this are evicted least-recently-used.
 const MAX_POOLS: usize = 32;
@@ -230,6 +240,23 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 struct RegistryEntry {
     pool: DatabasePool,
     last_access: Instant,
+}
+
+/// When the last clone sharing a connection drops, the registry entry holds
+/// only a weak ref, so this just unregisters it. Guarded against the
+/// same-key-replacement race: only the entry naming this exact connection
+/// is removed.
+fn evict_entry_on_last_drop(key: Arc<str>, inner: *const Mutex<Database>) {
+    // try_lock: registry code already holds this lock while dropping
+    // entries; a held lock means the drop is an intentional removal (or
+    // the caller will retry), and blocking here would deadlock.
+    let Ok(mut reg) = registry().try_lock() else { return };
+    if reg
+        .get(key.as_ref())
+        .is_some_and(|entry| Arc::as_ptr(&entry.pool.inner) == inner)
+    {
+        reg.remove(key.as_ref());
+    }
 }
 
 /// Global pool registry for databases keyed by path.
@@ -289,16 +316,27 @@ pub fn get_pool(path: &Path) -> Result<DatabasePool, StorageError> {
         entry.last_access = now;
         return Ok(entry.pool.clone());
     }
-    // Evict least-recently-used if at capacity, skipping entries a live
-    // handle still holds (same split-state hazard as idle eviction).
-    if reg.len() >= MAX_POOLS
-        && let Some(lru_key) = reg
+    // Evict least-recently-used if at capacity. A held entry is never
+    // evicted (split state below), so its slot is kept: when every slot is
+    // held there is none to give — refuse rather than open an unregistered
+    // second connection to the same or a new file, which would bypass the
+    // registry cap forever after and re-split state on every reopen.
+    if reg.len() >= MAX_POOLS {
+        match reg
             .iter()
             .filter(|(_, e)| e.pool.strong_count() <= 1)
             .min_by_key(|(_, e)| e.last_access)
             .map(|(k, _)| k.clone())
-    {
-        reg.remove(&lru_key);
+        {
+            Some(lru_key) => {
+                reg.remove(&lru_key);
+            }
+            None => {
+                return Err(StorageError::Io(std::io::Error::other(
+                    "database pool registry is full of live handles",
+                )));
+            }
+        }
     }
     let mut pool = DatabasePool::new(path)?;
     pool.key = Some(Arc::from(key.as_str()));
@@ -348,7 +386,9 @@ pub fn evict_pool_key(key: &str) -> Result<bool, StorageError> {
 #[cfg(test)]
 pub fn clear_pools() {
     if let Some(reg) = POOL_REGISTRY.get() {
-        reg.lock().unwrap().clear();
+        let drained: Vec<_> = reg.lock().unwrap().drain().collect();
+        // Drop outside the lock: last-drop hooks re-enter the registry.
+        drop(drained);
     }
 }
 
@@ -360,6 +400,7 @@ mod pool_tests {
     /// `get_pool` open a second connection to the same file (split state).
     /// Eviction must skip held pools and succeed once the last holder drops.
     #[test]
+    #[serial_test::serial]
     fn evict_pool_skips_held_pools_until_last_holder_drops() {
         clear_pools();
         let tmp = tempfile::tempdir().unwrap();
@@ -524,6 +565,78 @@ mod pool_tests {
         );
         drop(pool3);
         std::env::set_current_dir(prev_cwd).unwrap();
+        clear_pools();
+    }
+
+    /// Regression (r172): at capacity with every slot held, `get_pool`
+    /// used to skip eviction and open an *unregistered* connection, then
+    /// insert it anyway — the registry grew past `MAX_POOLS` forever and
+    /// the same path reopened as a fresh connection each time (split
+    /// state, the exact hazard the held-skip guards against). Refuse.
+    #[test]
+    #[serial_test::serial]
+    fn get_pool_refuses_a_new_path_when_every_slot_is_held() {
+        clear_pools();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut held = Vec::new();
+        for i in 0..MAX_POOLS {
+            held.push(get_pool(&tmp.path().join(format!("held{i}.db"))).unwrap());
+        }
+        let extra = tmp.path().join("extra.db");
+        assert!(
+            get_pool(&extra).is_err(),
+            "a 33rd held pool must be refused, not opened unregistered"
+        );
+        // An already-held path still resolves to its shared connection.
+        let again = get_pool(&tmp.path().join("held0.db")).unwrap();
+        assert!(std::ptr::eq(&*held[0].inner, &*again.inner));
+        drop(again);
+        drop(held);
+        // Last-drop eviction freed the slots: the extra path opens now.
+        assert!(get_pool(&extra).is_ok());
+        clear_pools();
+    }
+
+    /// Regression (r172): dropping the last handle unregisters its entry,
+    /// so the next open is a fresh connection (close-then-replace-file
+    /// depends on it) rather than a resurrection of the stale one.
+    #[test]
+    #[serial_test::serial]
+    fn last_drop_unregisters_so_reopen_is_fresh() {
+        clear_pools();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fresh.db");
+        let first = get_pool(&path).unwrap();
+        first
+            .with_conn(|db| {
+                db.execute("CREATE TABLE t (x INTEGER)", &[])?;
+                Ok(())
+            })
+            .unwrap();
+        drop(first);
+        // Unregistered on last drop: eviction reports the entry gone, and
+        // the reopened pool is a new shared connection for the same file.
+        assert!(evict_pool(&path).unwrap(), "last drop must unregister");
+        let second = get_pool(&path).unwrap();
+        let third = get_pool(&path).unwrap();
+        assert!(
+            std::ptr::eq(&*second.inner, &*third.inner),
+            "reopened pools must share one connection"
+        );
+        let has_table = second
+            .with_read(|db| {
+                let n: i64 = db.query_one(
+                    "SELECT count(*) FROM sqlite_master WHERE name='t'",
+                    &[],
+                    |r| r.get(0),
+                )?
+                .unwrap_or(0);
+                Ok(n > 0)
+            })
+            .unwrap_or(false);
+        assert!(has_table, "reopened file keeps its tables");
+        drop(second);
+        drop(third);
         clear_pools();
     }
 }

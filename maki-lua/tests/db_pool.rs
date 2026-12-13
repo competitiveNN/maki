@@ -117,3 +117,81 @@ maki.api.register_tool({{
     let out = run_tool(&reg, "db_close_probe");
     assert_eq!(out, "2/closed", "close-then-replace must reopen: {out}");
 }
+
+/// Regression (r172): a NaN/Inf number parameter has no SQLite REAL, and
+/// rusqlite binds it as NULL silently — the plugin's stored value corrupts
+/// without any error. A non-finite parameter must error instead.
+#[test]
+fn db_rejects_non_finite_number_parameters() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("probe.db");
+    let path_lua = format!("{:?}", path.to_string_lossy());
+    let src = format!(
+        r#"
+maki.api.register_tool({{
+  name = "db_nan_probe",
+  description = "insert NaN then read it back",
+  schema = {{ type = "object", properties = {{}}, additionalProperties = false }},
+  audiences = {{ "main" }},
+  handler = function()
+    local db = maki.db.open({path_lua})
+    db:execute("CREATE TABLE t (x REAL)")
+    local ok = pcall(db.execute, db, "INSERT INTO t VALUES (?)", {{ 0/0 }})
+    local rows = db:query("SELECT x FROM t")
+    db:close()
+    return tostring(ok) .. "/" .. tostring(rows and #rows or -1)
+  end,
+}})
+"#
+    );
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source("db_nan_probe_plugin", &src)
+        .unwrap_or_else(|e| panic!("plugin failed:\n{e}"));
+    let out = run_tool(&reg, "db_nan_probe");
+    assert_eq!(
+        out, "false/0",
+        "NaN parameter must error, not bind as a silent NULL: {out}"
+    );
+}
+
+/// Regression (r172): `query` materialized every row and every cell into
+/// Lua with no bound, so one wide table copied megabytes into the shared
+/// plugin heap per call. Past the caps it must error, not truncate.
+#[test]
+fn db_query_errors_past_the_result_caps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("probe.db");
+    let path_lua = format!("{:?}", path.to_string_lossy());
+    // 20000 rows of a 1 KiB text cell: past both caps.
+    let src = format!(
+        r#"
+maki.api.register_tool({{
+  name = "db_cap_probe",
+  description = "select 20000 x 1KiB rows",
+  schema = {{ type = "object", properties = {{}}, additionalProperties = false }},
+  audiences = {{ "main" }},
+  handler = function()
+    local db = maki.db.open({path_lua})
+    db:execute("CREATE TABLE t (s TEXT)")
+    db:execute("BEGIN")
+    for i = 1, 20000 do db:execute("INSERT INTO t VALUES (?)", {{ string.rep('x', 1024) }}) end
+    db:execute("COMMIT")
+    local ok, err = pcall(db.query, db, "SELECT s FROM t")
+    db:close()
+    if ok then return "unbounded" end
+    return "capped: " .. tostring(err)
+  end,
+}})
+"#
+    );
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source("db_cap_probe_plugin", &src)
+        .unwrap_or_else(|e| panic!("plugin failed:\n{e}"));
+    let out = run_tool(&reg, "db_cap_probe");
+    assert!(
+        out.starts_with("capped:"),
+        "oversized query must error, got: {out}"
+    );
+}

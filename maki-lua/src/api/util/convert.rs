@@ -298,6 +298,15 @@ fn json_to_lua_inner(
                     break;
                 }
                 charge_key(budget, key);
+                if spent(budget) {
+                    // The key alone met or passed the remaining budget:
+                    // charge_key saturates to 0, so without this check the
+                    // oversized key would be emitted whole — one key bigger
+                    // than the whole conversion budget, bypassing the cap.
+                    local_cut = true;
+                    *cut = true;
+                    break;
+                }
                 let mut child_cut = false;
                 let value = element(lua, val, luanil.object, luanil, budget, &mut child_cut)?;
                 if child_cut {
@@ -1172,6 +1181,27 @@ mod tests {
             !obj.contains_key("truncated"),
             "no fabricated flag may stand in for the dropped key: {back}"
         );
+    }
+
+    /// Regression (r172): a key larger than the whole budget bypassed the
+    /// cap. `charge_key` saturates the budget to 0 but the loop still
+    /// emitted the oversized key whole (keys are never cut, by design) —
+    /// a single 10 MiB key became a 10 MiB Lua string in a conversion
+    /// whose budget is 256 KiB. The key must be dropped and flagged.
+    #[test]
+    fn bounded_conversion_drops_a_key_bigger_than_the_budget() {
+        let lua = Lua::new();
+        let huge_key = "k".repeat(MAX_CONVERT_BYTES * 4);
+        let mut map = serde_json::Map::new();
+        map.insert(huge_key.clone(), serde_json::json!(1));
+        map.insert("small".into(), serde_json::json!(2));
+        let value = json_to_lua_bounded(&lua, &JsonValue::Object(map)).unwrap();
+        let table = value.as_table().unwrap();
+        assert!(
+            table.raw_get::<Value>(huge_key.as_str()).unwrap().is_nil(),
+            "oversized key must not be emitted whole"
+        );
+        assert_eq!(table.raw_get::<bool>("truncated").unwrap(), true);
     }
 
     /// The exact path everywhere else relies on has no budget at all.

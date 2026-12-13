@@ -16,7 +16,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::api::agent::{delivery, plugin_input};
 use crate::api::session::newest_messages_table;
 use crate::api::util::command::{TaskRequest, UiAction, ui_json_roundtrip};
-use crate::api::util::convert::{TableExt, json_to_lua_exact};
+use crate::api::util::convert::{TableExt, json_to_lua_bounded};
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::background::{BackgroundTasks, WaitOutcome};
@@ -467,7 +467,7 @@ async fn inspect(lua: Lua, ctx: UserDataRef<LuaCtx>, id: String) -> LuaResult<Pa
         let row = lua.create_table_with_capacity(0, 3)?;
         row.set(ID_KEY, call.id)?;
         row.set(NAME_KEY, call.name)?;
-        row.set(INPUT_KEY, json_to_lua_exact(&lua, call.input)?)?;
+        row.set(INPUT_KEY, json_to_lua_bounded(&lua, call.input)?)?;
         calls.raw_set(index + 1, row)?;
     }
     calls.set_metatable(Some(lua.array_metatable()))?;
@@ -1218,6 +1218,43 @@ mod tests {
         assert_eq!(pending.raw_len(), 16);
         let first: Table = pending.get(1).unwrap();
         assert_eq!(first.get::<String>("id").unwrap(), "toolu_p4");
+    }
+
+    /// Regression (r172): a pending call's `input` converted with the
+    /// unbounded exact path, so one moved call carrying a multi-MB input
+    /// copied it whole into the shared Lua heap — the size `inspect`'s
+    /// 16-row cap was written to prevent. The bounded path caps it and
+    /// flags the cut on the input table.
+    #[tokio::test]
+    async fn inspect_bounds_a_pending_call_huge_input() {
+        let control = Arc::new(SessionControl::default());
+        let huge = "x".repeat(4 * 1024 * 1024);
+        let mut block = use_block(PENDING_ID, "bash");
+        let ContentBlock::ToolUse { input, .. } = &mut block else {
+            unreachable!()
+        };
+        *input = json!({ "command": huge });
+        control
+            .transcript()
+            .store(Arc::new(HistorySnapshot::new(vec![stamped(
+                Role::Assistant,
+                vec![block],
+                Some(STAMP_MS),
+            )])));
+        let (lua, _chat) = inspect_lua(control, false);
+        let (info, err) = inspect_call(&lua, CALL_ID_T).await;
+        assert_eq!(err, None);
+        let info = info.expect("inspect succeeds");
+        let pending: Table = info.get("pending").unwrap();
+        let row: Table = pending.get(1).unwrap();
+        let input: Table = row.get("input").unwrap();
+        let command: String = input.get("command").unwrap();
+        assert!(
+            command.len() <= 256 * 1024,
+            "unbounded input copied whole: {} bytes",
+            command.len()
+        );
+        assert_eq!(input.get::<bool>("truncated").unwrap(), true);
     }
 
     #[tokio::test]
