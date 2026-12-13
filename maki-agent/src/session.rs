@@ -33,7 +33,10 @@ pub type StoredSession = Session<Message, TokenUsage, ToolOutput>;
 /// text is not the stored result, or one carrying instructions the result
 /// text does not hold stays too: the result is built from `as_text()`, which
 /// appends instructions, so a result without them would lose the instruction
-/// segments a reload rebuilds from the record. An id that also appears in a
+/// segments a reload rebuilds from the record. `loaded_tools` on the record
+/// stays too: the result block copies it, but a tool_search/call that loaded
+/// deferred tools rebuilds its display from the record's list, so dropping
+/// it loses the load names. An id that also appears in a
 /// subagent transcript stays regardless: a task tab renders its rows from the
 /// Out records after a reload, so a shared id must not lose its record just
 /// because the main transcript duplicates it. Idempotent.
@@ -76,7 +79,9 @@ pub fn has_duplicate_tool_outputs(session: &StoredSession) -> bool {
         };
         let text = match output.as_ref() {
             ToolOutput::Plain(t) | ToolOutput::Markdown(t) | ToolOutput::ReadDir(t)
-                if t.state.is_none() && t.instructions.is_none() =>
+                if t.state.is_none()
+                    && t.instructions.as_deref().is_none_or(|b| b.is_empty())
+                    && t.loaded_tools.is_empty() =>
             {
                 &t.text
             }
@@ -122,7 +127,9 @@ pub fn prune_duplicate_tool_outputs(session: &mut StoredSession) {
             };
             let text = match output.as_ref() {
                 ToolOutput::Plain(t) | ToolOutput::Markdown(t) | ToolOutput::ReadDir(t)
-                    if t.state.is_none() && t.instructions.is_none() =>
+                    if t.state.is_none()
+                        && t.instructions.as_deref().is_none_or(|b| b.is_empty())
+                        && t.loaded_tools.is_empty() =>
                 {
                     &t.text
                 }
@@ -1306,6 +1313,53 @@ mod tests {
         assert!(
             session.tool_outputs().contains_key("toolu_instr"),
             "an output carrying instructions the result text lacks was dropped"
+        );
+    }
+
+    /// Regression (r169): equality via `t.text` alone dropped records whose
+    /// `loaded_tools` the result text does not carry; the load names live
+    /// only on the record. An empty `Some(vec![])` instructions carries
+    /// nothing, so its record is a true duplicate and must still drop.
+    #[test]
+    fn prune_keeps_loaded_tools_and_drops_empty_instruction_duplicates() {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        let mut loaded = crate::types::TextOutput::from("search output");
+        loaded.loaded_tools = vec!["srv__fetch".into()];
+        session.push_message(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "toolu_loaded".into(),
+                content: "search output".into(),
+                is_error: false,
+                loaded_tools: vec!["srv__fetch".into()],
+            }],
+            ..Default::default()
+        });
+        session.insert_tool_output(
+            "toolu_loaded".into(),
+            Arc::new(ToolOutput::Plain(loaded)),
+        );
+        let mut empty_instr = crate::types::TextOutput::from("read output");
+        empty_instr.instructions = Some(vec![]);
+        session.push_message(Message {
+            role: Role::User,
+            content: vec![ContentBlock::tool_result("toolu_empty", "read output", false)],
+            ..Default::default()
+        });
+        session.insert_tool_output(
+            "toolu_empty".into(),
+            Arc::new(ToolOutput::Plain(empty_instr)),
+        );
+
+        prune_diff_outputs(&mut session);
+
+        assert!(
+            session.tool_outputs().contains_key("toolu_loaded"),
+            "an output carrying loaded_tools was dropped as a duplicate"
+        );
+        assert!(
+            !session.tool_outputs().contains_key("toolu_empty"),
+            "an empty-instructions duplicate must still drop"
         );
     }
 

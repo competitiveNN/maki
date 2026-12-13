@@ -161,7 +161,9 @@ fn truncate_pair(before: &mut String, after: &mut String, cap: usize) {
             cut = nl + 1;
         }
         side.truncate(cut);
-        side.push_str(EXCERPT_MARKER);
+        if keep_each >= EXCERPT_MARKER.len() {
+            side.push_str(EXCERPT_MARKER);
+        }
     }
 }
 
@@ -264,5 +266,16 @@ mod tests {
         let (b, a) = excerpt_snapshots(&before, &after, MAX_SNAPSHOT_BYTES);
         let (b2, a2) = excerpt_snapshots(&b, &a, MAX_SNAPSHOT_BYTES);
         assert_eq!((b2, a2), (b, a));
+    }
+
+    /// A tiny cap leaves no room for the marker after `cap / 2`; appending
+    /// it anyway would push each side past its `keep_each` share and break
+    /// the cap the caller promised.
+    #[test]
+    fn excerpt_stays_under_a_cap_too_small_for_the_marker() {
+        let before = "a longer line\n".repeat(20);
+        let after = "b longer line\n".repeat(20);
+        let (b, a) = excerpt_snapshots(&before, &after, 4);
+        assert!(b.len() + a.len() <= 4, "pair broke the tiny cap");
     }
 }

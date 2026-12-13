@@ -432,9 +432,9 @@ impl ToolOutput {
             let marker = TRUNCATED_MARKER.trim_start_matches('\n');
             let budget = MAX_STORED_OUTPUT_BYTES - marker.len() - 1;
             let mut kept = Vec::new();
-            let mut used = 0;
+            let mut used: usize = 0;
             for line in lines.drain(..) {
-                if used + line.len() + 1 > budget {
+                if used.saturating_add(line.len()).saturating_add(1) > budget {
                     if kept.is_empty() {
                         // Even the first line alone is too big: cut it. One
                         // byte of the budget is its own newline.
@@ -446,7 +446,7 @@ impl ToolOutput {
                     }
                     break;
                 }
-                used += line.len() + 1;
+                used = used.saturating_add(line.len()).saturating_add(1);
                 kept.push(line);
             }
             kept.push(marker.to_string());
@@ -2010,6 +2010,22 @@ mod tests {
         assert!(joined_lines(lines) <= MAX_STORED_OUTPUT_BYTES);
         assert_eq!(lines.last().unwrap(), "[stored output truncated]");
         assert!(!single.prune_oversized_text(), "pruning is idempotent");
+
+        // Every line counts toward `total` with saturating adds, so many
+        // large lines cannot wrap the used/budget comparison.
+        let mut huge = ToolOutput::ReadCode {
+            path: "a.rs".into(),
+            start_line: 1,
+            lines: (0..3000).map(|_| "z".repeat(1_000_000)).collect(),
+            total_lines: 3000,
+            instructions: None,
+        };
+        assert!(huge.prune_oversized_text());
+        let ToolOutput::ReadCode { lines, .. } = &huge else {
+            panic!("variant changed")
+        };
+        assert_eq!(lines.last().unwrap(), "[stored output truncated]");
+        assert!(!huge.prune_oversized_text(), "pruning is idempotent");
     }
 
     #[test]
