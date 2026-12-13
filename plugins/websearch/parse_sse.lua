@@ -10,11 +10,27 @@ local DECODE_OPTS = { luanil = { object = true, array = true } }
 local function extract_text(parsed)
   local result = type(parsed.result) == "table" and parsed.result
   local content = result and result.content
-  local first = type(content) == "table" and content[1]
-  local text = type(first) == "table" and first.text
-  if type(text) == "string" and #text > 0 then
-    return text
+  -- First text block in index order: a luanil null at [1] leaves a hole, so
+  -- indexing [1] alone lost the block behind it.
+  local text
+  if type(content) == "table" then
+    local indices = {}
+    for k in pairs(content) do
+      if type(k) == "number" and k >= 1 and k == math.floor(k) then
+        indices[#indices + 1] = k
+      end
+    end
+    table.sort(indices)
+    for _, idx in ipairs(indices) do
+      local first = content[idx]
+      local candidate = type(first) == "table" and first.text
+      if type(candidate) == "string" and #candidate > 0 then
+        text = candidate
+        break
+      end
+    end
   end
+  return text
 end
 
 -- Rate limits and auth failures come back as HTTP 200 with a jsonrpc error
@@ -33,6 +49,8 @@ end
 
 local function parse_sse_response(body)
   if type(body) ~= "string" then return NO_RESULTS_MSG end
+  -- WHATWG SSE: ignore a leading BOM.
+  if body:sub(1, 3) == "\239\187\191" then body = body:sub(4) end
   -- SSE line terminators are LF, CRLF, or a lone CR, so split on both CR and
   -- LF: splitting on LF only merged CR-separated events into one undecodable
   -- "data:" payload.

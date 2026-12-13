@@ -12,7 +12,10 @@ local function is_enabled(enabled_providers, name)
   end
   local wanted = trim(tostring(name or "")):lower()
   for entry in string.gmatch(list, "([^,]+)") do
-    if trim(entry):lower() == wanted then
+    local entry_name = trim(entry)
+    -- A blank entry is not a provider name: it must not enable a blank or
+    -- nil name, and must not count as "all providers".
+    if entry_name ~= "" and entry_name:lower() == wanted then
       return true
     end
   end

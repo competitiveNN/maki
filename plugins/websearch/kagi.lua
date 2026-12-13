@@ -58,6 +58,22 @@ local function clean(text)
   return (text:gsub("&(#?%w+);", decode_entity))
 end
 
+-- Numeric keys in order: a luanil null element leaves a hole ipairs stops at.
+local function ordered_items(t)
+  local indices = {}
+  for k in pairs(t) do
+    if type(k) == "number" and k >= 1 and k == math.floor(k) then
+      indices[#indices + 1] = k
+    end
+  end
+  table.sort(indices)
+  local out = {}
+  for _, idx in ipairs(indices) do
+    out[#out + 1] = t[idx]
+  end
+  return out
+end
+
 function M.request_body(query, num_results)
   return maki.json.encode({ query = query, limit = num_results })
 end
@@ -72,7 +88,7 @@ function M.error_text(body)
     return nil
   end
   local messages = {}
-  for _, detail in ipairs(errors) do
+  for _, detail in ipairs(ordered_items(errors)) do
     local message = type(detail) == "table" and (detail.message or detail.code)
     if type(message) == "string" then
       table.insert(messages, message)
@@ -100,7 +116,7 @@ function M.format_results(body)
   local results = {}
   for _, category in ipairs(CATEGORIES) do
     local items = parsed.data[category]
-    for _, item in ipairs(type(items) == "table" and items or {}) do
+    for _, item in ipairs(type(items) == "table" and ordered_items(items) or {}) do
       if type(item) == "table" then
         table.insert(results, {
           url = item.url,

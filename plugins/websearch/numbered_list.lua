@@ -6,12 +6,27 @@ local NO_RESULTS_MSG = require("constants").NO_RESULTS_MSG
 local function numbered_list(items, max_results)
   if type(items) ~= "table" then items = {} end
   local max = max_results
-  if type(max) ~= "number" or max ~= max or max < 0 then
+  if type(max) ~= "number" or max ~= max then
     max = math.huge
   end
+  -- A negative cap is not "unlimited": it selects nothing.
+  if max < 0 then
+    max = 0
+  end
   local lines, n = {}, 0
-  for _, item in ipairs(items) do
-    if n < max and type(item) == "table" and type(item.url) == "string" and item.url ~= "" then
+  -- Numeric keys in order, not ipairs: a luanil null element leaves a hole
+  -- that ipairs (and #) stop at, dropping every later result.
+  local indices = {}
+  for k in pairs(items) do
+    if type(k) == "number" and k >= 1 and k == math.floor(k) then
+      indices[#indices + 1] = k
+    end
+  end
+  table.sort(indices)
+  for _, idx in ipairs(indices) do
+    local item = items[idx]
+    if n >= max then break end
+    if type(item) == "table" and type(item.url) == "string" and item.url ~= "" then
       n = n + 1
       local title = type(item.title) == "string" and item.title or item.url
       if type(item.published) == "string" then

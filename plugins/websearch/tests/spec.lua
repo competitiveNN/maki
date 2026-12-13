@@ -142,6 +142,18 @@ case("parse_sse_non_object_json_is_error", function()
   assert(err and err:find("SSE JSON parse error", 1, true), "got: " .. tostring(err))
 end)
 
+case("parse_sse_leading_bom_is_ignored", function()
+  -- WHATWG SSE: a leading U+FEFF must be ignored; otherwise a BOM'd stream's
+  -- only event read as no-results.
+  eq(parse_sse_response('\239\187\191' .. sse_line({ jsonrpc = "2.0", result = { content = { { text = "bom result" } } } })), "bom result")
+end)
+
+case("parse_sse_content_null_first_element_falls_to_next", function()
+  -- luanil arrays keep a hole at [1] for a null element; only indexing [1]
+  -- lost the text block behind it.
+  eq(parse_sse_response('data: {"result":{"content":[null,{"text":"second"}]}}'), "second")
+end)
+
 -- ── providers ──
 
 local providers = require("providers")
@@ -445,6 +457,31 @@ case("searxng_format_results_bad_payload_is_error", function()
   assert(why:find("Too many requests", 1, true), why)
 end)
 
+case("searxng_format_results_table_error_surfaces_its_message", function()
+  -- A table-shaped error tostring'd as a raw address ("table: 0x...") lost
+  -- the instance's reason and was nondeterministic; surface its text instead.
+  local _, why_table = searxng.format_results({ error = { message = "Too many requests" } }, 5)
+  assert(why_table:find("Too many requests", 1, true), why_table)
+  assert(not why_table:find("table: 0x", 1, true), why_table)
+  local _, why_array = searxng.format_results({ error = { "Too many requests" } }, 5)
+  assert(why_array:find("Too many requests", 1, true), why_array)
+  local text, why_empty = searxng.format_results({ error = {} }, 5)
+  eq(text, nil)
+  assert(not why_empty:find("table: 0x", 1, true), why_empty)
+end)
+
+case("searxng_format_results_null_hole_does_not_drop_later_results", function()
+  -- luanil arrays keep a hole where the server sent null; ipairs stopped
+  -- there and silently dropped every later result.
+  local data = maki.json.decode(
+    '{"results":[{"title":"a","url":"https://a.example"},null,{"title":"c","url":"https://c.example"}]}',
+    { luanil = { object = true, array = true } }
+  )
+  local text = searxng.format_results(data, 5)
+  assert(text:find("1. a", 1, true), text)
+  assert(text:find("2. c", 1, true), text)
+end)
+
 case("kagi_format_results_nil_body_is_error_not_raise", function()
   local text, err = kagi.format_results(nil)
   eq(text, nil, "nil body must not read as results")
@@ -517,6 +554,42 @@ case("kagi_numeric_entities_hex_case_and_decimal_surrogate", function()
   assert(text:find("&#55296;", 1, true), text)
   assert(text:find("&#x110000;", 1, true), text)
   assert(text:find("\244\143\191\191", 1, true), text)
+end)
+
+
+-- A blank entry in a non-blank list is not a provider name and must not
+-- enable a blank/nil name (nor count as "allow all").
+case("enabled_providers_blank_entry_does_not_enable_blank_name", function()
+  eq(enabled_providers.is_enabled(" , ", nil), false, "whitespace-only list must not enable nil")
+  eq(enabled_providers.is_enabled("exa, ,kagi", ""), false, "blank entry must not enable a blank name")
+  eq(enabled_providers.is_enabled("exa, ,kagi", "exa"), true, "named entries still work")
+end)
+
+-- A negative cap selects nothing; it is not an "unlimited" sentinel.
+case("numbered_list_negative_cap_is_no_results", function()
+  local numbered_list = require("numbered_list")
+  eq(numbered_list({ { url = "u", title = "t" } }, -1), NO_RESULTS_MSG)
+  eq(numbered_list({ { url = "u", title = "t" } }, -5), NO_RESULTS_MSG)
+end)
+
+case("numbered_list_null_hole_does_not_stop_iteration", function()
+  local numbered_list = require("numbered_list")
+  local items = { { url = "https://a.example", title = "a" } }
+  items[3] = { url = "https://c.example", title = "c" }
+  local text = numbered_list(items, 5)
+  assert(text:find("1. a", 1, true), text)
+  assert(text:find("2. c", 1, true), text)
+end)
+
+case("kagi_format_results_null_hole_does_not_drop_later_items", function()
+  local text = kagi.format_results(
+    '{"data":{"search":[{"title":"a","url":"https://a.example"},null,{"title":"c","url":"https://c.example"}]}}')
+  assert(text:find("1. a", 1, true), text)
+  assert(text:find("2. c", 1, true), text)
+end)
+
+case("kagi_error_text_null_hole_does_not_drop_later_messages", function()
+  eq(kagi.error_text('{"errors":[{"message":"m1"},null,{"message":"m2"}]}'), "m1; m2")
 end)
 
 if #failures > 0 then

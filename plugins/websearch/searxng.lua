@@ -38,10 +38,24 @@ end
 -- Decoded /search body -> model-facing text. An empty result set is a plain
 -- "no results"; a payload without a results array is an error, carrying the
 -- instance's own reason when it sent one (rate limits answer 200 with {error}).
+local function error_reason(data)
+  if type(data) ~= "table" then return nil end
+  local why = data.error or data.message
+  if type(why) == "string" or type(why) == "number" then
+    return tostring(why)
+  end
+  if type(why) == "table" then
+    local inner = why.message or why.code or why.error or why[1]
+    if type(inner) == "string" or type(inner) == "number" then
+      return tostring(inner)
+    end
+  end
+end
+
 function M.format_results(data, num_results)
   if type(data) ~= "table" or type(data.results) ~= "table" then
-    local why = type(data) == "table" and (data.error or data.message) or nil
-    return nil, "SearXNG returned no results array" .. (why ~= nil and (": " .. tostring(why)) or "")
+    local why = error_reason(data)
+    return nil, "SearXNG returned no results array" .. (why ~= nil and (": " .. why) or "")
   end
   return numbered_list(data.results, num_results)
 end
