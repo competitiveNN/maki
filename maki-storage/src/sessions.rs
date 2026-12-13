@@ -113,6 +113,8 @@ pub enum SessionError {
     NewerLogFormat { found: u32 },
     #[error("session ID mismatch: log owns {log_id}, got {given_id}")]
     IdMismatch { log_id: MakiId, given_id: MakiId },
+    #[error("{0}")]
+    Invalid(String),
     #[error("session log {path} has header id {raw_id:?} that is not a valid id: {source}")]
     CorruptHeaderId {
         path: String,
@@ -545,6 +547,8 @@ pub struct Session<M, U, T> {
     pub version: u32,
     pub id: MakiId,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
     pub cwd: String,
     pub model: String,
     messages: Arc<Vec<M>>,
@@ -606,6 +610,8 @@ pub struct Session<M, U, T> {
 pub struct SessionSummary {
     pub id: MakiId,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
     pub cwd: String,
     pub updated_at: u64,
     /// See [`Session::last_message_at`]. 0 when the file predates the field.
@@ -895,6 +901,8 @@ enum LogRecord<M, U, T> {
     #[serde(rename = "meta")]
     Meta {
         title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbol: Option<String>,
         token_usage: U,
         updated_at: u64,
         /// See [`Session::last_message_at`]. 0 in a file written before the
@@ -945,6 +953,7 @@ pub struct SessionLog {
 #[derive(Clone, PartialEq)]
 struct StructuralMeta {
     title: String,
+    symbol: Option<String>,
     subagents: Vec<StoredSubagent>,
     usage_by_model: HashMap<String, StoredTokenUsage>,
     meta: SessionMeta,
@@ -954,6 +963,7 @@ impl StructuralMeta {
     fn of<M, U, T>(session: &Session<M, U, T>) -> Self {
         Self {
             title: session.title.clone(),
+            symbol: session.symbol.clone(),
             subagents: session.subagents.clone(),
             usage_by_model: session.usage_by_model.clone(),
             meta: session.meta.clone(),
@@ -1586,6 +1596,7 @@ where
         &mut buf,
         &LogRecord::<&M, &U, &T>::Meta {
             title: session.title.clone(),
+            symbol: session.symbol.clone(),
             token_usage: &session.token_usage,
             updated_at: session.updated_at,
             last_message_at: session.last_message_at,
@@ -1733,6 +1744,7 @@ where
     let mut tool_outputs = HashMap::new();
     let mut subagent_messages: HashMap<String, Vec<M>> = HashMap::new();
     let mut title = DEFAULT_TITLE.to_string();
+    let mut symbol: Option<String> = None;
     let mut token_usage = U::default();
     let mut updated_at = 0u64;
     let mut last_message_at = 0u64;
@@ -1809,6 +1821,7 @@ where
             LogRecord::Frame { d } => frame = Some(d),
             LogRecord::Meta {
                 title: m_title,
+                symbol: m_symbol,
                 token_usage: m_usage,
                 updated_at: m_updated,
                 last_message_at: m_last_message_at,
@@ -1818,6 +1831,7 @@ where
                 meta: m_meta,
             } => {
                 title = m_title;
+                symbol = m_symbol;
                 token_usage = m_usage;
                 updated_at = m_updated;
                 last_message_at = m_last_message_at;
@@ -1849,6 +1863,7 @@ where
         version: SESSION_VERSION,
         id,
         title,
+        symbol,
         cwd,
         model,
         messages: Arc::new(messages),
@@ -2034,6 +2049,8 @@ struct JsonlHeader {
 enum ScanRecord {
     Meta {
         title: String,
+        #[serde(default)]
+        symbol: Option<String>,
         updated_at: u64,
         #[serde(default)]
         last_message_at: u64,
@@ -2058,6 +2075,8 @@ struct ScannedHeader {
     id: MakiId,
     cwd: String,
     title: String,
+    #[serde(default)]
+    symbol: Option<String>,
     updated_at: u64,
     /// `None` only in a cache written before the field existed; such an entry
     /// is stale on arrival and gets one rescan, because a 0 here would make
@@ -2122,6 +2141,7 @@ fn scan_headers(cwd: Option<&str>, dir: &Path) -> Result<Vec<SessionSummary>, St
             out.push(SessionSummary {
                 id: h.id,
                 title: normalize_title(&h.title),
+                symbol: h.symbol.clone(),
                 cwd: h.cwd.clone(),
                 updated_at: h.updated_at,
                 last_message_at: h.last_message_at.unwrap_or(h.updated_at),
@@ -2151,13 +2171,14 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
     };
     check_log_format(header.v).ok()?;
 
-    let (title, updated_at, last_message_at) =
-        read_last_meta(&mut file).unwrap_or_else(|| (DEFAULT_TITLE.to_string(), 0, 0));
+    let (title, symbol, updated_at, last_message_at) =
+        read_last_meta(&mut file).unwrap_or_else(|| (DEFAULT_TITLE.to_string(), None, 0, 0));
 
     Some(ScannedHeader {
         id: header.id,
         cwd: header.cwd,
         title,
+        symbol,
         updated_at,
         // Same backfill as loading the file: a log written before the field
         // existed has only its last write to date the conversation by.
@@ -2169,7 +2190,7 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
     })
 }
 
-fn read_last_meta(file: &mut File) -> Option<(String, u64, u64)> {
+fn read_last_meta(file: &mut File) -> Option<(String, Option<String>, u64, u64)> {
     let len = file.seek(SeekFrom::End(0)).ok()?;
     let mut tail = TAIL_BUF.min(len);
     loop {
@@ -2182,11 +2203,12 @@ fn read_last_meta(file: &mut File) -> Option<(String, u64, u64)> {
             let last_line = &content[nl + 1..];
             if let Ok(ScanRecord::Meta {
                 title,
+                symbol,
                 updated_at,
                 last_message_at,
             }) = serde_json::from_slice(last_line)
             {
-                return Some((title, updated_at, last_message_at));
+                return Some((title, symbol, updated_at, last_message_at));
             }
             return None;
         }
@@ -2274,6 +2296,7 @@ where
             version: SESSION_VERSION,
             id: MakiId::generate(),
             title: DEFAULT_TITLE.into(),
+            symbol: None,
             cwd: cwd.into(),
             model: model.into(),
             messages: Arc::default(),
@@ -2802,6 +2825,17 @@ where
         }
         self.title = title;
         self.touch();
+    }
+
+    /// Sets the session's identifying symbol. Immutable once set: a second
+    /// call leaves the value untouched and returns `false`.
+    pub fn set_symbol(&mut self, symbol: String) -> bool {
+        if self.symbol.is_some() {
+            return false;
+        }
+        self.symbol = Some(symbol);
+        self.touch();
+        true
     }
 
     /// Header field: appends never rewrite the header, so the change voids

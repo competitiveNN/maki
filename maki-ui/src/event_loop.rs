@@ -1911,6 +1911,92 @@ impl<'t> EventLoop<'t> {
                     let _ = reply_tx.send(reply);
                 });
             }
+            SessionRequest::SetSymbol { id, symbol } => {
+                let id = match parse_session_id(&id) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        let _ = reply_tx.send(Err(e));
+                        return;
+                    }
+                };
+                // Live tab.
+                if let Some(i) = self.position(id) {
+                    if self.sessions[i].app.state.session.symbol.is_some() {
+                        let _ = reply_tx.send(Err("symbol already set".into()));
+                        return;
+                    }
+                    for (j, rt) in self.sessions.iter().enumerate() {
+                        if j != i
+                            && rt.app.state.session.symbol.as_deref()
+                                == Some(symbol.as_str())
+                        {
+                            let _ = reply_tx.send(Err("symbol already in use".into()));
+                            return;
+                        }
+                    }
+                    let storage = self.ctx.storage.clone();
+                    if let Ok(summaries) = maki_storage::sessions::Session::<
+                        maki_providers::Message,
+                        maki_providers::TokenUsage,
+                        maki_agent::ToolOutput,
+                    >::list_all(&storage)
+                    {
+                        for s in summaries {
+                            if s.id != id
+                                && s.symbol.as_deref() == Some(symbol.as_str())
+                            {
+                                let _ = reply_tx.send(Err("symbol already in use".into()));
+                                return;
+                            }
+                        }
+                    }
+                    if !self.sessions[i].app.state.session_mut().set_symbol(symbol.clone()) {
+                        let _ = reply_tx.send(Err("symbol already set".into()));
+                        return;
+                    }
+                    let _ = reply_tx.send(Ok(json!(true)));
+                    return;
+                }
+                // Stored session.
+                for rt in &self.sessions {
+                    if rt.app.state.session.symbol.as_deref() == Some(symbol.as_str()) {
+                        let _ = reply_tx.send(Err("symbol already in use".into()));
+                        return;
+                    }
+                }
+                let storage = self.ctx.storage.clone();
+                self.stored_writes.spawn_blocking(move || {
+                    let reply = OpenSession::load(id, &storage)
+                        .and_then(|OpenSession { mut session, claim }| {
+                            if session.symbol.is_some() {
+                                return Err(maki_storage::sessions::SessionError::Invalid("symbol already set".into()));
+                            }
+                            if let Ok(summaries) = maki_storage::sessions::Session::<
+                                maki_providers::Message,
+                                maki_providers::TokenUsage,
+                                maki_agent::ToolOutput,
+                            >::list_all(&storage)
+                            {
+                                for s in summaries {
+                                    if s.id != id
+                                        && s.symbol.as_deref() == Some(symbol.as_str())
+                                    {
+                                        return Err(maki_storage::sessions::SessionError::Invalid(
+                                            "symbol already in use".into(),
+                                        ));
+                                    }
+                                }
+                            }
+                            if !session.set_symbol(symbol.clone()) {
+                                return Err(maki_storage::sessions::SessionError::Invalid("symbol already set".into()));
+                            }
+                            crate::prune_diff_outputs(&mut session);
+                            claim.persist(&session).map(|()| json!(true))
+                        })
+                        .map_err(|e| e.to_string());
+                    let _ = reply_tx.send(reply);
+                });
+            }
             SessionRequest::ShareDate { id, at } => {
                 let id = match parse_session_id(&id) {
                     Ok(id) => id,
@@ -2176,6 +2262,7 @@ ModelRequest::Set {
             id: rt.id().to_string(),
             cwd: app.state.session.cwd.clone(),
             title: Some(app.state.session.title.clone()),
+            symbol: app.state.session.symbol.clone(),
             model: app.state.model.spec(),
             mode: if app.state.mode == Mode::Plan {
                 MODE_PLAN

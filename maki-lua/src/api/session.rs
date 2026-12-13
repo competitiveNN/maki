@@ -1544,6 +1544,27 @@ async fn set_title(
     roundtrip(lua, tx, req).await
 }
 
+/// Sets a session's identifying symbol (a single utf8 character, emoji, or
+/// icon). Immutable once set: a second call is rejected. Unique per session.
+///
+/// @param opts table Required fields: id (string) session to update;
+///   symbol (string) the new symbol.
+/// @return (boolean|nil, string|nil) true on success, or nil and an error.
+/// @example
+/// local _, err = maki.session.set_symbol({ id = id, symbol = "🦀" })
+#[lua_fn(guard = SessionSettings)]
+async fn set_symbol(
+    lua: Lua,
+    #[ctx] tx: Option<UnboundedSender<UiAction>>,
+    opts: Table,
+) -> LuaResult<Pair<Value>> {
+    let req = SessionRequest::SetSymbol {
+        id: opts.get::<String>("id")?,
+        symbol: opts.get::<String>("symbol")?,
+    };
+    roundtrip(lua, tx, req).await
+}
+
 /// Dates a session by the conversation it mirrors: `at`, unix seconds, is the
 /// date that conversation last moved. The pair (a goal judge and the session
 /// it judges) shows one date, so whichever member moved last is the date both
@@ -1588,7 +1609,7 @@ lua_table! {
         list(tx), live(tx), current(tx), read(tx), export(perms, tx), messages(perms, tx),
         windows(perms, tx), subagents(perms, tx), focus(tx), delete(perms, tx),
         new(perms, tx, grants), prompt(perms, tx), notify(perms, grants), set_mode(perms, tx),
-        request_compact(perms), set_title(perms, tx), share_date(perms, tx), data_dir(plugin, tx),
+        request_compact(perms), set_title(perms, tx), set_symbol(perms, tx), share_date(perms, tx), data_dir(plugin, tx),
     ]
 }
 

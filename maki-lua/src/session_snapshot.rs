@@ -30,6 +30,8 @@ pub struct SessionSnapshot {
     /// session id, so a plugin can tell "no title" from a real one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
     /// Model spec as shown in the status bar (`provider/id`).
     pub model: String,
     /// [`MODE_BUILD`] or [`MODE_PLAN`].
@@ -96,6 +98,7 @@ impl SessionSnapshot {
             id: id.to_string(),
             cwd: header.cwd,
             title: Some(header.title),
+            symbol: header.symbol.clone(),
             model: header.model,
             mode: match header.mode {
                 Some(StoredMode::Plan) => MODE_PLAN,
@@ -228,6 +231,7 @@ impl HeadlessSnapshot {
                 id: meta.id.clone(),
                 cwd: meta.cwd.clone(),
                 title: None,
+                symbol: None,
                 model: meta.model.clone(),
                 mode,
                 thinking: None,

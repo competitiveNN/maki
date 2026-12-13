@@ -237,6 +237,7 @@ pub struct SessionHeader {
     /// Empty until a turn picks one.
     pub model: String,
     pub title: String,
+    pub symbol: Option<String>,
     pub mode: Option<StoredMode>,
     pub thinking: Option<StoredThinking>,
     pub fast: bool,
@@ -255,6 +256,7 @@ impl SessionHeader {
             cwd: session.cwd.clone(),
             model: session.model.clone(),
             title: session.title.clone(),
+            symbol: session.symbol.clone(),
             mode: session.meta.mode,
             thinking: session.meta.thinking,
             fast: session.meta.fast,
