@@ -44,6 +44,9 @@ static LIVE_TASKS: LazyLock<Mutex<HashMap<String, TaskEntry>>> =
 
 struct TaskEntry {
     parent: MakiId,
+    /// The subagent's own id, so a mailbox rebuilt from `live` names the
+    /// right session (Drop cleanup, `Session(_)` errors).
+    session_id: MakiId,
     live: Weak<LiveSession>,
 }
 
@@ -422,7 +425,7 @@ impl SessionMailbox {
             .upgrade()
             .ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
         SessionMailbox {
-            session_id: entry.parent,
+            session_id: entry.session_id,
             live,
         }
         .change(|state| state.push(observation(text, display), wake));
@@ -439,6 +442,7 @@ impl SessionMailbox {
             task_id.to_owned(),
             TaskEntry {
                 parent,
+                session_id: self.session_id,
                 live: Arc::downgrade(&self.live),
             },
         );
@@ -487,7 +491,7 @@ impl SessionMailbox {
             .upgrade()
             .ok_or_else(|| MailboxError::Task(task_id.to_owned()))?;
         SessionMailbox {
-            session_id: entry.parent,
+            session_id: entry.session_id,
             live,
         }
         .queue_compact(CompactRequest {
@@ -1746,5 +1750,25 @@ mod tests {
             deferred: false,
         });
         assert!(mailbox.take_compact().unwrap().instructions.is_none());
+    }
+
+    /// Regression: the entry holds only a Weak, so `request_compact_task`
+    /// rebuilds a mailbox for the subagent. Rebuilding it under the parent's
+    /// id made a closed subagent report `Session(parent)`, and Drop cleans up
+    /// under that id, so the subagent's own registry entry was never removed.
+    #[test]
+    fn request_compact_task_names_the_subagent_not_the_parent() {
+        let parent = MakiId::generate();
+        let subagent_id = MakiId::generate();
+        let task_id = MakiId::generate().to_string();
+        let subagent = SessionMailbox::register(subagent_id);
+        subagent.track_task(&task_id, parent);
+        subagent.close();
+        let error = SessionMailbox::request_compact_task(parent, &task_id, None).unwrap_err();
+        assert!(
+            matches!(error, MailboxError::Session(id) if id == subagent_id),
+            "a closed subagent must be reported under its own id, got {error}"
+        );
+        subagent.untrack_task(&task_id);
     }
 }
