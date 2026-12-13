@@ -979,25 +979,17 @@ impl MessagesPanel {
         is_retained: impl Fn(&K) -> bool,
     ) {
         while map.len() > cap {
-            // Prefer an entry that is neither retained nor still present in
-            // the map's view; fall back to the oldest present entry, and
-            // finally to any map key, so the loop always makes progress even
-            // when `order` and `map` have drifted apart.
+            // Prefer a non-retained entry (oldest in `order` first, then any
+            // map key), and only fall back to a retained one when nothing
+            // else remains, so the loop always makes progress even when
+            // `order` and `map` have drifted apart (missing or duplicate
+            // entries) without ever evicting a retained key it could spare.
             let candidate = order
                 .iter()
                 .find(|id| map.contains_key(*id) && !is_retained(*id))
                 .cloned()
-                .or_else(|| {
-                    order
-                        .iter()
-                        .find(|id| map.contains_key(*id))
-                        .cloned()
-                })
-                .or_else(|| {
-                    map.keys()
-                        .find(|id| !is_retained(*id))
-                        .cloned()
-                })
+                .or_else(|| map.keys().find(|id| !is_retained(*id)).cloned())
+                .or_else(|| order.iter().find(|id| map.contains_key(*id)).cloned())
                 .or_else(|| map.keys().next().cloned());
             let Some(id) = candidate else { break };
             map.remove(&id);

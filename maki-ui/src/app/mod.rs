@@ -374,6 +374,11 @@ fn control_changed(palette: &CommandPalette, before: &str, after: &str) -> bool 
     if b == a {
         return false;
     }
+    // Any line break (not just `\n`) hides a second visual line; the palette
+    // splits on every Unicode whitespace, so `\r`, U+2028/29, U+0085 count too.
+    fn has_line_break(s: &str) -> bool {
+        s.contains(['\n', '\r', '\u{2028}', '\u{2029}', '\u{85}'])
+    }
     fn head(s: &str) -> &str { s.split_whitespace().next().unwrap_or("") }
     // The head must name a registered command exactly; otherwise Enter's
     // palette fuzzy-matches the partial head and an @-edit could retarget
@@ -397,8 +402,8 @@ fn control_changed(palette: &CommandPalette, before: &str, after: &str) -> bool 
         && h_base.eq_ignore_ascii_case(a_base)
         && b_bang == a_bang
         && palette.offers_for(h_base, a)
-        && !b.contains('\n')
-        && !a.contains('\n')
+        && !has_line_break(b)
+        && !has_line_break(a)
         && is_at_completion(b, a)
     {
         return false;

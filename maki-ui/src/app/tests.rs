@@ -14400,3 +14400,26 @@ fn a_bang_command_at_completion_can_stay_untainted() {
         "bang command arg completion must not taint"
     );
 }
+
+/// Regression: the @-exemption's one-line guard only looked for `\n`, so a
+/// carriage return or Unicode line separator in the earlier arguments hid a
+/// visual second line the single-line parse never accounts for.
+#[test_case('\r'      ; "carriage_return")]
+#[test_case('\u{2028}' ; "line_separator")]
+#[test_case('\u{2029}' ; "paragraph_separator")]
+#[test_case('\u{85}'   ; "next_line")]
+fn a_plugin_line_break_before_the_at_still_taints(sep: char) {
+    let mut app = test_app();
+    type_keys(&mut app, &format!("/btw first{sep}second @plu"));
+    let start = app.input_box.buffer.value().find("@plu").unwrap();
+    let len = app.input_box.buffer.value().len();
+    let edit = InputEdit {
+        caller: named(only(Permission::Input)).owned_by(Arc::from(SECOND_WRITER)),
+        ..planned_edit(&app, start, len, "/home/fra/x")
+    };
+    apply_edit(&mut app, edit).unwrap();
+    assert!(
+        !app.input_box.buffer.writers().is_empty(),
+        "a line break in earlier args must taint: {sep:?}"
+    );
+}

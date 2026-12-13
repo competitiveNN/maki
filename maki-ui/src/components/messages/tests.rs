@@ -3870,3 +3870,19 @@ fn prune_finished_tool_state_makes_progress_on_drifted_order() {
     MessagesPanel::prune_finished_tool_state(&mut map, &mut order, 1, |_| true);
     assert!(map.len() <= 1, "prune must make progress: {}", map.len());
 }
+
+/// Regression: a duplicate `order` entry for the just-recorded tool must not
+/// let the prune evict it: the entry still present in the map is retained, so
+/// the fallback must skip retained keys too.
+#[test]
+fn prune_never_evicts_a_retained_key_behind_duplicate_order() {
+    let mut map: std::collections::HashMap<String, i32> = (0..4).map(|i| (format!("t{i}"), i)).collect();
+    let mut order: std::collections::VecDeque<String> =
+        ["fresh".into(), "t0".into(), "t1".into(), "t2".into(), "t3".into(), "fresh".into()]
+            .into_iter()
+            .collect();
+    map.insert("fresh".into(), 9);
+    MessagesPanel::prune_finished_tool_state(&mut map, &mut order, 4, |id| id == "fresh");
+    assert!(map.contains_key("fresh"), "the just-recorded entry must survive");
+    assert_eq!(map.len(), 4);
+}
