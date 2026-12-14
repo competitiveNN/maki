@@ -21,7 +21,7 @@ const TOKEN_ALIASES: &[(&str, &str)] = &[
     ("BUILD", "bzl"),
 ];
 pub const TAB_SPACES: &str = "  ";
-const BLOCK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const BLOCK_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HIGHLIGHT_PREFIX_BYTES: usize = 16 * 1024;
 
 /// Bat encodes ANSI palette semantics in the syntect alpha channel, and
