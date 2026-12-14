@@ -1194,13 +1194,28 @@ fn archive_meta_path(archive: &Path) -> PathBuf {
 /// time its file was last written, which is the closest thing to a seal time
 /// it still holds.
 fn read_archive_meta(archive: &Path) -> ArchiveMeta {
-    fs::read(archive_meta_path(archive))
-        .ok()
-        .and_then(|data| serde_json::from_slice(&data).ok())
-        .unwrap_or_else(|| ArchiveMeta {
-            sealed_by: SealedBy::Unknown,
-            sealed_at: file_signature(archive).map_or(0, |(_, mtime_ms)| mtime_ms / 1000),
-        })
+    let path = archive_meta_path(archive);
+    let fallback_meta = || ArchiveMeta {
+        sealed_by: SealedBy::Unknown,
+        sealed_at: file_signature(archive).map_or(0, |(_, mtime_ms)| mtime_ms / 1000),
+    };
+    let file = match File::open(&path) {
+        Ok(f) => f,
+        Err(_) => return fallback_meta(),
+    };
+    let mapped = unsafe { memmap2::Mmap::map(&file) }.ok();
+    let fallback;
+    let bytes: &[u8] = match mapped.as_ref() {
+        Some(m) => m.as_ref(),
+        None => {
+            fallback = match fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => return fallback_meta(),
+            };
+            &fallback
+        }
+    };
+    serde_json::from_slice(bytes).unwrap_or_else(|_| fallback_meta())
 }
 
 fn write_archive_meta(archive: &Path, sealed_by: SealedBy, sealed_at: u64) {
