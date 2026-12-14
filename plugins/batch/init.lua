@@ -466,7 +466,7 @@ function Batch.new(children, cctx)
   -- silently drop every rerender after it.
   self.buf:on("click", function(ev)
     self.muted = true
-    local ok, err = pcall(self.route_click, self, ev and ev.row or 0)
+    local ok, err = pcall(function() return self:route_click(ev and ev.row or 0) end)
     self.muted = false
     self:rerender()
     if not ok then

@@ -327,7 +327,7 @@ local function stop_selected()
     end
     -- jobstop raises instead of answering with an error slot. Naming the
     -- session keeps the stop to the jobs this list could see.
-    local ok, stop_err = pcall(maki.fn.jobstop, row.job.id, board.session)
+    local ok, stop_err = pcall(function() return maki.fn.jobstop(row.job.id, board.session) end)
     if not ok then
       maki.ui.flash(tostring(stop_err))
       return

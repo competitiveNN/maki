@@ -39,7 +39,9 @@ function M.open(path, max_bytes)
   -- Registered before the file exists: a concurrent sweep that lists the dir
   -- after the create but before a post-create registration would unlink the
   -- fresh log. A failed open drops it again.
-  M.active_paths[path] = (tonumber(M.active_paths[path]) or 0) + 1
+  local prev = tonumber(M.active_paths[path])
+  if prev ~= prev or prev == math.huge or prev == -math.huge then prev = 0 end
+  M.active_paths[path] = (prev or 0) + 1
   local made, err = maki.fs.mkdir(maki.fs.dirname(path), { parents = true })
   if not made then
     M.release({ path = path })
@@ -77,7 +79,7 @@ function Log:write_behind()
   maki.async.on_cancel(function()
     self.draining = false
   end)
-  local ok, err = pcall(self.drain, self)
+  local ok, err = pcall(function() return self:drain() end)
   self.draining = false
   if not ok then
     maki.log.warn(("bash: writing %s failed: %s"):format(self.path, tostring(err)))

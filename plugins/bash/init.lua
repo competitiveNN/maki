@@ -906,7 +906,7 @@ maki.api.register_tool({
       -- call, so `finished` waits until the reply is on its way.
       finishing = true
       if log then
-        pcall(log.drain, log)
+        pcall(function() return log:drain() end)
         bash_log.release(log)
       end
       if finished then

@@ -377,6 +377,23 @@ do
   eq(buf.lines[1], "line1", "NaN byte cap leaves lines intact")
 end
 
+-- String max_lines must coerce instead of erroring or defaulting.
+do
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = "3", retain_lines = 10 })
+  append_n(view, 5)
+  eq(view.max, 3, "string max_lines coerces to a number")
+  eq(view.ring_count <= 3, true, "string max_lines caps the ring")
+end
+
+-- Non-finite/-inf max_lines fall back to the default instead of uncapping.
+do
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = -math.huge, retain_lines = 10 })
+  append_n(view, 5)
+  eq(view.max, 80, "-inf max_lines falls back to 80")
+end
+
 -- Fractional retain must floor, not keep a fractional count (7.5 shown).
 do
   local buf = mock_buf()

@@ -137,7 +137,7 @@ end
 -- A NaN score would make the sort's order function contradict itself.
 local function score_of(item)
   local score = tonumber(item.score)
-  if not score or score ~= score then
+  if not score or score ~= score or score == math.huge or score == -math.huge then
     return FILE_SCORE
   end
   return score
@@ -229,7 +229,7 @@ end
 -- among several and never a reason for the popup to stop.
 function Sources.ask(source, query, ctx, on_rows)
   maki.async.run(function()
-    local ok, items, err = pcall(source.complete, query, ctx)
+    local ok, items, err = pcall(function() return source.complete(query, ctx) end)
     if not ok or err ~= nil then
       maki.log.warn(FAILED .. source.name .. ": " .. tostring(ok and err or items))
       items = nil

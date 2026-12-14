@@ -26,7 +26,7 @@ local function per_token(prices, key)
     return nil
   end
   local parsed = tonumber(value)
-  if parsed and parsed >= 0 then
+  if parsed and parsed == parsed and parsed ~= math.huge and parsed ~= -math.huge and parsed >= 0 then
     return parsed
   end
 end

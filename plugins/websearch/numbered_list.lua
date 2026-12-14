@@ -6,6 +6,9 @@ local NO_RESULTS_MSG = require("constants").NO_RESULTS_MSG
 local function numbered_list(items, max_results)
   if type(items) ~= "table" then items = {} end
   local max = max_results
+  if type(max) == "string" then
+    max = tonumber(max)
+  end
   if type(max) ~= "number" or max ~= max then
     max = math.huge
   end

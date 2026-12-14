@@ -162,7 +162,7 @@ local function handler(input, ctx)
   -- Close inside a pcall and release the permit on every path: a close that
   -- raises must not strand the slot for the rest of the session, and a run
   -- error must still surface ahead of a close error.
-  local closed, close_err = pcall(sess.close, sess, ok and out or { llm_output = tostring(out), is_error = true })
+  local closed, close_err = pcall(function() return sess:close(ok and out or { llm_output = tostring(out), is_error = true }) end)
   local released = true
   local release_err
   if permit then

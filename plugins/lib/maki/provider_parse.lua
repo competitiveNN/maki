@@ -32,7 +32,7 @@ end
 
 --- A number, or nil.
 function M.as_f64(value: unknown): number?
-  if type(value) ~= "number" then
+  if type(value) ~= "number" or value ~= value or value == math.huge or value == -math.huge then
     return nil
   end
   return value

@@ -159,7 +159,10 @@ end
 function ToolView.new(buf: Buf, opts: Opts?): ToolView
   -- math.huge max_lines is a deliberate uncapped view (edit diffs): keep it.
   local max_lines = opts and opts.max_lines
-  if type(max_lines) == "number" and max_lines ~= max_lines or max_lines == -math.huge then
+  if type(max_lines) == "string" then
+    max_lines = tonumber(max_lines)
+  end
+  if type(max_lines) ~= "number" or max_lines ~= max_lines or max_lines == -math.huge then
     max_lines = nil
   end
   return setmetatable({

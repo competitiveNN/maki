@@ -50,7 +50,9 @@ function Toast.show(text: unknown, opts: Opts?)
 
   -- defer_fn and not async.sleep: the toast outlives the tool call that
   -- raised it, so the timer must not hang off that call's cancel token.
-  local timeout_secs = math.max(0, tonumber(opts.timeout_secs) or DEFAULT_TIMEOUT_SECS)
+  local raw = tonumber(opts.timeout_secs)
+  if raw ~= raw or raw == math.huge or raw == -math.huge then raw = nil end
+  local timeout_secs = math.max(0, raw or DEFAULT_TIMEOUT_SECS)
   maki.defer_fn(function()
     win:close()
   end, math.floor(timeout_secs * 1000))

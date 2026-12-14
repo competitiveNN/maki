@@ -452,7 +452,13 @@ local function handler(input, ctx)
         end
         -- The script clock stops while a tool call is awaited, so an explicit
         -- longer timeout on the call has to win over the script budget.
-        local explicit = type(tool_input) == "table" and tonumber(tool_input.timeout) or nil
+        local explicit = nil
+        if type(tool_input) == "table" then
+          local n = tonumber(tool_input.timeout)
+          if type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge then
+            explicit = n
+          end
+        end
         local deadline = math.max(timeout, explicit or 0)
         return maki.agent.call_tool(ctx, name, tool_input, { timeout = deadline })
       end
