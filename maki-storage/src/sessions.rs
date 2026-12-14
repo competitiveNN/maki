@@ -296,9 +296,10 @@ impl SessionClaim {
     {
         let mut cursor = self.0.cursor.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(log) = cursor.as_mut() {
-            // A failed append rolls the file back to the last full record, so
-            // the cursor still fits. Keeping it saves a second full write, the
-            // last thing a failing disk needs. Only divergence makes it stale.
+            // A failed append replaces the file back to the last full record,
+            // so the cursor still fits. Keeping it saves a second full write,
+            // the last thing a failing disk needs. Only divergence makes it
+            // stale.
             match log.append(self, session) {
                 Err(SessionError::LogDiverged { .. }) => {}
                 appended => return appended,
@@ -925,6 +926,9 @@ enum LogRecord<M, U, T> {
 pub struct SessionLog {
     session_id: MakiId,
     file: File,
+    /// The live log's path, so a failed append can roll back through a rename
+    /// instead of `set_len` on the file readers may already have mapped.
+    path: PathBuf,
     /// The session's `(epoch, rewrites)` at the last write. Appending is
     /// sound only while both stay the same.
     saved_epoch: u64,
@@ -1375,7 +1379,50 @@ impl SessionLog {
             .append(true)
             .open(&path)
             .map_err(StorageError::from)?;
-        Ok(Self::cursor_from(session, file))
+        Ok(Self::cursor_from(session, path.clone(), file))
+    }
+
+    /// A failed append can leave partial bytes. Rolling them back with
+    /// `File::set_len` truncates the live log in place, which is a SIGBUS for
+    /// any reader already mapping it (sessions are read through `mmap`, so
+    /// clean pages vanish under an open mapping). Land a new inode holding the
+    /// last good prefix instead: the old one stays whole for readers.
+    fn roll_back_to_last_record(&mut self) -> Result<(), SessionError> {
+        // Nothing past the cursor: the write failed before it landed, or the
+        // file is already as short as the cursor believes.
+        let current_len = self.file.metadata().map(|m| m.len()).unwrap_or_default();
+        if current_len <= self.saved_len {
+            return Ok(());
+        }
+
+        let tmp = self.path.with_extension("jsonl.rollback");
+        let source = File::open(&self.path).map_err(StorageError::from)?;
+        let rollback = (|| -> Result<u64, StorageError> {
+            let mut out = File::create(&tmp).map_err(StorageError::from)?;
+            let copied = std::io::copy(&mut source.take(self.saved_len), &mut out)?;
+            if copied != self.saved_len {
+                return Err(StorageError::Io(std::io::Error::other(
+                    "session log shortened before its failed append could roll back",
+                )));
+            }
+            out.sync_data().map_err(StorageError::from)?;
+            Ok(copied)
+        })();
+        if let Err(e) = rollback {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+
+        if let Err(e) = fs::rename(&tmp, &self.path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(StorageError::from(e).into());
+        }
+        crate::sync_parent_dir(&self.path);
+        self.file = OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .map_err(StorageError::from)?;
+        Ok(())
     }
 
     pub fn session_id(&self) -> MakiId {
@@ -1487,8 +1534,10 @@ impl SessionLog {
         {
             // A failed write can leave partial bytes; roll back to the last
             // record boundary so the file matches the unadvanced cursors and
-            // a retry appends cleanly instead of duplicating records.
-            let _ = self.file.set_len(self.saved_len);
+            // a retry appends cleanly instead of duplicating records. The
+            // rollback replaces the file rather than shrinking it in place:
+            // a reader may hold a mapping of these bytes.
+            let _ = self.roll_back_to_last_record();
             return Err(StorageError::from(e).into());
         }
 
@@ -1513,7 +1562,7 @@ impl SessionLog {
         Ok(())
     }
 
-    fn cursor_from<M, U, T>(session: &Session<M, U, T>, file: File) -> Self
+    fn cursor_from<M, U, T>(session: &Session<M, U, T>, path: PathBuf, file: File) -> Self
     where
         M: Serialize,
         U: Serialize,
@@ -1523,6 +1572,7 @@ impl SessionLog {
         Self {
             session_id: session.id,
             file,
+            path,
             saved_epoch: session.epoch,
             saved_rewrites: session.rewrites,
             saved_len,
@@ -2308,9 +2358,12 @@ where
     // identical either way, but the raw bytes then ride as clean file pages the
     // kernel can evict and re-read, instead of anonymous heap they cannot
     // leave. Fallback covers empty and special files, which have no mapping.
-    // Safe: the mapping is read-only, is unmapped before this function returns,
-    // and a file truncated after `File::open` only risks a SIGBUS inside a
-    // maki-exclusive claim, which a concurrent writer cannot hold.
+    // Safe against maki's own writes: reads never shrink the live log in
+    // place — a rewrite, and a failed append's rollback, land a new inode by
+    // rename, and a plain append only grows it. A mapping's own fd therefore
+    // describes an inode no maki writer can truncate out from under it.
+    // Truncating a file from outside maki while it is mapped is still a
+    // SIGBUS, and that contract belongs to `Mmap`, not this call site.
     let mapped = unsafe { memmap2::Mmap::map(&file) }.ok();
     let mut session: Session<M, U, T> = match mapped.as_ref().map(|m| m.as_ref()) {
         Some(bytes) => load_jsonl_reader(Cursor::new(bytes), &display),
@@ -3699,6 +3752,69 @@ mod tests {
 
         let loaded = TestSession::archive_in(session.id, 3, dir).unwrap().unwrap();
         assert_eq!(loaded.messages(), session.messages());
+    }
+
+    /// The mapping must tolerate what a torn flush leaves behind the last
+    /// good record: a non-UTF8 line and a partial final line. Those bytes ride
+    /// the mapped file, not a BufReader, and the same skip-and-drop rule the
+    /// buffered path always used has to hold.
+    #[test]
+    fn a_mapped_jsonl_file_drops_a_non_utf8_and_partial_tail() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("anthropic/claude-sonnet-4", "/project");
+        session.push_message(user_message("before the tail"));
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        let path = jsonl_path(dir, session.id);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\xff\xfe not json}\n").unwrap();
+        file.write_all(b"{\"t\":\"msg\"").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.messages(), [user_message("before the tail")]);
+    }
+
+    /// Regression for the in-place rollback `set_len`: sessions are read
+    /// through a file mapping, so a failed append that shrinks the live log
+    /// takes pages out from under that mapping. The rollback has to land a new
+    /// inode holding the last good prefix, leaving the old one whole for any
+    /// reader already mapped.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_append_rolls_back_by_replacing_the_mapped_file() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("anthropic/claude-sonnet-4", "/project");
+        session.push_message(user_message("kept"));
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        let path = jsonl_path(dir, session.id);
+        let good_len = fs::metadata(&path).unwrap().len();
+        let inode_before = fs::metadata(&path).unwrap().ino();
+
+        // The partial tail a failed append leaves past the cursor.
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"t\":\"msg\"").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        log.roll_back_to_last_record().unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), good_len, "rollback restores the last record");
+        assert_ne!(
+            after.ino(),
+            inode_before,
+            "rollback must replace the file, never truncate it under a mapping"
+        );
+        assert!(
+            !path.with_extension("jsonl.rollback").exists(),
+            "the rollback temp file must be renamed away"
+        );
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.messages(), [user_message("kept")]);
     }
 
     #[test]
