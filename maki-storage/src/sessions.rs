@@ -1899,10 +1899,25 @@ where
 // -- CWD index --
 
 fn load_cwd_index(dir: &Path) -> HashMap<String, String> {
-    fs::read(dir.join(CWD_INDEX_FILE))
-        .ok()
-        .and_then(|data| serde_json::from_slice(&data).ok())
-        .unwrap_or_default()
+    let path = dir.join(CWD_INDEX_FILE);
+    let file = match File::open(&path) {
+        Ok(f) => f,
+        Err(_) => return HashMap::new(),
+    };
+    // mmap so the raw bytes page out instead of sitting in anonymous heap.
+    let mapped = unsafe { memmap2::Mmap::map(&file) }.ok();
+    let fallback;
+    let bytes: &[u8] = match mapped.as_ref() {
+        Some(m) => m.as_ref(),
+        None => {
+            fallback = match fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => return HashMap::new(),
+            };
+            &fallback
+        }
+    };
+    serde_json::from_slice(bytes).unwrap_or_default()
 }
 
 /// The directories sessions were recorded in, most recently used first and at
@@ -2088,10 +2103,25 @@ struct ScannedHeader {
 type ScanCache = HashMap<String, ScanCacheEntry>;
 
 fn load_scan_cache(dir: &Path) -> ScanCache {
-    fs::read(dir.join(SCAN_CACHE_FILE))
-        .ok()
-        .and_then(|data| serde_json::from_slice(&data).ok())
-        .unwrap_or_default()
+    let path = dir.join(SCAN_CACHE_FILE);
+    let file = match File::open(&path) {
+        Ok(f) => f,
+        Err(_) => return ScanCache::default(),
+    };
+    // mmap so the raw bytes page out instead of sitting in anonymous heap.
+    let mapped = unsafe { memmap2::Mmap::map(&file) }.ok();
+    let fallback;
+    let bytes: &[u8] = match mapped.as_ref() {
+        Some(m) => m.as_ref(),
+        None => {
+            fallback = match fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => return ScanCache::default(),
+            };
+            &fallback
+        }
+    };
+    serde_json::from_slice(bytes).unwrap_or_default()
 }
 
 fn file_signature(path: &Path) -> Option<(u64, u64)> {
