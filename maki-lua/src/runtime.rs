@@ -217,7 +217,7 @@ const LUA_GC_STEP_MULTIPLIER: i32 = 300;
 /// collects. The old quarter-of-512MB rule left ~125MB idle when live use
 /// was small; 16MB bounds retained garbage without rescanning a big
 /// all-live heap on every op.
-const GC_PRESSURE_HEADROOM: usize = 16 * 1024 * 1024;
+const GC_PRESSURE_HEADROOM: usize = 8 * 1024 * 1024;
 /// Moved calls a chat may have running at once, whatever moved them.
 pub(crate) const MAX_BACKGROUND_TASKS: usize = 16;
 /// How long a Ctrl+B or a background deadline waits for a call's
@@ -6996,8 +6996,8 @@ mod tests {
     const PACER_LIVE: usize = 3 * MIB;
     const PACER_GARBAGE: usize = MIB;
 
-    #[test_case(0, 512 * 1024 * 1024, 16 * 1024 * 1024 ; "empty_heap_caps_at_fixed_headroom")]
-    #[test_case(100 * 1024 * 1024, 512 * 1024 * 1024, 116 * 1024 * 1024 ; "small_live_heap_uses_fixed_headroom")]
+    #[test_case(0, 512 * 1024 * 1024, 8 * 1024 * 1024 ; "empty_heap_caps_at_fixed_headroom")]
+    #[test_case(100 * 1024 * 1024, 512 * 1024 * 1024, 108 * 1024 * 1024 ; "small_live_heap_uses_fixed_headroom")]
     #[test_case(500 * 1024 * 1024, 512 * 1024 * 1024, 503 * 1024 * 1024 ; "near_limit_keeps_quarter_room_cap")]
     #[test_case(600 * 1024 * 1024, 512 * 1024 * 1024, 600 * 1024 * 1024 ; "over_limit_does_not_grow_mark")]
     fn pressure_mark_bounds_idle_garbage(live: usize, limit: usize, expected: usize) {
