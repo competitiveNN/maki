@@ -306,7 +306,7 @@ fn session_symbol_is_visible(symbol: &str) -> bool {
     UnicodeWidthStr::width(symbol) > 0
         && symbol
             .chars()
-            .all(|c| !c.is_whitespace() && !c.is_control())
+            .all(|c| !c.is_whitespace() && !c.is_control() && c != '\u{200b}')
 }
 
 const SESSION_SYMBOL_INVALID_ERR: &str =
@@ -3501,6 +3501,7 @@ mod tests {
     fn a_session_symbol_the_hint_cannot_draw_is_refused() {
         for bad in [
             "", " ", "\t", "\n", "\r", "\0", "\u{b}", "\u{a0}", "\u{200b}",
+            "\u{200b}A", "A\u{200b}",
         ] {
             assert!(!session_symbol_is_visible(bad), "{bad:?} must be refused");
         }

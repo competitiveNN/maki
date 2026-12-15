@@ -978,6 +978,9 @@ impl MessagesPanel {
         cap: usize,
         is_retained: impl Fn(&K) -> bool,
     ) {
+        // Drop stale order keys up front too, so drift is repaired even when
+        // the map is already within budget (no eviction would otherwise run).
+        order.retain(|existing| map.contains_key(existing));
         while map.len() > cap {
             // Prefer a non-retained entry (oldest in `order` first, then any
             // map key), and only fall back to a retained one when nothing
