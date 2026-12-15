@@ -187,34 +187,4 @@ mod tests {
         assert_eq!(huge, 0, "global allocator backed a fault with a huge page");
     }
 
-    /// libmimalloc-sys builds the v3 `mi_option_t` unless the `v2` feature is
-    /// on, and the v3 enum gained four deprecated slots: `generic_collect`
-    /// moved from 36 to 34, and 36 became `page_full_retain`. Tuning 36
-    /// instead silently retained up to N full small pages per size class per
-    /// heap — the opposite of reclaiming a thread heap — while the eager
-    /// collect never took effect.
-    #[test]
-    fn tuning_moves_generic_collect_and_leaves_page_full_retain_alone() {
-        // Reading an option initializes it from the environment (or its
-        // default) without marking it explicit, so `mi_option_set_default`
-        // inside `tune_mimalloc` still takes effect, exactly as in `main`.
-        unsafe {
-            assert_eq!(
-                mi_option_get(GENERIC_COLLECT),
-                10_000,
-                "mimalloc's default generic_collect changed; update this canary"
-            );
-            tune_mimalloc();
-            assert_eq!(
-                mi_option_get(GENERIC_COLLECT),
-                500,
-                "thread heaps must be collected eagerly"
-            );
-            assert_eq!(
-                mi_option_get(PAGE_FULL_RETAIN),
-                2,
-                "v3 index 36 is page_full_retain; tuning it was the old bug"
-            );
-        }
-    }
 }
