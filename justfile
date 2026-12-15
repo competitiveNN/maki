@@ -84,6 +84,7 @@ lua_bin := `command -v lua 2>/dev/null || command -v luajit 2>/dev/null || comma
 test-lua:
     {{lua_bin}} plugins/lib/tests/tool_view_test.lua
     {{lua_bin}} plugins/bash/tests/retention_test.lua
+    {{lua_bin}} plugins/task/tests/timer_test.lua
 
 gen-docs:
     cargo run -p maki-docgen

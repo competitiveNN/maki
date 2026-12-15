@@ -120,7 +120,8 @@ local function handler(input, ctx)
     -- Clamped to a week so a huge timeout still sleeps instead of overflowing.
     -- tonumber passes NaN/inf through (and coerces "1e999" to inf): NaN
     -- failed the > 0 guard silently, inf armed the week clamp. Only a
-    -- finite real number counts; anything else present disables the timer.
+    -- finite real number counts; anything else present disables the timer,
+    -- so the arming test must treat the dropped value as nil, not compare it.
     local timeout_s = tonumber(input.timeout)
     if timeout_s ~= nil and (timeout_s ~= timeout_s or timeout_s == math.huge or timeout_s == -math.huge) then
       timeout_s = nil
@@ -131,6 +132,7 @@ local function handler(input, ctx)
     if
       not run_in_background
       and Runner.allow_background
+      and timeout_s ~= nil
       and timeout_s > 0
       and ctx:tool_use_id() ~= nil
     then
