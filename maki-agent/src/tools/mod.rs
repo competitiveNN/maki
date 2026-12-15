@@ -564,18 +564,20 @@ pub fn mtime(path: &Path) -> SystemTime {
 }
 
 pub(crate) fn truncate_bytes(line: &str, max_bytes: usize) -> String {
-    if line.len() > max_bytes {
-        let boundary = line.floor_char_boundary(max_bytes);
-        format!("{}...", &line[..boundary])
-    } else {
-        line.to_owned()
+    if line.len() <= max_bytes {
+        return line.to_owned();
     }
+    let boundary = line.floor_char_boundary(max_bytes);
+    let mut out = String::with_capacity(boundary + 3);
+    out.push_str(&line[..boundary]);
+    out.push_str("...");
+    out
 }
 
 pub fn truncate_output(text: String, max_lines: usize, max_bytes: usize) -> String {
     const TRUNCATED_MARKER: &str = "[truncated]";
     let mut lines = text.lines();
-    let mut result = String::new();
+    let mut result = String::with_capacity(text.len().min(max_bytes) + 16);
     let mut truncated = false;
 
     for _ in 0..max_lines {
