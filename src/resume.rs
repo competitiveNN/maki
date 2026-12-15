@@ -237,6 +237,11 @@ fn copy(
     let mut copy = session
         .fork(id, cwd, storage)
         .map_err(|e| eyre!("failed to fork into session {id}: {e}"))?;
+    // A symbol is a session's immutable unique identity, so a fork never
+    // inherits one: the copy would own the source's symbol, and the next
+    // uniqueness check (`maki.session.set_symbol`, or the live-tab collision
+    // path) would refuse every later claim against it forever.
+    copy.symbol = None;
     copy.save(claim, storage)
         .map_err(|e| eyre!("failed to write session {id}: {e}"))?;
     Ok(copy)
@@ -322,7 +327,7 @@ mod tests {
     }
 
     fn save_session(storage: &StateDir, cwd: &str, spec: &str, text: &str) -> MakiId {
-        save_session_as(storage, MakiId::generate(), cwd, spec, text)
+        save_session_as(storage, MakiId::generate(), cwd, spec, text, None)
     }
 
     fn save_session_as(
@@ -331,6 +336,7 @@ mod tests {
         cwd: &str,
         spec: &str,
         text: &str,
+        symbol: Option<&str>,
     ) -> MakiId {
         let mut session = StoredSession::new(spec, cwd);
         session.id = id;
@@ -340,6 +346,9 @@ mod tests {
             input: STORED_INPUT_TOKENS,
             ..Default::default()
         };
+        if let Some(symbol) = symbol {
+            session.symbol = Some(symbol.to_owned());
+        }
         let claim = SessionClaim::acquire(id, storage).expect("claim the session");
         session
             .save(&claim, storage)
@@ -517,6 +526,49 @@ mod tests {
         );
     }
 
+    /// A symbol is a session's immutable unique identity, so a copy must never
+    /// carry the source's: it would then own a symbol that already belongs to
+    /// another session, and every later `set_symbol` asking for that character
+    /// would be refused as "already in use" for the life of both sessions.
+    #[test_case(&["-r", ID_PLACEHOLDER, "--fork-session"] ; "a fork")]
+    #[test_case(&["-r", ID_PLACEHOLDER, "--session-id", UNUSED_SESSION_ID] ; "a redirected write target")]
+    fn a_copy_does_not_inherit_the_sources_immutable_symbol(args: &[&str]) {
+        let (_dir, storage, cwd) = empty_storage();
+        let stored = MakiId::generate();
+        save_session_as(
+            &storage,
+            stored,
+            &cwd,
+            STORED_SPEC,
+            STORED_MESSAGE,
+            Some("R"),
+        );
+
+        let resolved = resolve(&cli(args, stored), &cwd, &storage).expect("a copy resolves");
+
+        let stored_copy = StoredSession::load(resolved.id.id(), &storage).expect(COPY_ON_DISK);
+        assert_eq!(
+            stored_copy.symbol, None,
+            "the persisted fork inherited the source's immutable symbol"
+        );
+        assert_eq!(
+            resolved
+                .session
+                .as_ref()
+                .expect("the copy travels with the run")
+                .symbol,
+            None,
+            "the returned fork inherited the source's immutable symbol"
+        );
+        assert_eq!(
+            StoredSession::load(stored, &storage)
+                .expect(SURVIVED)
+                .symbol,
+            Some("R".to_owned()),
+            "{SURVIVED}"
+        );
+    }
+
     #[test]
     fn an_in_place_resume_adopts_the_current_workspace() {
         let (_dir, storage, _cwd, stored) = storage_with_stored_session();
@@ -583,7 +635,7 @@ mod tests {
         let (_dir, storage, cwd) = empty_storage();
         let id: MakiId = HEX_SESSION_ID.parse().expect("a hex uuid is a session id");
         if stored {
-            save_session_as(&storage, id, &cwd, STORED_SPEC, STORED_MESSAGE);
+            save_session_as(&storage, id, &cwd, STORED_SPEC, STORED_MESSAGE, None);
         }
 
         let resolved = resolve(&cli(args, id), &cwd, &storage).expect("resolves");
