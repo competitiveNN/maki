@@ -7,7 +7,7 @@ use base64::Engine;
 use image::{ImageBuffer, RgbaImage};
 use maki_agent::{ImageMediaType, ImageSource};
 
-pub(crate) const MAX_IMAGE_PIXELS: usize = 8_000_000;
+pub(crate) const MAX_IMAGE_PIXELS: usize = 4_000_000;
 pub(crate) const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const FILE_TOO_LARGE_MSG: &str = "Image file exceeds 20MB limit";
 

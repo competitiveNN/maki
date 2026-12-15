@@ -152,7 +152,7 @@ pub struct FilePickerModal {
 /// The matcher, built on first use: `open` builds it, and any other
 /// path that sets a session (tests do) gets it here too.
 fn nucleo_of(nucleo: &mut Option<Nucleo<String>>) -> &mut Nucleo<String> {
-    nucleo.get_or_insert_with(|| Nucleo::new(FILE_MATCH_CONFIG, Arc::new(|| {}), Some(2), 1))
+    nucleo.get_or_insert_with(|| Nucleo::new(FILE_MATCH_CONFIG, Arc::new(|| {}), Some(1), 1))
 }
 
 /// Cancels any in-flight match and waits (bounded, past nucleo's 1s internal

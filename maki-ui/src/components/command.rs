@@ -355,7 +355,7 @@ impl CommandPalette {
         mcp_prompts: &[McpPromptInfo],
         lua_commands: &[LuaCommandInfo],
     ) -> Nucleo<CommandItem> {
-        let nucleo = Nucleo::new(Config::DEFAULT, Arc::new(|| {}), Some(2), 1);
+        let nucleo = Nucleo::new(Config::DEFAULT, Arc::new(|| {}), Some(1), 1);
         Self::inject(&nucleo, custom_commands, mcp_prompts, lua_commands);
         nucleo
     }
