@@ -3817,6 +3817,42 @@ mod tests {
         assert_eq!(loaded.messages(), [user_message("kept")]);
     }
 
+    /// The symbol lives in the meta record, so both writes a session makes
+    /// have to carry it: the rewrite that first lands it and the appends
+    /// after it, which is what a run that sets it mid-turn produces.
+    #[test]
+    fn a_set_symbol_survives_the_rewrite_and_the_appends_after_it() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("anthropic/claude-sonnet-4", "/project");
+        let claim = claim_for(dir, &session);
+        session.push_message(user_message("before the symbol"));
+        session.save_to(&claim, dir).unwrap();
+
+        assert!(session.set_symbol("🦀".to_string()), "the first symbol is taken");
+        assert!(
+            !session.set_symbol("🐦".to_string()),
+            "a second symbol leaves the first one alone"
+        );
+        session.push_message(assistant_message("after the symbol"));
+        claim.persist(&session).unwrap();
+        claim.persist_flush_meta(&session).unwrap();
+
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.symbol.as_deref(), Some("🦀"));
+        assert_eq!(loaded.messages().len(), 2);
+        let listed = TestSession::list_all_in(dir).unwrap();
+        let row = listed
+            .iter()
+            .find(|s| s.id == session.id)
+            .expect("the session is listed");
+        assert_eq!(
+            row.symbol.as_deref(),
+            Some("🦀"),
+            "the picker reads the symbol off the last meta record"
+        );
+    }
+
     #[test]
     fn roundtrip_usage_by_spec() {
         let tmp = TempDir::new().unwrap();
