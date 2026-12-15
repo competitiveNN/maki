@@ -296,6 +296,22 @@ impl SessionStatus {
     }
 }
 
+/// A symbol the top-right hint can actually draw. The hint treats an empty
+/// symbol as no symbol, so accepting one would claim the session's immutable
+/// identity while showing nothing; whitespace and control chars would ride
+/// into the border line (or overwrite it) instead of rendering as a cell.
+fn session_symbol_is_visible(symbol: &str) -> bool {
+    use unicode_width::UnicodeWidthStr;
+
+    UnicodeWidthStr::width(symbol) > 0
+        && symbol
+            .chars()
+            .all(|c| !c.is_whitespace() && !c.is_control())
+}
+
+const SESSION_SYMBOL_INVALID_ERR: &str =
+    "symbol must be a visible non-whitespace character, not empty/control code";
+
 /// One entry of `maki.session.live()`.
 fn live_entry(app: &App, focused: bool) -> serde_json::Value {
     let session = &app.state.session;
@@ -1920,6 +1936,10 @@ impl<'t> EventLoop<'t> {
                         return;
                     }
                 };
+                if !session_symbol_is_visible(&symbol) {
+                    let _ = reply_tx.send(Err(SESSION_SYMBOL_INVALID_ERR.into()));
+                    return;
+                }
                 // Live tab.
                 if let Some(i) = self.position(id) {
                     if self.sessions[i].app.state.session.symbol.is_some() {
@@ -3472,6 +3492,28 @@ mod tests {
         let app = test_app();
         let unset = live_entry(&app, true);
         assert_eq!(unset["symbol"], "");
+    }
+
+    /// A symbol the top-right hint cannot draw would claim the immutable
+    /// session identity and then show nothing (empty), hide the separator
+    /// (whitespace), or ride a control char into the border line.
+    #[test]
+    fn a_session_symbol_the_hint_cannot_draw_is_refused() {
+        for bad in [
+            "", " ", "\t", "\n", "\r", "\0", "\u{b}", "\u{a0}", "\u{200b}",
+        ] {
+            assert!(!session_symbol_is_visible(bad), "{bad:?} must be refused");
+        }
+        for good in [
+            "A",
+            "AB",
+            "\u{6f22}",
+            "\u{1f5a5}",
+            "\u{1f5a5}\u{fe0f}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+        ] {
+            assert!(session_symbol_is_visible(good), "{good:?} must be allowed");
+        }
     }
 
     const PACK_ANSWER: &str = "prepared";
