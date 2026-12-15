@@ -34,7 +34,9 @@ const PURGE_DELAY: libc::c_int = 15;
 /// collected, counted in generic allocation calls.
 const GENERIC_COLLECT: libc::c_int = 34;
 /// mimalloc's `mi_option_page_full_retain`, the option that shares the v2
-/// index `generic_collect` once had. Nothing may write it by mistake.
+/// index `generic_collect` once had. Nothing may write it by mistake: the
+/// canary in the tests reads it to prove the tuning above leaves it alone.
+#[cfg(test)]
 const PAGE_FULL_RETAIN: libc::c_int = 36;
 
 /// A blocking task still parked on stdin would hold up the runtime's drop,
@@ -108,6 +110,8 @@ fn print_error(e: &color_eyre::Report) {
 
 unsafe extern "C" {
     fn mi_option_set_default(option: libc::c_int, value: libc::c_long);
+    /// Read an option back, for the canary below that pins the v3 indices.
+    #[cfg(test)]
     fn mi_option_get(option: libc::c_int) -> libc::c_long;
 }
 
