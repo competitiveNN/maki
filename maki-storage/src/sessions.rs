@@ -973,6 +973,14 @@ impl StructuralMeta {
             meta: session.meta.clone(),
         }
     }
+
+    fn changed<M, U, T>(&self, session: &Session<M, U, T>) -> bool {
+        self.title != session.title
+            || self.symbol != session.symbol
+            || self.subagents != session.subagents
+            || self.usage_by_model != session.usage_by_model
+            || self.meta != session.meta
+    }
 }
 
 fn sub_msg_snapshot<M>(map: &HashMap<String, Arc<Vec<M>>>) -> HashMap<String, usize> {
@@ -1508,24 +1516,33 @@ impl SessionLog {
             append_frame::<M, U, T>(&mut buf, frame)?;
         }
 
-        let meta = meta_record(session)?;
-        let structural = StructuralMeta::of(session);
         let frames_written = !buf.is_empty();
-        // Meta-only appends keep the old rule: write iff the bytes changed.
-        // With frames written, meta goes out on a structural change or every
-        // META_EVERY_APPENDS appends, so counters may lag by that much.
+        let structural_changed = StructuralMeta::changed(&self.saved_structural, session);
+        let mut meta_bytes: Option<Vec<u8>> = if !frames_written {
+            Some(meta_record(session)?)
+        } else {
+            None
+        };
         let write_meta = force_meta
             || if frames_written {
-                structural != self.saved_structural || self.appends_since_meta >= META_EVERY_APPENDS
+                structural_changed || self.appends_since_meta >= META_EVERY_APPENDS
             } else {
-                meta != self.saved_meta
+                meta_bytes.as_ref().unwrap() != &self.saved_meta
             };
         if !frames_written && !write_meta {
             return Ok(());
         }
-        if write_meta {
-            buf.extend_from_slice(&meta);
-        }
+        let (meta_to_save, structural_to_save) = if write_meta {
+            let m = match meta_bytes.take() {
+                Some(m) => m,
+                None => meta_record(session)?,
+            };
+            let s = StructuralMeta::of(session);
+            buf.extend_from_slice(&m);
+            (Some(m), Some(s))
+        } else {
+            (None, None)
+        };
 
         if let Err(e) = self
             .file
@@ -1549,8 +1566,8 @@ impl SessionLog {
             self.saved_sub_msg_counts.insert(sub_id, count);
         }
         if write_meta {
-            self.saved_meta = meta;
-            self.saved_structural = structural;
+            if let Some(m) = meta_to_save { self.saved_meta = m; }
+            if let Some(s) = structural_to_save { self.saved_structural = s; }
             self.appends_since_meta = 0;
         } else if frames_written {
             self.appends_since_meta += 1;
