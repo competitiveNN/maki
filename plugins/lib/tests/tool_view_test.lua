@@ -439,5 +439,47 @@ do
   eq(view.all_lines[1], "frac", "fractional update_line floors to a whole line")
 end
 
+-- The expand cap drops lines from all_lines while the ring keeps showing them.
+-- A ring slot reused by a dropped line must lose its old index, or a late
+-- update_line (the async highlight task) paints the wrong visible row.
+do
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 4, keep = "tail", max_expand_lines = 4 })
+  append_n(view, 7)
+  eq(#view.all_lines, 4, "expand cap holds its lines")
+  eq(view.all_skipped, 3, "later lines are counted as skipped")
+  eq(view.ring[1], "line5", "ring shows the lines past the cap")
+  eq(view.ring[4], "line4", "the one in-cap line stays in the ring")
+  local bad = 0
+  for i = 1, view.ring_count do
+    local m = view.ring_map[i]
+    -- Dropped lines must be unmapped; mapped slots must agree with all_lines.
+    if (i < 4 and m ~= nil) or (m ~= nil and view.all_lines[m] ~= view.ring[i]) then
+      bad = bad + 1
+    end
+  end
+  eq(bad, 0, "no stale index for a dropped line")
+  view:update_line(1, "updated")
+  eq(view.all_lines[1], "updated", "update_line still writes all_lines")
+  eq(view.ring[1], "line5", "update_line leaves the visible row alone")
+end
+
+-- A ring slot that still holds an in-cap line keeps its index, so a late
+-- highlight reaches the row the user sees.
+do
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 3, keep = "tail", max_expand_lines = 10 })
+  append_n(view, 5)
+  local mapped = 0
+  for i = 1, view.ring_count do
+    if view.ring_map[i] then mapped = mapped + 1 end
+  end
+  eq(mapped, 3, "in-cap lines stay mapped")
+  view:update_line(5, "updated")
+  eq(view.all_lines[5], "updated", "all_lines takes the update")
+  eq(view.ring[2], "updated", "the matching ring row is the one repainted")
+  eq(view.ring[3], "line3", "other rows are untouched")
+end
+
 print(string.format("tool_view: %d passed, %d failed", T.pass, T.fail))
 if T.fail > 0 then os.exit(1) end

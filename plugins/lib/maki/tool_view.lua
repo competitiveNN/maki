@@ -201,24 +201,22 @@ function ToolView.clear(self: ToolView)
 end
 
 -- Ring bookkeeping shared by append and the finish-time shrink. All_idx is
--- the line's index in all_lines, nil once the expansion cap drops it.
+-- the line's index in all_lines, nil once the expansion cap drops it. The map
+-- is assigned unconditionally: a slot reused by a dropped line must lose its
+-- old index, or update_line writes the highlight into the wrong visible row.
 -- Returns false when the caller should skip its flush (head keep, collapsed).
 function ToolView.ring_append(self: ToolView, line: Line, all_idx: number?): boolean
   if self.ring_count < self.max then
     self.ring_count = self.ring_count + 1
     self.ring[self.ring_count] = line
-    if all_idx then
-      self.ring_map[self.ring_count] = all_idx
-    end
+    self.ring_map[self.ring_count] = all_idx
     return true
   elseif self.keep == "head" or self.max == 0 then
     self.skipped = self.skipped + 1
     return self.expanded
   end
   self.ring[self.ring_start] = line
-  if all_idx then
-    self.ring_map[self.ring_start] = all_idx
-  end
+  self.ring_map[self.ring_start] = all_idx
   self.ring_start = (self.ring_start % self.max) + 1
   self.skipped = self.skipped + 1
   return true

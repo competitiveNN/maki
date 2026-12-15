@@ -415,6 +415,44 @@ case("tool_view_finish_keeps_expanded_view_whole", function()
   eq(#view.all_lines, 50)
 end)
 
+-- The expand cap drops lines from all_lines while the ring keeps showing them.
+-- A ring slot reused by a dropped line must lose its old index, or a late
+-- update_line (the async highlight task) paints the wrong visible row.
+case("tool_view_ring_map_has_no_stale_index_past_expand_cap", function()
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 4, keep = "tail", max_expand_lines = 4 })
+  for i = 1, 7 do
+    view:append("line" .. i)
+  end
+  eq(#view.all_lines, 4, "expand cap holds its lines")
+  eq(view.all_skipped, 3, "later lines are counted as skipped")
+  eq(view.ring[1], "line5", "ring shows the lines past the cap")
+  eq(view.ring[4], "line4", "the one in-cap line stays in the ring")
+  for i = 1, view.ring_count do
+    local m = view.ring_map[i]
+    -- Dropped lines must be unmapped; mapped slots must agree with all_lines.
+    assert(not (i < 4 and m ~= nil), "stale index for a dropped line at " .. i)
+    assert(m == nil or view.all_lines[m] == view.ring[i], "ring/all_lines disagree at " .. i)
+  end
+  view:update_line(1, "updated")
+  eq(view.all_lines[1], "updated", "update_line still writes all_lines")
+  eq(view.ring[1], "line5", "update_line leaves the visible row alone")
+end)
+
+-- A slot still holding an in-cap line keeps its index, so a late highlight
+-- reaches the row the user sees.
+case("tool_view_update_line_reaches_the_matching_ring_row", function()
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 3, keep = "tail", max_expand_lines = 10 })
+  for i = 1, 5 do
+    view:append("line" .. i)
+  end
+  view:update_line(5, "updated")
+  eq(view.all_lines[5], "updated")
+  eq(view.ring[2], "updated", "the matching ring row is repainted")
+  eq(view.ring[3], "line3", "other rows are untouched")
+end)
+
 case("tool_view_update_line_past_shrink_is_noop", function()
   local buf = mock_buf()
   local view = ToolView.new(buf, { max_lines = 3, keep = "head", retain_lines = 10 })
