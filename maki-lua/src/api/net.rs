@@ -651,7 +651,11 @@ async fn read(lua: Lua, this: UserDataRef<Conn>) -> LuaResult<Pair<LuaString>> {
     let read = read_some(&conn.stream, &mut buf[..]).await;
     try_pair!(conn.ensure_open());
     match read {
-        Ok(0) => Ok((None, None)),
+        Ok(0) => {
+            buf.clear();
+            buf.shrink_to_fit();
+            Ok((None, None))
+        }
         Ok(n) => Ok((Some(lua.create_string(&buf[..n])?), None)),
         Err(e) => Ok(err_pair(format!("read failed: {e}"))),
     }

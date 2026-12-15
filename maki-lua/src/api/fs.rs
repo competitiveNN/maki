@@ -1324,7 +1324,7 @@ const DEFAULT_FILE_RESULTS: usize = 20;
 /// longest ago is let go rather than refused, because a plugin that followed
 /// the user through five directories would otherwise be stuck on the first
 /// four for the rest of the session.
-const MAX_PLUGIN_ROOTS: usize = 4;
+const MAX_PLUGIN_ROOTS: usize = 2;
 const SUPERSEDED_ERR: &str = "a newer maki.fs.fuzzy_files call took over";
 const OUTSIDE_CWD_ERR: &str =
     "maki.fs.fuzzy_files only indexes the current working directory and below";

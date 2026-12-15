@@ -120,7 +120,7 @@ const GATE_SLOTS_OPEN: &str = "the inflight gate never closes";
 /// cache: a click that misses it falls back to the restore item carried
 /// by the request, so eviction only costs latency, never correctness.
 /// The UI reuses this cap for how many finished bufs it keeps watching.
-pub const WARM_TOOL_CAP: usize = 32;
+pub const WARM_TOOL_CAP: usize = 16;
 const GC_STEP_INTERVAL: usize = 4;
 /// Only sets how fast the one-shot interrupt is re-armed after it fires, so
 /// the kill still lands within a poll of [`KILL_GRACE`]. The thread ticks even
