@@ -228,6 +228,81 @@ do
     capture_block and capture_block:find("finishing", 1, true) ~= nil and capture_block:find("open_log", 1, true) ~= nil)
 end
 
+-- r174-h: the guard above runs before bash_log.open, but the open yields
+-- (mkdir/write). finish/cancel can complete inside that window having seen
+-- no log, so the late registration must be dropped after the open returns:
+-- kept, it makes the file unsweepable for the rest of the session.
+do
+  local init4 = slurp("plugins/bash/init.lua")
+  local open_src = init4:match("(local function open_log%(.-%-%- Swaps)")
+  assert(open_src, "open_log not found")
+
+  local function run_open(race)
+    local active = {}
+    local fake_log = { path = "/bash/late.log", pushed = {} }
+    function fake_log:push(text) self.pushed[#self.pushed + 1] = text end
+    local env
+    env = {
+      finishing = false,
+      finished = false,
+      log = nil,
+      log_err = nil,
+      FINISHED_ERR = "call finished",
+      NO_SESSION_ERR = "no session",
+      log_gate = { acquire = function() return { release = function() end } end },
+      ctx = { session_id = function() return "s1" end },
+      log_path = function() return "/bash/late.log" end,
+      bash_log = {
+        open = function(path)
+          active[path] = (active[path] or 0) + 1
+          if race then
+            -- finish ran to completion during the open's yields: it saw no
+            -- log and released nothing.
+            env.finishing = true
+            env.finished = true
+          end
+          return fake_log
+        end,
+        release = function(log)
+          local n = active[log.path]
+          if type(n) == "number" and n > 1 then
+            active[log.path] = n - 1
+          else
+            active[log.path] = nil
+          end
+        end,
+      },
+      log_open_count = 0,
+      LOG_SWEEP_EVERY_OPENS = 16,
+      sweep_log_dir = function() return nil end,
+      warn_sweep_failed = function() end,
+      collected = { newest = function() return { "hello" } end },
+      opts = { background_log_bytes = 1024 },
+      LOG_MAX_BYTES_CEILING = 4096,
+      maki = { fs = { dirname = function(p) return p:match("^(.*)/[^/]*$") end } },
+      table = table,
+      math = math,
+      type = type,
+      pcall = pcall,
+      tostring = tostring,
+    }
+    local open_log = assert(load(open_src .. "\nreturn open_log", "open_log", "t", env))()
+    return open_log(), env, active, fake_log
+  end
+
+  local ok, env, active, fake_log = run_open(false)
+  check("open adopts the log while running", ok == true and env.log == fake_log and env.log_err == nil)
+  check("open seeds the log with collected lines", #fake_log.pushed == 1 and fake_log.pushed[1] == "hello\n")
+  check("open keeps the registration while running", active["/bash/late.log"] == 1)
+
+  local ok2, env2, active2, fake_log2 = run_open(true)
+  check("open after finish reports not-opened", ok2 == false)
+  check("open after finish does not adopt the log", env2.log == nil)
+  check("open after finish reports FINISHED_ERR", env2.log_err == "call finished")
+  check("open after finish releases the registration", active2["/bash/late.log"] == nil)
+  check("open after finish writes nothing", #fake_log2.pushed == 0)
+end
+
 -- Two opens of one path (colliding call ids) share the registration: the
 -- first release must not unprotect the second live log.
 do

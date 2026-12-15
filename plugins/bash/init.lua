@@ -783,19 +783,27 @@ maki.api.register_tool({
         if path then
           local opened, open_err = bash_log.open(path, math.min(opts.background_log_bytes, LOG_MAX_BYTES_CEILING))
           if opened then
-            log = opened
-            log_open_count = log_open_count + 1
-            if log_open_count % LOG_SWEEP_EVERY_OPENS == 0 then
-              local _, sweep_err = pcall(function()
-                return sweep_log_dir(maki.fs.dirname(path), path)
-              end)
-              if sweep_err then
-                warn_sweep_failed(tostring(sweep_err))
+            -- finish/cancel may have run during the open's yields and already
+            -- passed their release: drop the late registration so the sweep
+            -- can reclaim the file.
+            if finishing or finished then
+              bash_log.release(opened)
+              log_err = FINISHED_ERR
+            else
+              log = opened
+              log_open_count = log_open_count + 1
+              if log_open_count % LOG_SWEEP_EVERY_OPENS == 0 then
+                local _, sweep_err = pcall(function()
+                  return sweep_log_dir(maki.fs.dirname(path), path)
+                end)
+                if sweep_err then
+                  warn_sweep_failed(tostring(sweep_err))
+                end
               end
-            end
-            local lines = collected:newest()
-            if #lines > 0 then
-              log:push(table.concat(lines, "\n") .. "\n")
+              local lines = collected:newest()
+              if #lines > 0 then
+                log:push(table.concat(lines, "\n") .. "\n")
+              end
             end
           else
             log_err = "cannot open the output log: " .. open_err
