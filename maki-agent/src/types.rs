@@ -1079,12 +1079,18 @@ impl UiWaker {
 }
 
 /// Append-only buffer for streaming tool output to the UI. Writers append
-/// to a watch channel, readers get a cheap Arc clone through a [`BufWatch`].
+/// into interior mutability and bump a revision counter; readers rebuild the
+/// snapshot Arc through a [`BufWatch`].
 pub struct SharedBuf {
-    committed: watch::Sender<BufferSnapshot>,
+    state: Mutex<BufState>,
+    /// Pure revision counter. Carrying the snapshot here made `Arc::make_mut`
+    /// on every append deep-copy the whole history once any reader held a
+    /// clone: O(n^2). Readers rebuild on demand instead (reads happen per UI
+    /// tick, appends can be thousands per second).
+    committed: watch::Sender<()>,
     /// Never marks anything seen, so a watch cloned from it sees the buf's
     /// content once a write happened, and nothing on an untouched buf.
-    unseen: watch::Receiver<BufferSnapshot>,
+    unseen: watch::Receiver<()>,
     /// Only a buffer shown in a plugin window gets one, since the UI reads
     /// those on a tick. A tool body is repainted by the agent events that
     /// carry it.
@@ -1097,10 +1103,23 @@ pub struct SharedBuf {
     notifying: AtomicBool,
 }
 
+struct BufState {
+    lines: Vec<SnapshotLine>,
+    head: usize,
+    /// Last built snapshot, cleared on every write. Holds at most one stale
+    /// Arc (freed with its last reader), so memory stays bounded.
+    snapshot: Option<Arc<Vec<SnapshotLine>>>,
+}
+
 impl SharedBuf {
     pub fn new() -> Self {
-        let (committed, unseen) = watch::channel(BufferSnapshot::default());
+        let (committed, unseen) = watch::channel(());
         Self {
+            state: Mutex::new(BufState {
+                lines: Vec::new(),
+                head: 0,
+                snapshot: None,
+            }),
             committed,
             unseen,
             waker: OnceLock::new(),
@@ -1108,6 +1127,10 @@ impl SharedBuf {
             click: Mutex::new(None),
             notifying: AtomicBool::new(false),
         }
+    }
+
+    fn state(&self) -> MutexGuard<'_, BufState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn set_click(&self, f: Arc<dyn Any + Send + Sync>) {
@@ -1161,8 +1184,13 @@ impl SharedBuf {
     }
 
     pub fn append(&self, line: SnapshotLine) {
-        self.committed
-            .send_modify(|snapshot| Arc::make_mut(&mut snapshot.lines).push(line));
+        let mut st = self.state();
+        st.lines.push(line);
+        // Invalidate under the same lock `take` builds from, so a held
+        // snapshot never aliases the live lines.
+        st.snapshot = None;
+        drop(st);
+        self.committed.send_replace(());
         self.notify_change();
     }
 
@@ -1172,15 +1200,17 @@ impl SharedBuf {
 
     /// See [`BufferSnapshot::head`].
     pub fn set_lines_with_head(&self, lines: Vec<SnapshotLine>, head: usize) {
-        self.committed.send_replace(BufferSnapshot {
-            lines: Arc::new(lines),
-            head,
-        });
+        let mut st = self.state();
+        st.lines = lines;
+        st.head = head;
+        st.snapshot = None;
+        drop(st);
+        self.committed.send_replace(());
         self.notify_change();
     }
 
     pub fn len(&self) -> usize {
-        self.committed.borrow().lines.len()
+        self.state().lines.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1192,7 +1222,14 @@ impl SharedBuf {
     }
 
     pub fn take(&self) -> BufferSnapshot {
-        self.committed.borrow().clone()
+        let mut st = self.state();
+        if st.snapshot.is_none() {
+            st.snapshot = Some(Arc::new(st.lines.clone()));
+        }
+        BufferSnapshot {
+            lines: st.snapshot.clone().unwrap(),
+            head: st.head,
+        }
     }
 }
 
@@ -1201,7 +1238,7 @@ impl SharedBuf {
 /// own mark, and one reading never hides a change from the other.
 pub struct BufWatch {
     buf: Arc<SharedBuf>,
-    rx: watch::Receiver<BufferSnapshot>,
+    rx: watch::Receiver<()>,
 }
 
 impl BufWatch {
@@ -1216,10 +1253,12 @@ impl BufWatch {
 
     /// The buf's lines, if they changed since this watch last looked.
     pub fn changed(&mut self) -> Option<BufferSnapshot> {
-        self.rx
-            .has_changed()
-            .unwrap_or(false)
-            .then(|| self.rx.borrow_and_update().clone())
+        self.rx.has_changed().unwrap_or(false).then(|| {
+            // Mark seen before reading, so a write landing between the two
+            // can only be duplicated, never lost.
+            self.rx.borrow_and_update();
+            self.buf.take()
+        })
     }
 }
 
@@ -1755,6 +1794,7 @@ impl SessionEvents {
 mod tests {
     use super::*;
     use std::pin::pin;
+    use std::time::Instant;
 
     use futures::FutureExt;
     use maki_providers::ImageMediaType;
@@ -2313,6 +2353,67 @@ mod tests {
         buf.append(line("c"));
         assert_eq!(snap.len(), 2, "held Arc must not see new appends");
         assert_eq!(buf.read().len(), 3);
+    }
+
+    /// Once any reader held a snapshot, `append` deep-copied the whole
+    /// history via `Arc::make_mut` on the watch channel: O(n^2) line clones
+    /// per stream plus a growing transient allocation. Fatal for buffers
+    /// that stream thousands of lines; now each append is O(1).
+    #[test]
+    fn append_is_not_quadratic() {
+        let buf = SharedBuf::new();
+        buf.append(line("primer"));
+        let held = buf.read(); // a reader holding a clone, like any UI read
+        assert_eq!(held.len(), 1);
+
+        let start = Instant::now();
+        const N: usize = 20_000;
+        for i in 0..N {
+            buf.append(line(&format!("line {i}")));
+        }
+        let elapsed = start.elapsed();
+        // The old code took minutes at this size; a linear append is ms.
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "append went quadratic again: {N} appends took {elapsed:?}"
+        );
+        assert_eq!(buf.len(), N + 1);
+        assert_eq!(buf.read().last().unwrap().spans[0].text, format!("line {}", N - 1));
+    }
+
+    #[test]
+    fn watch_changed_sees_each_change_once_and_matches_take() {
+        let buf = Arc::new(SharedBuf::new());
+        let mut watch = BufWatch::new(Arc::clone(&buf));
+        for round in 0..3 {
+            buf.append(line(&format!("a{round}")));
+            buf.append(line(&format!("b{round}")));
+            let got = watch.changed().expect("a change is visible exactly once");
+            assert_eq!(got, buf.take(), "changed() must match take()");
+            assert_eq!(got.lines.len(), 2 * (round + 1));
+            assert!(watch.changed().is_none(), "no duplicate report");
+        }
+        buf.set_lines(vec![line("reset")]);
+        assert_eq!(watch.changed().unwrap().lines.len(), 1);
+        assert!(watch.changed().is_none());
+    }
+
+    #[test]
+    fn set_lines_with_head_keeps_head_semantics() {
+        let buf = SharedBuf::new();
+        buf.set_lines_with_head(vec![line("cmd"), line("out1"), line("out2")], 1);
+        let snap = buf.take();
+        assert_eq!(snap.head, 1);
+        assert_eq!(snap.lines.len(), 3);
+        let head_only = snap.head_only().expect("head survives");
+        assert_eq!(head_only.lines.len(), 1);
+        assert_eq!(head_only.first_line_text(), "cmd");
+        // Appends land after the head, which itself stays put.
+        buf.append(line("out3"));
+        let snap = buf.take();
+        assert_eq!(snap.head, 1);
+        assert_eq!(snap.lines.len(), 4);
+        assert_eq!(snap.head_only().unwrap().first_line_text(), "cmd");
     }
 
     #[test_case(&[],         ""     ; "emptied_buf_reports_the_write")]
