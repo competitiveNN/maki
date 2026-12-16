@@ -414,7 +414,9 @@ impl LangCache {
             return &[];
         }
         let key = cache_key(lang, text);
-        // Keep cache size bounded.
+        // Keep cache size bounded. A full clear beats FIFO here: `line()` is
+        // only asked for the lines being drawn, so the working set refills in
+        // a few entries per frame and the re-highlight cost is one pass.
         if self.lines.len() >= MAX_CACHED_PAINTS {
             self.lines.clear();
         }
