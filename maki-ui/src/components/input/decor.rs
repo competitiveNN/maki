@@ -5,7 +5,6 @@
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem;
 use std::ops::Range;
@@ -27,6 +26,10 @@ use crate::theme;
 /// Longer text is colored on the worker, since coloring it here would hold
 /// up the frame.
 const MAX_SYNC_LANG: usize = 2048;
+/// Maximum number of distinct paint entries kept in the highlight cache.
+/// Older entries are evicted when this cap is exceeded, preventing unbounded
+/// growth during long sessions with continuous input.
+const MAX_CACHED_PAINTS: usize = 200_000;
 /// Keeps end of line virtual text off the line, like Neovim does, and gives a
 /// caret at the end of the line a cell of its own before it.
 const EOL_GAP: &str = " ";
@@ -411,14 +414,13 @@ impl LangCache {
             return &[];
         }
         let key = cache_key(lang, text);
-        match self.lines.entry(key) {
-            Entry::Occupied(hit) => hit.into_mut(),
-            Entry::Vacant(miss) => miss.insert(
-                self.lines_before
-                    .remove(&key)
-                    .unwrap_or_else(|| highlight_text(lang, text)),
-            ),
+        // Keep cache size bounded.
+        if self.lines.len() >= MAX_CACHED_PAINTS {
+            self.lines.clear();
         }
+        self.lines.entry(key).or_insert_with(|| {
+            self.lines_before.remove(&key).unwrap_or_else(|| highlight_text(lang, text))
+        })
     }
 
     fn color_later(&mut self, lang: &str, bytes: &Range<usize>, value: &str) {
@@ -677,5 +679,17 @@ mod tests {
             &mut LangCache::default(),
         );
         assert_eq!(decor.style_at(LINK_TEXT_BYTE), mark_style(&fg(LINK_RGB)));
+    }
+    #[test]
+    fn cache_never_exceeds_cap() {
+        let mut cache = LangCache::default();
+        for i in 0..(super::MAX_CACHED_PAINTS + 10) {
+            let text = format!("text_{}", i);
+            cache.line("lang", &text);
+            assert!(
+                cache.lines.len() <= super::MAX_CACHED_PAINTS,
+                "cache exceeded cap at insert {i}"
+            );
+        }
     }
 }
