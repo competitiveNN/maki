@@ -1255,7 +1255,10 @@ impl BufWatch {
     pub fn changed(&mut self) -> Option<BufferSnapshot> {
         self.rx.has_changed().unwrap_or(false).then(|| {
             // Mark seen before reading, so a write landing between the two
-            // can only be duplicated, never lost.
+            // can only be duplicated, never lost. This holds with concurrent
+            // writers too: an append publishes its lines before it bumps the
+            // version, so a row is either in the snapshot taken here or
+            // still pending a bump that the next call reports.
             self.rx.borrow_and_update();
             self.buf.take()
         })
@@ -2396,6 +2399,47 @@ mod tests {
         buf.set_lines(vec![line("reset")]);
         assert_eq!(watch.changed().unwrap().lines.len(), 1);
         assert!(watch.changed().is_none());
+    }
+
+    /// Concurrent writers must not lose a row: the watch may report a
+    /// version twice (the read can pick up a writer's lines before that
+    /// writer bumps the version), but every line has to arrive.
+    #[test]
+    fn concurrent_writers_lose_no_lines() {
+        let buf = Arc::new(SharedBuf::new());
+        let mut watch = BufWatch::new(Arc::clone(&buf));
+        const WRITERS: usize = 4;
+        const PER_WRITER: usize = 250;
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|w| {
+                let buf = Arc::clone(&buf);
+                std::thread::spawn(move || {
+                    for i in 0..PER_WRITER {
+                        buf.append(line(&format!("w{w}-{i}")));
+                    }
+                })
+            })
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while seen.len() < WRITERS * PER_WRITER && Instant::now() < deadline {
+            match watch.changed() {
+                Some(snap) => {
+                    for row in snap.lines.iter() {
+                        seen.insert(row.spans[0].text.clone());
+                    }
+                }
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_eq!(
+            seen.len(),
+            WRITERS * PER_WRITER,
+            "concurrent writers lost lines"
+        );
     }
 
     #[test]
