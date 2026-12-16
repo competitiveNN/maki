@@ -1420,7 +1420,7 @@ fn apply_collapse(
     let mut collapsed = false;
     for (&(m, b), _) in positions.iter().zip(collapse).filter(|(_, c)| **c) {
         if let ContentBlock::ToolResult { content, .. } = &mut messages[m].content[b] {
-            collapsed |= content != TOOL_RESULT_PLACEHOLDER;
+            collapsed |= content.as_ref() != TOOL_RESULT_PLACEHOLDER;
             *content = TOOL_RESULT_PLACEHOLDER.into();
         }
     }
@@ -3816,7 +3816,7 @@ mod tests {
 
         for (block, expected) in messages[0].content.iter().zip(expected) {
             assert!(
-                matches!(block, ContentBlock::ToolResult { content, .. } if content == expected)
+                matches!(block, ContentBlock::ToolResult { content, .. } if content.as_ref() == *expected)
             );
         }
         assert!(
@@ -3872,7 +3872,7 @@ mod tests {
             .content
             .iter()
             .map(|b| match b {
-                ContentBlock::ToolResult { content, .. } => content.as_str(),
+                ContentBlock::ToolResult { content, .. } => content.as_ref(),
                 _ => "",
             })
             .collect();
@@ -3940,7 +3940,7 @@ mod tests {
         assert!(requests[1]
             .iter()
             .flat_map(|message| &message.content)
-            .any(|block| matches!(block, ContentBlock::ToolResult { content, .. } if content == TOOL_RESULT_PLACEHOLDER)));
+            .any(|block| matches!(block, ContentBlock::ToolResult { content, .. } if content.as_ref() == TOOL_RESULT_PLACEHOLDER)));
         assert!(
             !requests[2]
                 .iter()

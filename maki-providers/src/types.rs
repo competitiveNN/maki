@@ -490,7 +490,12 @@ pub enum ContentBlock {
     },
     ToolResult {
         tool_use_id: String,
-        content: String,
+        /// A tool's output is the largest repeated string a session holds: a
+        /// history view, the UI and compaction each clone it. Sharing one
+        /// allocation costs nothing, and a load dedupes the copies a session
+        /// file carries exactly like image data does.
+        #[serde(deserialize_with = "deserialize_tool_content")]
+        content: Arc<str>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_error: bool,
         /// Wire names of deferred tools this result loaded. A provider with
@@ -633,7 +638,7 @@ impl ContentBlock {
 
     pub fn tool_result(
         tool_use_id: impl Into<String>,
-        content: impl Into<String>,
+        content: impl Into<Arc<str>>,
         is_error: bool,
     ) -> Self {
         Self::ToolResult {
@@ -766,6 +771,15 @@ fn settles_or_none<'de, D: Deserializer<'de>>(
     Ok(TaskSettled::deserialize(raw)
         .inspect_err(|error| debug!(%error, "dropping a task mark this build cannot read"))
         .ok())
+}
+
+/// A tool result's payload, interned so a session load collapses the copies
+/// several records carry. Serializing stays a plain JSON string.
+fn deserialize_tool_content<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Arc<str>, D::Error> {
+    let content = Cow::deserialize(deserializer)?;
+    Ok(intern::shared_str(&content))
 }
 
 /// [`MessageKind`] reads every kind but the flat `context_update` tag, whose
@@ -2441,6 +2455,38 @@ mod tests {
             matches!(&old, ContentBlock::ToolResult { loaded_tools, .. } if loaded_tools.is_empty())
         );
         assert_eq!(serde_json::to_value(&old).unwrap(), stored);
+    }
+
+    /// A result is cloned by every history view, the UI and compaction, so the
+    /// payload must stay one allocation rather than a deep copy per clone, and
+    /// the wire form must stay a plain string.
+    #[test]
+    fn tool_result_content_is_shared_by_clone_and_round_trips() {
+        const PAYLOAD: &str = "wrote 42 lines to main.rs";
+        let block = ContentBlock::tool_result("t1", PAYLOAD, false);
+        let ContentBlock::ToolResult { content, .. } = &block else {
+            unreachable!()
+        };
+
+        let clone = block.clone();
+        let ContentBlock::ToolResult {
+            content: cloned, ..
+        } = &clone
+        else {
+            unreachable!()
+        };
+        assert!(Arc::ptr_eq(content, cloned));
+
+        let json = serde_json::to_value(&block).unwrap();
+        assert_eq!(json["content"], PAYLOAD);
+        let back: ContentBlock = serde_json::from_value(json).unwrap();
+        let ContentBlock::ToolResult {
+            content: reloaded, ..
+        } = &back
+        else {
+            unreachable!()
+        };
+        assert_eq!(reloaded.as_ref(), PAYLOAD);
     }
 
     #[test_case(ImageMediaType::Png,  "image/png"  ; "png")]

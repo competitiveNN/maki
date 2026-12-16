@@ -2004,7 +2004,7 @@ mod tests {
     ] ; "tool_calls")]
     #[test_case(vec![ContentBlock::ToolResult {
         tool_use_id: "t".into(),
-        content: String::new(),
+        content: String::new().into(),
         is_error: false,
         loaded_tools: vec![WIRE_TOOL_NAME.into(), "read".into(), "gone__tool".into()],
     }] ; "search_result")]

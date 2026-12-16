@@ -525,7 +525,7 @@ fn block_table(lua: &Lua, block: &ContentBlock) -> LuaResult<Value> {
             let table = lua.create_table_with_capacity(0, len)?;
             table.set(TYPE_KEY, "tool_result")?;
             table.set("tool_use_id", tool_use_id.as_str())?;
-            table.set("content", content.as_str())?;
+            table.set("content", content.as_ref())?;
             if *is_error {
                 table.set("is_error", true)?;
             }

@@ -1573,7 +1573,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
         assert_eq!(content[0].get("input_error"), None);
     }
 
-    fn set_result<F: FnOnce(&mut String, &mut bool)>(messages: &mut [Message], f: F) {
+    fn set_result<F: FnOnce(&mut Arc<str>, &mut bool)>(messages: &mut [Message], f: F) {
         let ContentBlock::ToolResult {
             content, is_error, ..
         } = &mut messages[0].content[0]

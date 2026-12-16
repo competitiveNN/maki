@@ -3803,7 +3803,7 @@ mod tests {
                     content,
                     is_error,
                     ..
-                } => (tool_use_id.as_str(), *is_error, content.as_str()),
+                } => (tool_use_id.as_str(), *is_error, content.as_ref()),
                 other => panic!("not a tool result: {other:?}"),
             })
             .collect();

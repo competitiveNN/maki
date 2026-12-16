@@ -168,7 +168,7 @@ impl SeenRequest {
                     content,
                     is_error,
                     ..
-                } if tool_use_id == id => Some((content.as_str(), *is_error)),
+                } if tool_use_id == id => Some((content.as_ref(), *is_error)),
                 _ => None,
             })
     }

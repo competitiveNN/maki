@@ -93,7 +93,7 @@ pub fn has_duplicate_tool_outputs(session: &StoredSession) -> bool {
             ToolOutput::Batch { text } => text,
             _ => return false,
         };
-        text == content
+        text.as_str() == content.as_ref()
     })
 }
 
@@ -145,7 +145,7 @@ pub fn prune_duplicate_tool_outputs(session: &mut StoredSession) {
                 ToolOutput::Batch { text } => text,
                 _ => continue,
             };
-            if text == content && !subagent_ids.contains(tool_use_id.as_str()) {
+            if text.as_str() == content.as_ref() && !subagent_ids.contains(tool_use_id.as_str()) {
                 duplicated.insert(tool_use_id.clone());
             }
         }
@@ -922,7 +922,7 @@ mod tests {
         assert!(loaded.tool_outputs().contains_key("toolu_read"));
         assert!(loaded.tool_outputs().contains_key("toolu_state"));
         assert!(loaded.messages().iter().flat_map(|m| &m.content).any(|b| {
-            matches!(b, ContentBlock::ToolResult { content, .. } if content == "plain output")
+            matches!(b, ContentBlock::ToolResult { content, .. } if content.as_ref() == "plain output")
         }));
     }
 

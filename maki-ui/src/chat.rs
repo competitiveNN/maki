@@ -1026,7 +1026,7 @@ fn build_tool_results_map(messages: &[Message]) -> HashMap<&str, (bool, &str)> {
                 ..
             } = block
             {
-                map.insert(tool_use_id.as_str(), (*is_error, content.as_str()));
+                map.insert(tool_use_id.as_str(), (*is_error, content.as_ref()));
             }
         }
     }

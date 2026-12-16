@@ -956,7 +956,7 @@ mod tests {
         assert_eq!(extract_error_ids(&snap.messages[2]), ["t1"]);
         assert!(snap.messages[2].content.iter().any(|b| matches!(
             b,
-            ContentBlock::ToolResult { content, .. } if content == marker
+            ContentBlock::ToolResult { content, .. } if content.as_ref() == marker
         )));
         assert!(matches!(
             &snap.messages[3].content[0],

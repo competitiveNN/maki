@@ -45,7 +45,7 @@ pub(crate) fn tool_load_turn() -> Vec<Message> {
             role: Role::User,
             content: vec![ContentBlock::ToolResult {
                 tool_use_id: TOOL_USE_ID.into(),
-                content: String::new(),
+                content: String::new().into(),
                 is_error: false,
                 loaded_tools: vec![LOADED_TOOL.into()],
             }],

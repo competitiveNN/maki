@@ -12228,7 +12228,7 @@ fn mid_batch_checkpoint_does_not_shadow_the_real_tool_results() {
     else {
         panic!("expected one real tool result: {:?}", loaded.messages()[2]);
     };
-    assert_eq!((content.as_str(), *is_error), (MID_BATCH_RESULT, false));
+    assert_eq!((content.as_ref(), *is_error), (MID_BATCH_RESULT, false));
 }
 
 /// The plugin behind a restored call sees only the item, so a session picked

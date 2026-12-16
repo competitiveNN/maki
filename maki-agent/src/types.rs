@@ -724,7 +724,7 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
         }
         content.push(ContentBlock::ToolResult {
             tool_use_id: r.id,
-            content: r.output.as_text(),
+            content: r.output.as_text().into(),
             is_error: r.is_error,
             loaded_tools: r.output.loaded_tools().to_vec(),
         });
@@ -2183,7 +2183,7 @@ mod tests {
         assert_eq!(pixels, ["aGVsbG8=", "b25l", "dHdv", "aW1n"]);
         assert_eq!(msg.content.len(), 7);
         assert!(
-            matches!(&msg.content[0], ContentBlock::ToolResult { tool_use_id, content, .. } if tool_use_id == "t1" && content == "[image: pic.png 1KB]")
+            matches!(&msg.content[0], ContentBlock::ToolResult { tool_use_id, content, .. } if tool_use_id == "t1" && content.as_ref() == "[image: pic.png 1KB]")
         );
         assert!(
             matches!(&msg.content[1], ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "t2")

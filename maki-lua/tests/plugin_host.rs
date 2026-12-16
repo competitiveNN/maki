@@ -9203,7 +9203,7 @@ fn tool_result_text(request: &[Message]) -> &str {
         .iter()
         .flat_map(|m| &m.content)
         .find_map(|b| match b {
-            ContentBlock::ToolResult { content, .. } => Some(content.as_str()),
+            ContentBlock::ToolResult { content, .. } => Some(content.as_ref()),
             _ => None,
         })
         .expect("the second request must carry the write's result")
