@@ -9,7 +9,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,6 +42,7 @@ const OLDEST_LOG_FORMAT_VERSION: u32 = 2;
 const NEWER_LOG_FORMAT: &str = "written by a newer maki, log format";
 pub const SESSIONS_DIR: &str = "sessions";
 const CWD_INDEX_FILE: &str = "cwd_latest.json";
+const MAX_CWD_INDEX_ENTRIES: usize = 256;
 const SCAN_CACHE_FILE: &str = "scan_cache.json";
 /// Printed on stderr when a transcript never reached disk. Nobody reads a
 /// `warn!` in a scripted run or a status bar that is about to close, and the
@@ -1653,7 +1654,7 @@ impl SessionLog {
     }
 }
 
-fn append_frame<M, U, T>(buf: &mut Vec<u8>, frame: &Arc<StoredFrame>) -> Result<(), SessionError>
+fn append_frame<M, U, T>(buf: &mut impl Write, frame: &Arc<StoredFrame>) -> Result<(), SessionError>
 where
     M: Serialize,
     U: Serialize,
@@ -1700,9 +1701,10 @@ where
     U: Serialize,
     T: Serialize,
 {
-    let mut buf = Vec::new();
+    // Stream through a fixed buffer instead of one session-sized Vec.
+    let mut out = BufWriter::new(&*file);
     append_record(
-        &mut buf,
+        &mut out,
         &LogRecord::<&M, &U, &T>::Header {
             v: LOG_FORMAT_VERSION,
             id: session.id,
@@ -1712,11 +1714,11 @@ where
         },
     )?;
     for msg in session.messages.iter() {
-        append_record(&mut buf, &LogRecord::<&M, &U, &T>::Msg { d: msg })?;
+        append_record(&mut out, &LogRecord::<&M, &U, &T>::Msg { d: msg })?;
     }
     for (id, output) in &session.tool_outputs {
         append_record(
-            &mut buf,
+            &mut out,
             &LogRecord::<&M, &U, &T>::Out {
                 id: id.clone(),
                 d: output,
@@ -1726,7 +1728,7 @@ where
     for (sub_id, msgs) in &session.subagent_messages {
         for msg in msgs.iter() {
             append_record(
-                &mut buf,
+                &mut out,
                 &LogRecord::<&M, &U, &T>::SubMsg {
                     sub: sub_id.clone(),
                     d: msg,
@@ -1735,16 +1737,17 @@ where
         }
     }
     if let Some(frame) = &session.frame {
-        append_frame::<M, U, T>(&mut buf, frame)?;
+        append_frame::<M, U, T>(&mut out, frame)?;
     }
-    buf.extend_from_slice(&meta_record(session)?);
-    file.write_all(&buf).map_err(StorageError::from)?;
+    out.write_all(&meta_record(session)?)
+        .map_err(StorageError::from)?;
+    out.flush().map_err(StorageError::from)?;
     Ok(())
 }
 
-fn append_record<R: Serialize>(buf: &mut Vec<u8>, record: &R) -> Result<(), SessionError> {
+fn append_record<W: Write>(buf: &mut W, record: &impl Serialize) -> Result<(), SessionError> {
     serde_json::to_writer(&mut *buf, record).map_err(StorageError::from)?;
-    buf.push(b'\n');
+    buf.write_all(b"\n").map_err(StorageError::from)?;
     Ok(())
 }
 
@@ -1923,6 +1926,10 @@ where
                 meta = *m_meta;
             }
         }
+        // A huge record must not pin a huge buffer for the rest of the scan.
+        if line.capacity() > 256 * 1024 {
+            line.shrink_to(64 * 1024);
+        }
     }
 
     // Not `NotFound`: the file is there and this is the user's only copy of
@@ -2066,7 +2073,27 @@ fn update_cwd_index(dir: &Path, cwd: &str, session_id: MakiId) -> Result<(), Sto
         return Ok(());
     }
     index.insert(cwd.to_string(), id_str);
+    trim_cwd_index(&mut index);
     atomic_write(&dir.join(CWD_INDEX_FILE), &serde_json::to_vec(&index)?)
+}
+
+/// Keep the index bounded by dropping the oldest directories first; age comes
+/// from the session id, a UUIDv7 that carries its creation time.
+fn trim_cwd_index(index: &mut HashMap<String, String>) {
+    if index.len() <= MAX_CWD_INDEX_ENTRIES {
+        return;
+    }
+    let mut entries: Vec<(Option<u64>, String, String)> = index
+        .iter()
+        .map(|(cwd, id)| (session_time(id).map(|(secs, _)| secs), cwd.clone(), id.clone()))
+        .collect();
+    // Newest first; ids without a time (legacy v4) sort last.
+    entries.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    entries.truncate(MAX_CWD_INDEX_ENTRIES);
+    index.clear();
+    for (_, cwd, id) in entries {
+        index.insert(cwd, id);
+    }
 }
 
 fn jsonl_path(dir: &Path, id: MakiId) -> PathBuf {
@@ -5776,6 +5803,35 @@ mod tests {
             super::recorded_cwds(tmp.path(), LIMIT),
             vec![NEWEST.to_owned(), NEWER.to_owned(), OLD.to_owned()]
         );
+    }
+
+    /// Memory stays bounded: past the cap the update path drops the oldest
+    /// directories and keeps the newest.
+    #[test]
+    fn updating_the_cwd_index_drops_its_oldest_directories() {
+        const LIMIT: usize = super::MAX_CWD_INDEX_ENTRIES;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let oldest = "/project/oldest";
+        let mut sessions: Vec<(String, MakiId)> = vec![(
+            oldest.to_owned(),
+            "017f0000-0000-7000-8000-000000000000".parse().unwrap(),
+        )];
+        for i in 0..LIMIT {
+            let id = MakiId::generate();
+            sessions.push((format!("/project/dir-{i:04}"), id));
+        }
+        // Insert oldest first so every newer directory outranks it.
+        for (cwd, id) in &sessions {
+            update_cwd_index(dir, cwd, *id).unwrap();
+        }
+
+        let index = load_cwd_index(dir);
+        assert_eq!(index.len(), LIMIT);
+        assert!(!index.contains_key(oldest));
+        for (cwd, id) in sessions.iter().skip(1) {
+            assert_eq!(index.get(cwd), Some(&id.to_string()));
+        }
     }
 
     #[test]
