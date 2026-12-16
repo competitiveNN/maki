@@ -1,12 +1,11 @@
 use std::io::{Cursor, IsTerminal, stdout};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use color_eyre::eyre::{Result, ensure};
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
-use maki_highlight::pool::{Job, job_thread};
+use maki_highlight::pool::{JobQueue, job_thread};
 use maki_providers::ImageSource;
 use ratatui::layout::Size;
 use ratatui_image::{FontSize, picker::Picker, sliced::SlicedProtocol};
@@ -25,7 +24,7 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Decoding gets a thread of its own rather than the highlight one: that one
 /// is single threaded to bound syntect's regex cache, and a multi-megabyte
 /// decode queued ahead of the transcript's highlight jobs stalls the whole UI.
-static DECODE_JOBS: LazyLock<Sender<Job>> = LazyLock::new(|| job_thread(DECODE_THREAD));
+static DECODE_JOBS: LazyLock<JobQueue> = LazyLock::new(|| job_thread(DECODE_THREAD));
 
 pub(crate) fn invalidate() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -167,7 +166,11 @@ impl InlineImage {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return Dirty::NO,
             Err(TryRecvError::Closed) => {
-                self.state = ImageState::Failed;
+                // The decode job was dropped from the bounded queue before it
+                // ran, so there is no result to report: go back to idle and
+                // let the next frame re-encode instead of failing permanently.
+                let height = self.height();
+                self.state = ImageState::Idle { height };
                 return Dirty::YES;
             }
         };
@@ -311,6 +314,46 @@ mod tests {
         assert!(
             matches!(image.state, ImageState::Pending { .. }),
             "{EXPECTED_PENDING}"
+        );
+        Ok(())
+    }
+    #[test]
+    fn a_dropped_decode_returns_to_idle_and_retries() -> Result<()> {
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(IMAGE_WIDTH.into(), IMAGE_HEIGHT.into())
+            .write_to(&mut png, ImageFormat::Png)?;
+        let source = ImageSource::new(
+            ImageMediaType::Png,
+            STANDARD.encode(png.get_ref()).into(),
+        );
+        #[allow(deprecated)]
+        let picker = Picker::from_fontsize(FontSize::new(1, 1));
+        let mut image = InlineImage::new(source, Some(IMAGE_PLACEHOLDER));
+
+        // Simulate the decode job being evicted before it ran: arm a pending
+        // state whose oneshot sender is dropped without ever sending.
+        let (tx, result) = oneshot::channel();
+        drop(tx);
+        image.state = ImageState::Pending {
+            width: IMAGE_WIDTH,
+            height: IMAGE_HEIGHT,
+            result,
+        };
+
+        // Polling must not report a permanent failure; it goes back to idle so
+        // the next frame re-encodes.
+        assert_eq!(image.poll(), Dirty::YES);
+        assert!(
+            matches!(image.state, ImageState::Idle { .. }),
+            "a dropped decode must return to idle, not fail",
+        );
+        assert_eq!(image.height(), IMAGE_HEIGHT);
+
+        // The next prepare re-arms a pending decode instead of failing.
+        image.prepare(&picker, IMAGE_WIDTH);
+        assert!(
+            matches!(image.state, ImageState::Pending { .. }),
+            "a dropped decode must retry on the next frame"
         );
         Ok(())
     }

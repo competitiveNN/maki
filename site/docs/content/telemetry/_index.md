@@ -140,7 +140,7 @@ the environment alike. Claude Code merges them the same way, while the spec
 replaces the generic list outright. Durations are in milliseconds.
 Intervals must be above zero, because at zero the SDK's export threads would
 spin for the whole session. The SDK allocates the event queue up front, so
-`logs_max_queue_size` and `OTEL_BLRP_MAX_QUEUE_SIZE` accept at most 65536.
+`logs_max_queue_size` and `OTEL_BLRP_MAX_QUEUE_SIZE` accept at most 8192.
 
 Header values are percent-decoded, so write a literal `%` as `%25`. To
 replace the SDK's `User-Agent` header, spell the key exactly `User-Agent`.

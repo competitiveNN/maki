@@ -49,7 +49,7 @@ pub(crate) const ENV_LOGS_EXPORT_INTERVAL: &str = "OTEL_LOGS_EXPORT_INTERVAL";
 /// The SDK allocates the event queue up front, whether its size comes from
 /// `init.lua` or `OTEL_BLRP_MAX_QUEUE_SIZE`, so a huge size would cost
 /// gigabytes or panic at startup.
-const MAX_LOGS_QUEUE_SIZE: usize = 65_536;
+const MAX_LOGS_QUEUE_SIZE: usize = 8_192;
 /// Claude Code's default, unlike the SDK's cumulative, which would keep every
 /// session's series in a long-running ACP process until the SDK's limit of 2000
 /// per metric.
@@ -83,7 +83,7 @@ const HEADER_KEY_VALUE: char = '=';
 const EXPECTED_PROTOCOL: &str = "grpc, http/protobuf or http/json";
 const EXPECTED_COMPRESSION: &str = "gzip or none";
 const EXPECTED_TEMPORALITY: &str = "cumulative, delta or lowmemory";
-const EXPECTED_QUEUE_SIZE: &str = "at most 65536";
+const EXPECTED_QUEUE_SIZE: &str = "at most 8192";
 const EXPECTED_INTERVAL: &str = "above 0";
 
 type Providers = (Option<SdkMeterProvider>, Option<SdkLoggerProvider>);

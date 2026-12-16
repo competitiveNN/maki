@@ -13,17 +13,16 @@ use std::cell::RefCell;
 #[cfg(test)]
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use maki_agent::UiWaker;
-use maki_highlight::pool::{Job, job_thread};
+use maki_highlight::pool::{Job, JobQueue, job_thread};
 
 const PARSE_THREAD: &str = "input-parse";
 
 static WAKER: LazyLock<UiWaker> = LazyLock::new(UiWaker::default);
 
-static PARSES: LazyLock<Sender<Job>> = LazyLock::new(|| job_thread(PARSE_THREAD));
+static PARSES: LazyLock<JobQueue> = LazyLock::new(|| job_thread(PARSE_THREAD));
 
 #[cfg(test)]
 thread_local! {
@@ -75,7 +74,9 @@ pub fn spawn_parse(slot: &Arc<ParseSlot>, job: impl FnOnce() + Send + 'static) {
         }
     };
     send(run, |job| {
-        let _ = PARSES.send(job);
+        // Pinned: the runner holds the parse slot, so evicting it would strand
+        // the slot forever. A newer parse replaces the job inside the slot.
+        let _ = PARSES.send_pinned(job);
     });
 }
 
