@@ -2087,7 +2087,8 @@ fn trim_cwd_index(index: &mut HashMap<String, String>) {
         .iter()
         .map(|(cwd, id)| (session_time(id).map(|(secs, _)| secs), cwd.clone(), id.clone()))
         .collect();
-    // Newest first; ids without a time (legacy v4) sort last.
+    // Newest first; None sorts below Some, so ids without a time (legacy v4)
+    // sink to the tail and are evicted first by the truncate below.
     entries.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     entries.truncate(MAX_CWD_INDEX_ENTRIES);
     index.clear();
