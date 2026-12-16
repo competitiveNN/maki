@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use maki_config::ThinkingDisplay;
+use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
@@ -388,18 +389,78 @@ pub(super) fn build_wire_messages<'a>(
     wire
 }
 
-/// A deferred definition is not in the cached prefix and may not carry a
-/// breakpoint, so it goes on the last one that is.
-pub(super) fn build_wire_tools(tools: &Value) -> Value {
-    let Some(arr) = tools.as_array() else {
-        return tools.clone();
-    };
-    let mut out: Vec<Value> = arr.to_vec();
-    if let Some(last) = out.iter_mut().rev().find(|t| !is_deferred_tool(t)) {
-        last["cache_control"] = json!({"type": "ephemeral"});
-    }
-    Value::Array(out)
+/// The tools array as it goes on the wire: the deferred definitions stay
+/// out of the cached prefix, so the breakpoint rides the last definition
+/// that can carry it. Serialized by reference, so the catalog is not cloned
+/// into a fresh `Value` before it is written out.
+pub(super) struct WireTools<'a> {
+    tools: &'a Value,
+    /// Index of the entry the breakpoint rides, `None` for a non-array.
+    breakpoint: Option<usize>,
 }
+
+impl<'a> WireTools<'a> {
+    pub(super) fn new(tools: &'a Value) -> Self {
+        let breakpoint = tools
+            .as_array()
+            .and_then(|arr| arr.iter().rposition(|t| !is_deferred_tool(t)));
+        Self { tools, breakpoint }
+    }
+}
+
+impl Serialize for WireTools<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Some(arr) = self.tools.as_array() else {
+            return self.tools.serialize(serializer);
+        };
+        let mut seq = serializer.serialize_seq(Some(arr.len()))?;
+        for (i, tool) in arr.iter().enumerate() {
+            if Some(i) == self.breakpoint {
+                seq.serialize_element(&AmendedTool {
+                    tool,
+                    cache_control: &EPHEMERAL,
+                })?;
+            } else {
+                seq.serialize_element(tool)?;
+            }
+        }
+        seq.end()
+    }
+}
+
+/// A recipient of the breakpoint. Its keys come from a `BTreeMap`-backed
+/// object, so walking them in order and setting `cache_control` where that
+/// map would put it keeps the emitted bytes identical to an insert.
+struct AmendedTool<'a> {
+    tool: &'a Value,
+    cache_control: &'a CacheControl,
+}
+
+impl Serialize for AmendedTool<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Some(entries) = self.tool.as_object() else {
+            return self.tool.serialize(serializer);
+        };
+        let mut map = serializer.serialize_map(Some(entries.len() + 1))?;
+        let mut placed = false;
+        for (key, value) in entries {
+            if !placed && **key > *CACHE_CONTROL_KEY {
+                map.serialize_entry(CACHE_CONTROL_KEY, self.cache_control)?;
+                placed = true;
+            }
+            if key == CACHE_CONTROL_KEY {
+                continue;
+            }
+            map.serialize_entry(key, value)?;
+        }
+        if !placed {
+            map.serialize_entry(CACHE_CONTROL_KEY, self.cache_control)?;
+        }
+        map.end()
+    }
+}
+
+const CACHE_CONTROL_KEY: &str = "cache_control";
 
 pub(super) fn has_deferred_tools(tools: &Value) -> bool {
     tools
@@ -417,7 +478,7 @@ pub(crate) fn build_request_body_with_system(
     top_p: Option<f64>,
 ) -> Value {
     let wire_messages = build_wire_messages(messages, tools);
-    let wire_tools = build_wire_tools(tools);
+    let wire_tools = WireTools::new(tools);
 
     let mut body = json!({
         "max_tokens": model.output_tokens().unwrap_or(FALLBACK_MAX_TOKENS),
@@ -649,8 +710,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        LONG_CONTEXT_SUFFIX, LONG_CONTEXT_WINDOW, SystemBlock, build_request_body_with_system,
-        long_context_window, strip_long_context,
+        LONG_CONTEXT_SUFFIX, LONG_CONTEXT_WINDOW, SystemBlock, WireTools,
+        build_request_body_with_system, long_context_window, strip_long_context,
     };
     use crate::model::{FactSources, Model, ModelFamily, ModelPricing, ModelTier};
     use crate::providers::wire_fixture::{LOADED_TOOL, SYSTEM, deferred, tool_load_turn, tools};
@@ -810,5 +871,53 @@ mod tests {
         insta::with_settings!({sort_maps => true}, {
             insta::assert_json_snapshot!(body);
         });
+    }
+
+    /// The tools array is serialized by reference rather than rebuilt, so pin
+    /// the exact bytes: the breakpoint must land on the last non-deferred
+    /// entry, and `cache_control` must sit where a `BTreeMap`-backed insert
+    /// would put it.
+    #[test]
+    fn wire_tools_bytes_are_unchanged() {
+        let tools = json!([
+            {"name": "read", "input_schema": {"type": "object"}},
+            {"name": LOADED_TOOL, "input_schema": {}, "defer_loading": true},
+            {"name": "bash", "input_schema": {"type": "object"}},
+        ]);
+        let wire = serde_json::to_value(WireTools::new(&tools)).unwrap();
+
+        assert_eq!(
+            serde_json::to_string(&wire).unwrap(),
+            serde_json::to_string(&json!([
+                {"input_schema": {"type": "object"}, "name": "read"},
+                {"defer_loading": true, "input_schema": {}, "name": LOADED_TOOL},
+                {"cache_control": {"type": "ephemeral"}, "input_schema": {"type": "object"}, "name": "bash"},
+            ]))
+            .unwrap()
+        );
+    }
+
+    /// A non-array catalog rides through untouched, and an empty one is not a
+    /// panic. A tool already carrying a breakpoint keeps its own value.
+    #[test]
+    fn wire_tools_serializes_non_arrays_and_preexisting_control() {
+        let not_array = json!({"name": "read"});
+        assert_eq!(
+            serde_json::to_string(&serde_json::to_value(WireTools::new(&not_array)).unwrap())
+                .unwrap(),
+            serde_json::to_string(&not_array).unwrap()
+        );
+
+        let empty = json!([]);
+        assert_eq!(
+            serde_json::to_string(&serde_json::to_value(WireTools::new(&empty)).unwrap()).unwrap(),
+            "[]"
+        );
+
+        let own = json!([{"name": "read", "cache_control": {"type": "ephemeral"}}]);
+        assert_eq!(
+            serde_json::to_value(WireTools::new(&own)).unwrap(),
+            json!([{"cache_control": {"type": "ephemeral"}, "name": "read"}])
+        );
     }
 }

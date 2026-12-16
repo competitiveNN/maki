@@ -1727,7 +1727,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
             {"name": "read", "input_schema": {}},
             {"name": DEFERRED_TOOL, "input_schema": {}, "defer_loading": true},
         ]);
-        let wire = shared::build_wire_tools(&tools);
+        let wire = serde_json::to_value(shared::WireTools::new(&tools)).unwrap();
         assert_eq!(wire[0]["cache_control"], json!({"type": "ephemeral"}));
         assert!(wire[1].get("cache_control").is_none());
     }
