@@ -645,10 +645,13 @@ impl<K: Clone + Eq + std::hash::Hash, V> BoundedMap<K, V> {
         }
     }
 
-    /// Inserts, evicting the oldest key past the cap.
+    /// Inserts, evicting the oldest key past the cap. A re-inserted key moves
+    /// to the newest end: without de-duping `order`, repeats would grow the
+    /// deque past the cap and a later eviction could drop the fresh value.
     fn insert(&mut self, key: K, value: V) -> Option<V> {
         let out = self.map.insert(key.clone(), value);
-        self.order.push_back(key.clone());
+        self.order.retain(|k| *k != key);
+        self.order.push_back(key);
         while self.map.len() > self.cap {
             if let Some(old) = self.order.pop_front() {
                 self.map.remove(&old);
