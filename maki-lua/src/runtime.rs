@@ -3831,7 +3831,7 @@ async fn drain_barrier(
 }
 
 struct ToolKeys {
-    schema: &'static ParamSchema,
+    schema: Arc<ParamSchema>,
     handler: RegistryKey,
     header: Option<RegistryKey>,
     restore: Option<RegistryKey>,
@@ -4920,13 +4920,13 @@ async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Opti
                 .map(|keys| (pname.clone(), keys))
         })?;
         let key = tk.restore.as_ref()?;
-        (lua.registry_value::<Function>(key).ok()?, pname, tk.schema)
+        (lua.registry_value::<Function>(key).ok()?, pname, tk.schema.clone())
     };
     // The stored call keeps the shorthand the model sent, like an alias or a
     // single item without its list. Validating gives Lua the same shape the
     // live handler got. Input that never validated, like a call that errored,
     // goes through as it is.
-    let input = validate(schema, item.input.clone()).unwrap_or(item.input);
+    let input = validate(&schema, item.input.clone()).unwrap_or(item.input);
     let input_lua = json_to_lua(lua, &input).ok()?;
 
     let (dummy_tx, _) = unbounded_channel();
@@ -8244,7 +8244,9 @@ mod tests {
             lua.create_registry_value(func).unwrap()
         };
         let keys = ToolKeys {
-            schema: &ParamSchema::Any { description: "" },
+            schema: Arc::new(ParamSchema::Any {
+                description: String::new(),
+            }),
             handler: key(),
             header: Some(key()),
             restore: Some(key()),

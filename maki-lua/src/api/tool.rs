@@ -218,7 +218,7 @@ impl BackgroundOnly {
 pub(crate) struct ToolMeta {
     pub(crate) name: Arc<str>,
     pub(crate) description: String,
-    pub(crate) schema: &'static ParamSchema,
+    pub(crate) schema: Arc<ParamSchema>,
     pub(crate) audience: ToolAudience,
     pub(crate) kind: Option<Arc<str>>,
     pub(crate) mutable_path_field: Option<Arc<str>>,
@@ -329,7 +329,7 @@ impl Tool for LuaTool {
     }
 
     fn schema(&self) -> Value {
-        to_json_schema(self.meta.schema)
+        to_json_schema(&self.meta.schema)
     }
 
     fn offered_schema(&self, background: bool) -> Option<Value> {
@@ -371,7 +371,7 @@ impl Tool for LuaTool {
     }
 
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-        let validated = validate(self.meta.schema, input.clone())?;
+        let validated = validate(&self.meta.schema, input.clone())?;
         let permission_state = match self.permission.as_ref().and_then(DeclaredReach::scopes) {
             Some(PermissionScopeKind::Field(field)) => {
                 let scope = validated.get(field.as_ref()).and_then(|v| v.as_str());

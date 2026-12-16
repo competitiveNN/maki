@@ -8,9 +8,10 @@
 //! model never sees a raw serde message we did not write.
 
 use std::collections::hash_map::Entry;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display, Formatter, Write};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use jsonrepair::{Options as RepairOpts, loads as repair_loads};
 use serde_json::{Value, json};
@@ -27,7 +28,9 @@ const UNKNOWN_KEYS_MAX: usize = 3;
 
 /// Keyed by the schema's JSON text, not `Value` equality, which ignores key
 /// order, so a hit always hands the model the property order the plugin wrote.
-static SCHEMAS: LazyLock<Mutex<HashMap<String, &'static ParamSchema>>> =
+/// Owned schemas only, so a reload drops the previous tree instead of leaking
+/// it; the map itself is the last owner.
+static SCHEMAS: LazyLock<Mutex<HashMap<String, Arc<ParamSchema>>>> =
     LazyLock::new(Mutex::default);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,55 +76,56 @@ impl Display for ParamKind {
     }
 }
 
-/// `(name, schema, required, aliases, hint)`, where the hint is guidance for
-/// the model when this required property is missing.
-pub(crate) type Property = (
-    &'static str,
-    &'static ParamSchema,
-    bool,
-    &'static [&'static str],
-    &'static str,
-);
+/// One declared property: its name, schema, required flag, aliases, and
+/// hint for a missing required property.
+#[derive(Clone, Debug)]
+pub struct Property {
+    pub name: String,
+    pub schema: Arc<ParamSchema>,
+    pub required: bool,
+    pub aliases: Vec<String>,
+    pub hint: String,
+}
 
 #[derive(Debug)]
 pub enum ParamSchema {
     Primitive {
         kind: ParamKind,
-        description: &'static str,
+        description: String,
     },
     Enum {
-        variants: &'static [&'static str],
+        variants: Vec<String>,
         /// Synonym to variant. The model never sees these, so a schema can
         /// take what models say without inviting it.
-        aliases: &'static [(&'static str, &'static str)],
+        aliases: Vec<(String, String)>,
         /// Guidance for the model when the value is not a variant.
-        hint: &'static str,
-        description: &'static str,
+        hint: String,
+        description: String,
     },
     Array {
-        items: &'static ParamSchema,
+        items: Arc<ParamSchema>,
         /// Accept the item itself where the array should be, including at the
         /// parent level when this property is the one that is missing.
         accept_single: bool,
-        description: &'static str,
+        description: String,
     },
     Object {
-        properties: &'static [Property],
+        properties: Vec<Property>,
         /// Keep keys the schema does not declare (`additionalProperties:
         /// true`) instead of dropping them. A schema that spells out
         /// properties but forgets the flag stays strict, so nothing that
         /// loads today changes behavior.
         extra: bool,
-        description: &'static str,
+        description: String,
     },
     /// `{"type": "object"}` with no `properties`: any object, keys kept as
     /// they come. Unlike `Any`, the model sees the type and a stringified
     /// object still gets decoded.
     OpenObject {
-        description: &'static str,
+        description: String,
     },
     Any {
-        description: &'static str,
+        description: String,
     },
 }
 
@@ -164,11 +168,12 @@ pub fn to_json_schema(s: &ParamSchema) -> Value {
         } => {
             let props: serde_json::Map<String, Value> = properties
                 .iter()
-                .map(|(name, sub, ..)| ((*name).into(), to_json_schema(sub)))
+                .map(|p| (p.name.clone(), to_json_schema(&p.schema)))
                 .collect();
-            let required: Vec<&&str> = properties
+            let required: Vec<&str> = properties
                 .iter()
-                .filter_map(|(name, _, req, ..)| req.then_some(name))
+                .filter(|p| p.required)
+                .map(|p| p.name.as_str())
                 .collect();
             let mut v = json!({
                 "type": "object",
@@ -200,74 +205,69 @@ pub fn to_json_schema(s: &ParamSchema) -> Value {
     }
 }
 
-/// Leaks everything to get `&'static` lifetimes for `ParamSchema`. Each
-/// distinct schema leaks once and a `/reload` reuses it, so only an edited
-/// schema leaks again. A broken one is not cached and fails on every load.
-pub fn try_from_json(v: &Value) -> Result<&'static ParamSchema, String> {
+/// Returns the cached schema for `v`, building and caching it on a miss.
+/// The cache holds `Arc` handles, so a reloaded schema replaces the old
+/// tree instead of leaking it. A broken schema is not cached and fails on
+/// every load.
+pub fn try_from_json(v: &Value) -> Result<Arc<ParamSchema>, String> {
     match SCHEMAS.lock().unwrap().entry(v.to_string()) {
-        Entry::Occupied(cached) => Ok(*cached.get()),
-        Entry::Vacant(slot) => Ok(*slot.insert(build_schema(v)?)),
+        Entry::Occupied(cached) => Ok(Arc::clone(cached.get())),
+        Entry::Vacant(slot) => {
+            let schema = build_schema(v)?;
+            Ok(Arc::clone(slot.insert(schema)))
+        }
     }
 }
 
-fn hint_of(schema: &Value) -> &'static str {
+fn hint_of(schema: &Value) -> String {
     schema
         .get("hint")
         .and_then(Value::as_str)
-        .map(|s| -> &'static str { Box::leak(s.to_owned().into_boxed_str()) })
-        .unwrap_or("")
+        .map(str::to_owned)
+        .unwrap_or_default()
 }
 
-fn build_schema(v: &Value) -> Result<&'static ParamSchema, String> {
-    let description: &'static str = v
+fn build_schema(v: &Value) -> Result<Arc<ParamSchema>, String> {
+    let description: String = v
         .get("description")
-        .and_then(|d| d.as_str())
-        .map(|s| -> &'static str { Box::leak(s.to_owned().into_boxed_str()) })
-        .unwrap_or("");
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_default();
 
     let type_str = v.get("type").and_then(|t| t.as_str());
 
     let schema = match type_str {
         Some("string") if v.get("enum").is_some() => {
-            let variants: &'static [&'static str] = Box::leak(
-                v["enum"]
-                    .as_array()
-                    .ok_or("enum must be an array")?
-                    .iter()
-                    .map(|e| -> Result<&'static str, String> {
-                        let s = e.as_str().ok_or("enum variant must be a string")?;
-                        Ok(Box::leak(s.to_owned().into_boxed_str()))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_boxed_slice(),
-            );
-            let aliases: &'static [(&'static str, &'static str)] = match v.get("value_alias") {
-                None => &[],
+            let variants: Vec<String> = v["enum"]
+                .as_array()
+                .ok_or("enum must be an array")?
+                .iter()
+                .map(|e| -> Result<String, String> {
+                    let s = e.as_str().ok_or("enum variant must be a string")?;
+                    Ok(s.to_owned())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let aliases: Vec<(String, String)> = match v.get("value_alias") {
+                None => Vec::new(),
                 Some(value_alias) => {
                     let map = value_alias
                         .as_object()
                         .ok_or("value_alias must be an object")?;
-                    Box::leak(
-                        map.iter()
-                            .map(
-                                |(alias, target)| -> Result<(&'static str, &'static str), String> {
-                                    let target = target
-                                        .as_str()
-                                        .ok_or("value_alias target must be a string")?;
-                                    if !variants.contains(&target) {
-                                        return Err(format!(
-                                            "value_alias target '{target}' is not an enum variant"
-                                        ));
-                                    }
-                                    Ok((
-                                        Box::leak(alias.clone().into_boxed_str()),
-                                        Box::leak(target.to_owned().into_boxed_str()),
-                                    ))
-                                },
-                            )
-                            .collect::<Result<Vec<_>, _>>()?
-                            .into_boxed_slice(),
-                    )
+                    map.iter()
+                        .map(
+                            |(alias, target)| -> Result<(String, String), String> {
+                                let target = target
+                                    .as_str()
+                                    .ok_or("value_alias target must be a string")?;
+                                if !variants.iter().any(|v| v == target) {
+                                    return Err(format!(
+                                        "value_alias target '{target}' is not an enum variant"
+                                    ));
+                                }
+                                Ok((alias.clone(), target.to_owned()))
+                            },
+                        )
+                        .collect::<Result<Vec<_>, _>>()?
                 }
             };
             ParamSchema::Enum {
@@ -295,7 +295,7 @@ fn build_schema(v: &Value) -> Result<&'static ParamSchema, String> {
         },
         Some("array") => {
             let items_val = v.get("items").ok_or(ARRAY_MISSING_ITEMS)?;
-            let items: &'static ParamSchema = build_schema(items_val)?;
+            let items: Arc<ParamSchema> = build_schema(items_val)?;
             let accept_single = v
                 .get("accept_single")
                 .and_then(Value::as_bool)
@@ -317,7 +317,7 @@ fn build_schema(v: &Value) -> Result<&'static ParamSchema, String> {
         // all of its tools, commands and hooks with it. We keep the old "any
         // value" answer in that case, which is never worse than before.
         None if v.get("properties").is_some_and(Value::is_object) => {
-            parse_object_schema(v, description).unwrap_or_else(|error| {
+            parse_object_schema(v, description.clone()).unwrap_or_else(|error| {
                 warn!(
                     error,
                     "tool schema lists properties but one of them is malformed"
@@ -328,10 +328,10 @@ fn build_schema(v: &Value) -> Result<&'static ParamSchema, String> {
         _ => ParamSchema::Any { description },
     };
 
-    Ok(Box::leak(Box::new(schema)))
+    Ok(Arc::new(schema))
 }
 
-fn parse_object_schema(v: &Value, description: &'static str) -> Result<ParamSchema, String> {
+fn parse_object_schema(v: &Value, description: String) -> Result<ParamSchema, String> {
     let props_map = v
         .get("properties")
         .and_then(|p| p.as_object())
@@ -341,42 +341,31 @@ fn parse_object_schema(v: &Value, description: &'static str) -> Result<ParamSche
         .and_then(|r| r.as_array())
         .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
         .unwrap_or_default();
-    let properties: &'static [Property] = Box::leak(
-        props_map
-            .iter()
-            .map(|(name, sub)| -> Result<Property, String> {
-                let static_name: &'static str = Box::leak(name.clone().into_boxed_str());
-                let inline_required = sub
-                    .get("required")
-                    .and_then(|r| r.as_bool())
-                    .unwrap_or(false);
-                let static_schema: &'static ParamSchema = build_schema(sub)?;
-                let is_required = inline_required || required.contains(&name.as_str());
-                let aliases: &'static [&'static str] = match sub.get("alias") {
-                    Some(Value::String(s)) => {
-                        let leaked: &'static str = Box::leak(s.clone().into_boxed_str());
-                        Box::leak(vec![leaked].into_boxed_slice())
-                    }
-                    Some(Value::Array(arr)) => Box::leak(
-                        arr.iter()
-                            .filter_map(|v| v.as_str())
-                            .map(|s| -> &'static str { Box::leak(s.to_owned().into_boxed_str()) })
-                            .collect::<Vec<_>>()
-                            .into_boxed_slice(),
-                    ),
-                    _ => &[],
-                };
-                Ok((
-                    static_name,
-                    static_schema,
-                    is_required,
-                    aliases,
-                    hint_of(sub),
-                ))
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .into_boxed_slice(),
-    );
+    let mut properties: Vec<Property> = Vec::with_capacity(props_map.len());
+    for (name, sub) in props_map {
+        let inline_required = sub
+            .get("required")
+            .and_then(|r| r.as_bool())
+            .unwrap_or(false);
+        let schema = build_schema(sub)?;
+        let is_required = inline_required || required.contains(&name.as_str());
+        let aliases: Vec<String> = match sub.get("alias") {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        };
+        properties.push(Property {
+            name: name.clone(),
+            schema,
+            required: is_required,
+            aliases,
+            hint: hint_of(sub),
+        });
+    }
     let extra = v
         .get("additionalProperties")
         .and_then(|a| a.as_bool())
@@ -390,7 +379,7 @@ fn parse_object_schema(v: &Value, description: &'static str) -> Result<ParamSche
 
 #[derive(Debug, Clone)]
 enum PathSeg {
-    Field(&'static str),
+    Field(String),
     Index(usize),
 }
 
@@ -402,8 +391,8 @@ impl JsonPath {
         self.0.is_empty()
     }
 
-    fn with_field<R>(&mut self, name: &'static str, f: impl FnOnce(&mut Self) -> R) -> R {
-        self.0.push(PathSeg::Field(name));
+    fn with_field<R>(&mut self, name: &str, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.0.push(PathSeg::Field(name.to_owned()));
         let out = f(self);
         self.0.pop();
         out
@@ -441,16 +430,16 @@ pub struct ToolInputError {
     pub path: JsonPath,
     pub kind: ToolInputErrorKind,
     unknown: Vec<String>,
-    hint: &'static str,
+    hint: Box<str>,
 }
 
 #[derive(Debug)]
 pub enum ToolInputErrorKind {
     Missing {
-        expected: &'static str,
+        expected: Box<str>,
         /// The properties of the object the parameter belongs to, so one
         /// error tells the model everything that object requires.
-        siblings: &'static [Property],
+        siblings: Box<[Property]>,
     },
     TypeMismatch {
         expected: ParamKind,
@@ -458,9 +447,9 @@ pub enum ToolInputErrorKind {
         preview: Option<String>,
     },
     NotInEnum {
-        expected: &'static [&'static str],
-        got: String,
-        suggested_variant: Option<&'static str>,
+        expected: Box<[Box<str>]>,
+        got: Box<str>,
+        suggested_variant: Option<Box<str>>,
     },
     InternalBug {
         detail: String,
@@ -473,16 +462,18 @@ impl ToolInputError {
             path: path.clone(),
             kind,
             unknown: Vec::new(),
-            hint: "",
+            hint: Box::default(),
         }
     }
 
-    pub(crate) fn missing(
-        path: &JsonPath,
-        expected: &'static str,
-        siblings: &'static [Property],
-    ) -> Self {
-        Self::at(path, ToolInputErrorKind::Missing { expected, siblings })
+    pub(crate) fn missing(path: &JsonPath, expected: &str, siblings: &[Property]) -> Self {
+        Self::at(
+            path,
+            ToolInputErrorKind::Missing {
+                expected: expected.into(),
+                siblings: siblings.into(),
+            },
+        )
     }
 }
 
@@ -498,8 +489,8 @@ impl Display for ToolInputError {
                 write!(f, "required, expected {expected}")?;
                 let mut required = siblings
                     .iter()
-                    .filter(|(_, _, required, _, _)| *required)
-                    .map(|(name, ..)| *name);
+                    .filter(|p| p.required)
+                    .map(|p| &p.name);
                 if let (Some(first), Some(second)) = (required.next(), required.next()) {
                     write!(f, ". Required: {first}, {second}")?;
                     required.try_for_each(|name| write!(f, ", {name}"))?;
@@ -650,32 +641,34 @@ fn validate_primitive(
 }
 
 fn validate_enum(
-    variants: &'static [&'static str],
-    aliases: &'static [(&'static str, &'static str)],
-    hint: &'static str,
+    variants: &[String],
+    aliases: &[(String, String)],
+    hint: &str,
     value: Value,
     path: &mut JsonPath,
 ) -> Result<Value, ToolInputError> {
     match &value {
-        Value::String(s) if variants.contains(&s.as_str()) => Ok(value),
+        Value::String(s) if variants.iter().any(|v| v == s) => Ok(value),
         Value::String(s) => {
-            if let Some((alias, canonical)) = aliases.iter().find(|(alias, _)| *alias == s.as_str())
-            {
+            if let Some((alias, canonical)) = aliases.iter().find(|(alias, _)| alias == s) {
                 warn!(path = %path, alias = %alias, canonical = %canonical, "resolved enum alias");
-                return Ok(Value::String((*canonical).to_owned()));
+                return Ok(Value::String(canonical.to_owned()));
             }
             let mut err = ToolInputError::at(
                 path,
                 ToolInputErrorKind::NotInEnum {
-                    expected: variants,
-                    got: preview(s),
-                    suggested_variant: variants.iter().copied().find(|variant| {
-                        s.strip_prefix(variant)
-                            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-                    }),
+                    expected: variants.iter().map(|v| v.as_str().into()).collect(),
+                    got: preview(s).into(),
+                    suggested_variant: variants
+                        .iter()
+                        .find(|variant| {
+                            s.strip_prefix(variant.as_str())
+                                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+                        })
+                        .map(|v| v.as_str().into()),
                 },
             );
-            err.hint = hint;
+            err.hint = hint.into();
             Err(err)
         }
         other => Err(ToolInputError::at(
@@ -715,7 +708,7 @@ fn schema_type_name(schema: &ParamSchema) -> &'static str {
 }
 
 fn validate_object(
-    properties: &'static [Property],
+    properties: &[Property],
     extra: bool,
     value: Value,
     path: &mut JsonPath,
@@ -723,43 +716,43 @@ fn validate_object(
     let Value::Object(mut map) = coerce_container(value, ParamKind::Object, path)? else {
         unreachable!("coerce_container(_, Object) returns an Object")
     };
-    for &(name, _, _, aliases, _) in properties {
-        if map.contains_key(name) {
-            for alias in aliases {
-                if map.remove(*alias).is_some() {
-                    warn!(path = %path, alias = %alias, canonical = %name, "dropped alias (canonical present)");
+    for prop in properties {
+        if map.contains_key(&prop.name) {
+            for alias in &prop.aliases {
+                if map.remove(alias).is_some() {
+                    warn!(path = %path, alias = %alias, canonical = %prop.name, "dropped alias (canonical present)");
                 }
             }
             continue;
         }
-        for alias in aliases {
-            if let Some(v) = map.remove(*alias) {
-                warn!(path = %path, alias = %alias, canonical = %name, "resolved alias to canonical key");
-                map.insert(name.to_owned(), v);
+        for alias in &prop.aliases {
+            if let Some(v) = map.remove(alias) {
+                warn!(path = %path, alias = %alias, canonical = %prop.name, "resolved alias to canonical key");
+                map.insert(prop.name.clone(), v);
                 break;
             }
         }
     }
     let mut out = serde_json::Map::new();
-    for (name, sub_schema, required, _, hint) in properties {
-        match map.remove(*name) {
-            Some(v) if v.is_null() && !required => {}
+    for prop in properties {
+        match map.remove(&prop.name) {
+            Some(v) if v.is_null() && !prop.required => {}
             Some(v) => {
-                let validated = path.with_field(name, |p| walk(sub_schema, v, p))?;
-                out.insert((*name).into(), validated);
+                let validated = path.with_field(&prop.name, |p| walk(&prop.schema, v, p))?;
+                out.insert(prop.name.clone(), validated);
             }
-            None if *required => {
-                if let Some(single) = single_item_array(sub_schema, &map) {
+            None if prop.required => {
+                if let Some(single) = single_item_array(&prop.schema, &map) {
                     map.clear();
-                    let validated = path.with_field(name, |p| walk(sub_schema, single, p))?;
-                    out.insert((*name).into(), validated);
+                    let validated = path.with_field(&prop.name, |p| walk(&prop.schema, single, p))?;
+                    out.insert(prop.name.clone(), validated);
                     continue;
                 }
-                let expected = schema_type_name(sub_schema);
+                let expected = schema_type_name(&prop.schema);
                 let mut err =
-                    path.with_field(name, |p| ToolInputError::missing(p, expected, properties));
+                    path.with_field(&prop.name, |p| ToolInputError::missing(p, expected, properties));
                 err.unknown = unknown_keys(&map, properties);
-                err.hint = *hint;
+                err.hint = prop.hint.clone().into();
                 return Err(err);
             }
             None => {}
@@ -783,13 +776,14 @@ fn validate_object(
 /// parameter is missing so the model can see what it sent instead.
 fn unknown_keys(
     fields: &serde_json::Map<String, Value>,
-    properties: &'static [Property],
+    properties: &[Property],
 ) -> Vec<String> {
     fields
         .keys()
         .filter(|key| {
-            !properties.iter().any(|(name, _, _, aliases, _)| {
-                key.as_str() == *name || aliases.contains(&key.as_str())
+            !properties.iter().any(|p| {
+                p.name.as_str() == key.as_str()
+                    || p.aliases.iter().any(|alias| alias.as_str() == key.as_str())
             })
         })
         .cloned()
@@ -811,21 +805,21 @@ fn single_item_array(
     else {
         return None;
     };
-    let ParamSchema::Object { properties, .. } = items else {
+    let ParamSchema::Object { properties, .. } = items.as_ref() else {
         return None;
     };
     let known = |key: &str| {
         properties
             .iter()
-            .any(|(name, _, _, aliases, _)| key == *name || aliases.contains(&key))
+            .any(|p| p.name.as_str() == key || p.aliases.iter().any(|a| a.as_str() == key))
     };
-    let present = |name: &str, aliases: &[&str]| {
-        fields.contains_key(name) || aliases.iter().any(|a| fields.contains_key(*a))
+    let present = |name: &str, aliases: &[String]| {
+        fields.contains_key(name) || aliases.iter().any(|a| fields.contains_key(a))
     };
     let complete = properties
         .iter()
-        .filter(|(_, _, required, ..)| *required)
-        .all(|(name, _, _, aliases, _)| present(name, aliases));
+        .filter(|p| p.required)
+        .all(|p| present(&p.name, &p.aliases));
     (complete && !fields.is_empty() && fields.keys().all(|key| known(key)))
         .then(|| Value::Array(vec![Value::Object(fields.clone())]))
 }
@@ -1093,7 +1087,7 @@ pub(crate) const BOUNDED_ERR_MAX: usize = 400;
 
 #[cfg(test)]
 mod tests {
-    use std::ptr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use serde_json::json;
     use test_case::test_case;
@@ -1121,46 +1115,77 @@ mod tests {
     const EXPLICIT_OBJECT_STILL_FAILS: &str =
         "a schema that declares type object must still be rejected when it is malformed";
 
-    const STR_PRIM: ParamSchema = ParamSchema::Primitive {
-        kind: ParamKind::String,
-        description: "",
-    };
-    const BOOL_PRIM: ParamSchema = ParamSchema::Primitive {
-        kind: ParamKind::Bool,
-        description: "",
-    };
+    fn prim(kind: ParamKind) -> ParamSchema {
+        ParamSchema::Primitive {
+            kind,
+            description: String::new(),
+        }
+    }
 
-    const EDIT_ENTRY: ParamSchema = ParamSchema::Object {
-        properties: &[
-            ("old_string", &STR_PRIM, true, &[], ""),
-            ("new_string", &STR_PRIM, true, &[], ""),
-            ("replace_all", &BOOL_PRIM, false, &[], ""),
-        ],
-        extra: false,
-        description: "",
-    };
+    fn prop(name: &str, schema: ParamSchema, required: bool) -> Property {
+        Property {
+            name: name.to_owned(),
+            schema: Arc::new(schema),
+            required,
+            aliases: Vec::new(),
+            hint: String::new(),
+        }
+    }
 
-    const EDITS_ARRAY: ParamSchema = ParamSchema::Array {
-        items: &EDIT_ENTRY,
-        accept_single: false,
-        description: "",
-    };
+    fn prop_aliased(
+        name: &str,
+        schema: ParamSchema,
+        required: bool,
+        aliases: Vec<String>,
+    ) -> Property {
+        Property {
+            name: name.to_owned(),
+            schema: Arc::new(schema),
+            required,
+            aliases,
+            hint: String::new(),
+        }
+    }
 
-    const MULTIEDIT_LIKE: ParamSchema = ParamSchema::Object {
-        properties: &[
-            ("path", &STR_PRIM, true, &[], ""),
-            ("edits", &EDITS_ARRAY, true, &[], ""),
-        ],
-        extra: false,
-        description: "",
-    };
+    fn edit_entry() -> ParamSchema {
+        ParamSchema::Object {
+            properties: vec![
+                prop("old_string", prim(ParamKind::String), true),
+                prop("new_string", prim(ParamKind::String), true),
+                prop("replace_all", prim(ParamKind::Bool), false),
+            ],
+            extra: false,
+            description: String::new(),
+        }
+    }
 
-    const MODE_ENUM: ParamSchema = ParamSchema::Enum {
-        variants: &["research", "general"],
-        aliases: &[],
-        hint: "",
-        description: "",
-    };
+    fn edits_array() -> ParamSchema {
+        ParamSchema::Array {
+            items: Arc::new(edit_entry()),
+            accept_single: false,
+            description: String::new(),
+        }
+    }
+
+    fn multiedit_like() -> ParamSchema {
+        ParamSchema::Object {
+            properties: vec![
+                prop("path", prim(ParamKind::String), true),
+                prop("edits", edits_array(), true),
+            ],
+            extra: false,
+            description: String::new(),
+        }
+    }
+
+    fn mode_enum() -> ParamSchema {
+        ParamSchema::Enum {
+            variants: vec!["research".to_owned(), "general".to_owned()],
+            aliases: Vec::new(),
+            hint: String::new(),
+            description: String::new(),
+        }
+    }
 
     #[test]
     fn param_kind_distinguishes_integer_from_number() {
@@ -1170,12 +1195,12 @@ mod tests {
 
     #[test]
     fn to_json_schema_omits_required_when_empty() {
-        const ALL_OPTIONAL: ParamSchema = ParamSchema::Object {
-            properties: &[("hint", &STR_PRIM, false, &[], "")],
+        let all_optional = ParamSchema::Object {
+            properties: vec![prop("hint", prim(ParamKind::String), false)],
             extra: false,
-            description: "",
+            description: String::new(),
         };
-        let v = to_json_schema(&ALL_OPTIONAL);
+        let v = to_json_schema(&all_optional);
         assert!(
             v.get("required").is_none(),
             "empty required should be omitted, got: {v}"
@@ -1184,7 +1209,7 @@ mod tests {
 
     #[test]
     fn to_json_schema_object_is_closed_with_required_and_nested_items() {
-        let v = to_json_schema(&MULTIEDIT_LIKE);
+        let v = to_json_schema(&multiedit_like());
         assert_eq!(v["type"], "object");
         assert_eq!(v["additionalProperties"], false);
         let req: Vec<&str> = v["required"]
@@ -1205,7 +1230,7 @@ mod tests {
     #[test]
     fn validate_missing_required_nested_has_dotted_path_and_display() {
         let err = validate(
-            &MULTIEDIT_LIKE,
+            &multiedit_like(),
             json!({"path": "/x", "edits": [{"old_string": "a"}]}),
         )
         .unwrap_err();
@@ -1233,7 +1258,7 @@ mod tests {
             },
         });
         let schema = try_from_json(&schema_json).unwrap();
-        let err = validate(schema, json!({"edits": [{"old_string": "a"}]})).unwrap_err();
+        let err = validate(&schema, json!({"edits": [{"old_string": "a"}]})).unwrap_err();
         let rendered = err.to_string();
         assert!(rendered.contains(MSG_MISSING), "render: {rendered}");
         assert!(
@@ -1264,7 +1289,7 @@ mod tests {
             },
         });
         let schema = try_from_json(&schema_json).unwrap();
-        let rendered = validate(schema, input).unwrap_err().to_string();
+        let rendered = validate(&schema, input).unwrap_err().to_string();
         assert_eq!(
             rendered
                 .split_once(MSG_REQUIRED_PREFIX)
@@ -1276,7 +1301,7 @@ mod tests {
 
     #[test]
     fn missing_required_omits_the_unknown_list_when_there_is_none() {
-        let err = validate(&MULTIEDIT_LIKE, json!({"path": "/x"})).unwrap_err();
+        let err = validate(&multiedit_like(), json!({"path": "/x"})).unwrap_err();
         assert!(!err.to_string().contains("Unknown keys"), "render: {err}");
     }
 
@@ -1288,7 +1313,7 @@ mod tests {
         });
         let schema = try_from_json(&schema_json).unwrap();
         let input = json!({"aaaa": 1, "bbbb": 2, "cccc": 3, "dddd": 4, "eeee": 5});
-        let err = validate(schema, input).unwrap_err();
+        let err = validate(&schema, input).unwrap_err();
         let rendered = err.to_string();
         assert!(
             rendered.contains(r#"Unknown keys: "aaaa", "bbbb", "cccc" and 2 more"#),
@@ -1302,7 +1327,7 @@ mod tests {
             "path": "/x",
             "edits": r#"[{"old_string": "a", "new_string": "b"}]"#
         });
-        let out = validate(&MULTIEDIT_LIKE, input).unwrap();
+        let out = validate(&multiedit_like(), input).unwrap();
         assert_eq!(out["edits"][0]["old_string"], "a");
     }
 
@@ -1312,7 +1337,7 @@ mod tests {
             "path": "/x",
             "edits": r#"[{"old_string": "a"}]"#
         });
-        let err = validate(&MULTIEDIT_LIKE, input).unwrap_err();
+        let err = validate(&multiedit_like(), input).unwrap_err();
         assert_eq!(err.path.to_string(), "edits[0].new_string");
         assert!(matches!(err.kind, ToolInputErrorKind::Missing { .. }));
     }
@@ -1321,7 +1346,7 @@ mod tests {
     fn huge_string_for_array_has_bounded_error_with_hint() {
         let huge: String = "x".repeat(50 * 1024);
         let input = json!({"path": "/x", "edits": huge});
-        let err = validate(&MULTIEDIT_LIKE, input).unwrap_err();
+        let err = validate(&multiedit_like(), input).unwrap_err();
         let rendered = err.to_string();
         assert!(rendered.len() < BOUNDED_ERR_MAX, "too long: {rendered}");
         assert!(rendered.contains(MSG_EXPECTED_ARRAY));
@@ -1361,7 +1386,7 @@ mod tests {
 
     #[test]
     fn enum_errors_report_type_mismatch_and_render_variants() {
-        let type_err = validate(&MODE_ENUM, json!(42)).unwrap_err();
+        let type_err = validate(&mode_enum(), json!(42)).unwrap_err();
         assert!(matches!(
             type_err.kind,
             ToolInputErrorKind::TypeMismatch {
@@ -1371,7 +1396,7 @@ mod tests {
             }
         ));
 
-        let value_err = validate(&MODE_ENUM, json!("human")).unwrap_err();
+        let value_err = validate(&mode_enum(), json!("human")).unwrap_err();
         let rendered = value_err.to_string();
         assert_eq!(rendered, MSG_ENUM_ERROR);
     }
@@ -1384,7 +1409,7 @@ mod tests {
             "hint": "Use the command that matches what you need.",
         });
         let schema = try_from_json(&schema_json).unwrap();
-        let rendered = validate(schema, json!("search")).unwrap_err().to_string();
+        let rendered = validate(&schema, json!("search")).unwrap_err().to_string();
         assert!(
             rendered.ends_with("Use the command that matches what you need."),
             "render: {rendered}"
@@ -1400,21 +1425,21 @@ mod tests {
     #[test_case("research=notes.md", false ; "no_whitespace")]
     #[test_case("human notes.md", false ; "unknown_variant")]
     fn enum_errors_hint_when_arguments_follow_a_variant(input: &str, has_hint: bool) {
-        let err = validate(&MODE_ENUM, json!(input)).unwrap_err();
+        let err = validate(&mode_enum(), json!(input)).unwrap_err();
         assert!(matches!(err.kind, ToolInputErrorKind::NotInEnum { .. }));
         assert_eq!(err.to_string().contains(MSG_ENUM_ARGUMENTS_HINT), has_hint);
     }
 
     #[test]
     fn enum_accepts_exact_multiword_variant() {
-        const SCHEMA: ParamSchema = ParamSchema::Enum {
-            variants: &["research", "research notes"],
-            aliases: &[],
-            hint: "",
-            description: "",
+        let schema = ParamSchema::Enum {
+            variants: vec!["research".to_owned(), "research notes".to_owned()],
+            aliases: Vec::new(),
+            hint: String::new(),
+            description: String::new(),
         };
         let input = json!("research notes");
-        assert_eq!(validate(&SCHEMA, input.clone()).unwrap(), input);
+        assert_eq!(validate(&schema, input.clone()).unwrap(), input);
     }
 
     #[test]
@@ -1425,9 +1450,9 @@ mod tests {
             "value_alias": {"done": "completed"},
         });
         let schema = try_from_json(&schema_json).unwrap();
-        assert_eq!(validate(schema, json!("done")).unwrap(), json!("completed"));
+        assert_eq!(validate(&schema, json!("done")).unwrap(), json!("completed"));
         assert_eq!(
-            to_json_schema(schema),
+            to_json_schema(&schema),
             json!({"type": "string", "enum": ["pending", "completed"]})
         );
     }
@@ -1445,37 +1470,34 @@ mod tests {
 
     #[test]
     fn optional_null_treated_as_absent() {
-        const SCHEMA: ParamSchema = ParamSchema::Object {
-            properties: &[
-                ("name", &STR_PRIM, true, &[], ""),
-                ("hint", &STR_PRIM, false, &[], ""),
+        let schema = ParamSchema::Object {
+            properties: vec![
+                prop("name", prim(ParamKind::String), true),
+                prop("hint", prim(ParamKind::String), false),
             ],
             extra: false,
-            description: "",
+            description: String::new(),
         };
-        let out = validate(&SCHEMA, json!({"name": "x", "hint": null})).unwrap();
+        let out = validate(&schema, json!({"name": "x", "hint": null})).unwrap();
         assert_eq!(out["name"], "x");
         assert!(out.get("hint").is_none());
     }
 
     #[test]
     fn validate_float_number_coerced_to_integer() {
-        const INT_PRIM: ParamSchema = ParamSchema::Primitive {
-            kind: ParamKind::Integer,
-            description: "",
-        };
-        assert_eq!(validate(&INT_PRIM, json!(20.0)).unwrap(), json!(20));
-        assert!(validate(&INT_PRIM, json!(20.5)).is_err());
+        let schema = prim(ParamKind::Integer);
+        assert_eq!(validate(&schema, json!(20.0)).unwrap(), json!(20));
+        assert!(validate(&schema, json!(20.5)).is_err());
     }
 
     #[test]
     fn extra_keys_dropped() {
-        const SCHEMA: ParamSchema = ParamSchema::Object {
-            properties: &[("name", &STR_PRIM, true, &[], "")],
+        let schema = ParamSchema::Object {
+            properties: vec![prop("name", prim(ParamKind::String), true)],
             extra: false,
-            description: "",
+            description: String::new(),
         };
-        let out = validate(&SCHEMA, json!({"name": "x", "extra": 42})).unwrap();
+        let out = validate(&schema, json!({"name": "x", "extra": 42})).unwrap();
         assert!(out.get("extra").is_none());
     }
 
@@ -1484,12 +1506,12 @@ mod tests {
     /// flat must not lose the flat ones before its own handler runs.
     #[test]
     fn extra_keys_kept_when_object_is_open() {
-        const SCHEMA: ParamSchema = ParamSchema::Object {
-            properties: &[("name", &STR_PRIM, true, &[], "")],
+        let schema = ParamSchema::Object {
+            properties: vec![prop("name", prim(ParamKind::String), true)],
             extra: true,
-            description: "",
+            description: String::new(),
         };
-        let out = validate(&SCHEMA, json!({"name": "x", "extra": 42, "more": [1]})).unwrap();
+        let out = validate(&schema, json!({"name": "x", "extra": 42, "more": [1]})).unwrap();
         assert_eq!(out, json!({"name": "x", "extra": 42, "more": [1]}));
     }
 
@@ -1501,7 +1523,7 @@ mod tests {
             "properties": { "name": { "type": "string" } },
         }))
         .expect("open object schema must parse");
-        assert!(matches!(open, ParamSchema::Object { extra: true, .. }));
+        assert!(matches!(&*open, ParamSchema::Object { extra: true, .. }));
 
         let strict = try_from_json(&json!({
             "type": "object",
@@ -1509,7 +1531,7 @@ mod tests {
             "properties": { "name": { "type": "string" } },
         }))
         .expect("strict object schema must parse");
-        assert!(matches!(strict, ParamSchema::Object { extra: false, .. }));
+        assert!(matches!(&*strict, ParamSchema::Object { extra: false, .. }));
 
         // Absent by default, and dropping stays the answer there.
         let implied = try_from_json(&json!({
@@ -1517,7 +1539,7 @@ mod tests {
             "properties": { "name": { "type": "string" } },
         }))
         .expect("flagless object schema must parse");
-        assert!(matches!(implied, ParamSchema::Object { extra: false, .. }));
+        assert!(matches!(&*implied, ParamSchema::Object { extra: false, .. }));
     }
 
     /// What the model is told must agree with what the validator does: an
@@ -1526,24 +1548,24 @@ mod tests {
     #[test]
     fn to_json_schema_mirrors_the_extra_flag() {
         let open = to_json_schema(&ParamSchema::Object {
-            properties: &[("name", &STR_PRIM, true, &[], "")],
+            properties: vec![prop("name", prim(ParamKind::String), true)],
             extra: true,
-            description: "",
+            description: String::new(),
         });
         assert_eq!(open["additionalProperties"], json!(true));
 
         let strict = to_json_schema(&ParamSchema::Object {
-            properties: &[("name", &STR_PRIM, true, &[], "")],
+            properties: vec![prop("name", prim(ParamKind::String), true)],
             extra: false,
-            description: "",
+            description: String::new(),
         });
         assert_eq!(strict["additionalProperties"], json!(false));
 
         let recovered = try_from_json(&open).expect("round trip must parse");
-        assert!(matches!(recovered, ParamSchema::Object { extra: true, .. }));
+        assert!(matches!(&*recovered, ParamSchema::Object { extra: true, .. }));
         let recovered = try_from_json(&strict).expect("round trip must parse");
         assert!(matches!(
-            recovered,
+            &*recovered,
             ParamSchema::Object { extra: false, .. }
         ));
     }
@@ -1552,35 +1574,28 @@ mod tests {
     #[test_case(ParamKind::Integer, json!(7),        json!("no") ; "integer_accepts_int_rejects_string")]
     #[test_case(ParamKind::Bool,    json!(true),     json!(1)    ; "bool_accepts_bool_rejects_int")]
     fn roundtrip_primitive(kind: ParamKind, good: Value, bad: Value) {
-        let schema = ParamSchema::Primitive {
-            kind,
-            description: "",
-        };
+        let schema = prim(kind);
         let json_schema = to_json_schema(&schema);
         let recovered = try_from_json(&json_schema).expect("try_from_json failed");
-        assert!(validate(recovered, good).is_ok());
-        assert!(validate(recovered, bad).is_err());
+        assert!(validate(&recovered, good).is_ok());
+        assert!(validate(&recovered, bad).is_err());
     }
 
     #[test]
     fn roundtrip_object() {
-        const INT_PRIM: ParamSchema = ParamSchema::Primitive {
-            kind: ParamKind::Integer,
-            description: "",
-        };
-        const SCHEMA: ParamSchema = ParamSchema::Object {
-            properties: &[
-                ("name", &STR_PRIM, true, &[], ""),
-                ("count", &INT_PRIM, false, &[], ""),
+        let schema = ParamSchema::Object {
+            properties: vec![
+                prop("name", prim(ParamKind::String), true),
+                prop("count", prim(ParamKind::Integer), false),
             ],
             extra: false,
-            description: "",
+            description: String::new(),
         };
-        let json_schema = to_json_schema(&SCHEMA);
+        let json_schema = to_json_schema(&schema);
         let recovered = try_from_json(&json_schema).expect("try_from_json failed");
-        assert!(validate(recovered, json!({"name": "x", "count": 3})).is_ok());
-        assert!(validate(recovered, json!({"name": "x"})).is_ok());
-        assert!(validate(recovered, json!({"count": 3})).is_err());
+        assert!(validate(&recovered, json!({"name": "x", "count": 3})).is_ok());
+        assert!(validate(&recovered, json!({"name": "x"})).is_ok());
+        assert!(validate(&recovered, json!({"count": 3})).is_err());
     }
 
     #[test]
@@ -1593,8 +1608,8 @@ mod tests {
             }
         });
         let schema = try_from_json(&schema_json).unwrap();
-        assert!(validate(schema, json!({"path": "/x"})).is_ok());
-        assert!(validate(schema, json!({"hint": "y"})).is_err());
+        assert!(validate(&schema, json!({"path": "/x"})).is_ok());
+        assert!(validate(&schema, json!({"hint": "y"})).is_err());
     }
 
     #[test]
@@ -1605,19 +1620,19 @@ mod tests {
         });
         let schema = try_from_json(&schema_json).unwrap();
         assert_eq!(
-            to_json_schema(schema)["properties"][PATH_PROP]["type"],
+            to_json_schema(&schema)["properties"][PATH_PROP]["type"],
             json!("string"),
             "{TYPELESS_KEEPS_PROPERTIES}"
         );
-        assert!(validate(schema, json!({})).is_err());
+        assert!(validate(&schema, json!({})).is_err());
     }
 
     #[test]
     fn try_from_json_typeless_root_with_broken_property_degrades_to_any() {
         let properties = json!({ ANY_PROP: {"type": "array"} });
-        let typeless = try_from_json(&json!({ "properties": properties })).unwrap();
+        let typeless = try_from_json(&json!({ "properties": properties, "description": "typeless broken probe" })).unwrap();
         assert!(
-            matches!(typeless, ParamSchema::Any { .. }),
+            matches!(&*typeless, ParamSchema::Any { .. }),
             "{TYPELESS_ROOT_NEVER_FAILS}"
         );
 
@@ -1630,19 +1645,101 @@ mod tests {
     fn open_object_keeps_keys_and_decodes_strings(value: Value) {
         let schema = try_from_json(&json!({ "type": "object" })).unwrap();
         assert_eq!(
-            to_json_schema(schema),
+            to_json_schema(&schema),
             json!({ "type": "object", "additionalProperties": true })
         );
-        assert_eq!(validate(schema, value).unwrap(), json!({"a": 1}));
-        assert!(validate(schema, json!([1])).is_err());
+        assert_eq!(validate(&schema, value).unwrap(), json!({"a": 1}));
+        assert!(validate(&schema, json!([1])).is_err());
+    }
+
+    /// The cache tests inspect strong counts, so they must not interleave:
+    /// only one of them touches the shared map at a time.
+    static CACHE_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Mutex::default);
+
+    /// A distinct schema text every time, so each test owns its tree no
+    /// matter which others ran before it.
+    fn sample_schema_json() -> Value {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        json!({
+            "type": "object",
+            "properties": {
+                PATH_PROP: { "type": "string" },
+                "probe": { "type": "integer" },
+            },
+            "description": format!("schema under test {unique}"),
+        })
     }
 
     #[test]
-    fn try_from_json_leaks_a_schema_once() {
-        let schema_json =
-            json!({ "type": "object", "properties": { PATH_PROP: { "type": "string" } } });
+    fn try_from_json_caches_a_schema_once() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap();
+        let schema_json = sample_schema_json();
         let first = try_from_json(&schema_json).unwrap();
-        assert!(ptr::eq(first, try_from_json(&schema_json).unwrap()));
+        assert!(Arc::ptr_eq(&first, &try_from_json(&schema_json).unwrap()));
+        assert_eq!(Arc::strong_count(&first), 2, "both handles must share one tree");
+    }
+
+    /// A replaced schema must hand back a fresh tree and let the old one go.
+    #[test]
+    fn try_from_json_replaces_a_changed_schema() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap();
+        let original = sample_schema_json();
+        let replaced = json!({
+            "type": "object",
+            "properties": {
+                PATH_PROP: { "type": "integer" },
+                "probe": { "type": "integer" },
+            },
+            "description": "a different schema",
+        });
+
+        let old = try_from_json(&original).unwrap();
+        assert!(
+            Arc::ptr_eq(&old, &try_from_json(&original).unwrap()),
+            "identical JSON must reuse the tree"
+        );
+
+        let rebuilt = try_from_json(&replaced).unwrap();
+        assert!(
+            validate(&rebuilt, json!({ PATH_PROP: 3 })).is_ok(),
+            "the replacement must validate as the new schema"
+        );
+        assert!(validate(&rebuilt, json!({ PATH_PROP: "str" })).is_err());
+
+        // Both keys stay cached: a new key must not evict the old entry.
+        assert!(
+            Arc::ptr_eq(&old, &try_from_json(&original).unwrap()),
+            "inserting a different key must not evict the cached schema"
+        );
+        assert!(
+            Arc::ptr_eq(&rebuilt, &try_from_json(&replaced).unwrap()),
+            "the new key must be cached too"
+        );
+
+        // Releasing the map entries must free both trees: nothing was leaked
+        // into `'static`.
+        SCHEMAS.lock().unwrap().clear();
+        assert_eq!(Arc::strong_count(&old), 1, "old schema leaked");
+        assert_eq!(Arc::strong_count(&rebuilt), 1, "replaced schema leaked");
+    }
+
+    #[test]
+    fn try_from_json_releasing_the_cache_drops_the_schema() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap();
+        let schema_json = sample_schema_json();
+        let schema = try_from_json(&schema_json).unwrap();
+        let handle = Arc::clone(&schema);
+        drop(schema);
+
+        SCHEMAS.lock().unwrap().clear();
+
+        assert_eq!(
+            Arc::strong_count(&handle),
+            1,
+            "clearing the cache must drop the schema the map owned"
+        );
+        drop(handle);
     }
 
     #[test]
@@ -1656,15 +1753,15 @@ mod tests {
     #[test_case(json!({"description": ANY_DESCRIPTION}) ; "description_only")]
     fn try_from_json_without_properties_is_any(schema_json: Value) {
         let schema = try_from_json(&schema_json).unwrap();
-        assert!(matches!(schema, ParamSchema::Any { .. }));
-        assert!(validate(schema, json!({"anything": 1})).is_ok());
+        assert!(matches!(&*schema, ParamSchema::Any { .. }));
+        assert!(validate(&schema, json!({"anything": 1})).is_ok());
     }
 
     #[test]
     fn coerce_stringified_array_with_unescaped_inner_quotes_via_repair() {
         let broken = r#"[{"old_string": "const x = { \"color\": 1 };", "new_string": "fixed"}]"#;
         let input = json!({"path": "/x", "edits": broken});
-        let out = validate(&MULTIEDIT_LIKE, input).unwrap();
+        let out = validate(&multiedit_like(), input).unwrap();
         assert_eq!(out["edits"][0]["new_string"], "fixed");
     }
 
@@ -1674,12 +1771,12 @@ mod tests {
             "path": "/x",
             "edits": {"old_string": "a", "new_string": "b"}
         });
-        let out = validate(&MULTIEDIT_LIKE, input).unwrap();
+        let out = validate(&multiedit_like(), input).unwrap();
         assert_eq!(out["edits"][0]["old_string"], "a");
     }
 
     /// The shape models send to `question` when they flatten one question.
-    fn question_like() -> &'static ParamSchema {
+    fn question_like() -> Arc<ParamSchema> {
         try_from_json(&json!({
             "type": "object",
             "required": ["questions"],
@@ -1712,7 +1809,7 @@ mod tests {
     #[test]
     fn accept_single_wraps_a_flattened_item() {
         let out = validate(
-            question_like(),
+            &question_like(),
             json!({
                 "question": "Pick a color",
                 "header": "Color",
@@ -1726,7 +1823,7 @@ mod tests {
 
     #[test]
     fn accept_single_needs_every_required_item_field() {
-        let err = validate(question_like(), json!({"header": "Color"})).unwrap_err();
+        let err = validate(&question_like(), json!({"header": "Color"})).unwrap_err();
         assert!(matches!(err.kind, ToolInputErrorKind::Missing { .. }));
         assert_eq!(err.path.to_string(), "questions");
     }
@@ -1737,14 +1834,14 @@ mod tests {
             "path": "/x",
             "edits": r#"{"old_string": "a", "new_string": "b"}"#
         });
-        let out = validate(&MULTIEDIT_LIKE, input).unwrap();
+        let out = validate(&multiedit_like(), input).unwrap();
         assert_eq!(out["edits"][0]["old_string"], "a");
     }
 
     #[test]
     fn prose_string_where_array_expected_still_errors() {
         let input = json!({"path": "/x", "edits": "please edit the file"});
-        let err = validate(&MULTIEDIT_LIKE, input).unwrap_err();
+        let err = validate(&multiedit_like(), input).unwrap_err();
         assert!(matches!(
             err.kind,
             ToolInputErrorKind::TypeMismatch {
@@ -1754,19 +1851,26 @@ mod tests {
         ));
     }
 
-    const ALIAS_SCHEMA: ParamSchema = ParamSchema::Object {
-        properties: &[
-            ("path", &STR_PRIM, true, &["file_path"], ""),
-            ("content", &STR_PRIM, true, &[], ""),
-        ],
-        extra: false,
-        description: "",
-    };
+    fn alias_schema() -> ParamSchema {
+        ParamSchema::Object {
+            properties: vec![
+                prop_aliased(
+                    "path",
+                    prim(ParamKind::String),
+                    true,
+                    vec!["file_path".to_owned()],
+                ),
+                prop("content", prim(ParamKind::String), true),
+            ],
+            extra: false,
+            description: String::new(),
+        }
+    }
 
     #[test_case(json!({"file_path": "/x", "content": "hi"}), "/x" ; "alias_resolves_to_canonical")]
     #[test_case(json!({"path": "/real", "file_path": "/alias", "content": "hi"}), "/real" ; "canonical_wins_over_alias")]
     fn alias_resolution(input: Value, expected_path: &str) {
-        let out = validate(&ALIAS_SCHEMA, input).unwrap();
+        let out = validate(&alias_schema(), input).unwrap();
         assert_eq!(out["path"], expected_path);
     }
 
@@ -1784,7 +1888,7 @@ mod tests {
             .unwrap()
             .extend(alias_field.as_object().unwrap().clone());
         let schema = try_from_json(&schema_json).unwrap();
-        assert!(validate(schema, input).is_ok());
+        assert!(validate(&schema, input).is_ok());
     }
 
     #[test_case(json!({"type": "string"}) ; "type_string_root")]
