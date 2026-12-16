@@ -14529,3 +14529,17 @@ fn a_plugin_invisible_separator_before_the_at_still_taints(sep: char) {
         sep as u32
     );
 }
+
+/// Strays whose receipt never lands must not hold whole tool outputs for the
+/// rest of the session: both maps evict the oldest keys past the warm cap.
+#[test]
+fn early_finals_and_tool_parts_are_bounded() {
+    let mut app = test_app();
+    for i in 0..32 {
+        let id = format!("call-{i}");
+        app.early_finals.insert(id.clone(), slow_tool_done(&id, false));
+        app.tool_parts.insert(id, Vec::new());
+    }
+    assert!(app.early_finals.len() <= 16);
+    assert!(app.tool_parts.len() <= 16);
+}

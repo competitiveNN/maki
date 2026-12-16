@@ -22,12 +22,13 @@ pub(crate) mod tests;
 mod typeahead;
 pub(crate) mod view;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::ops::{Deref, DerefMut};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -79,7 +80,7 @@ use maki_lua::{
     BuiltinAction, ChatItem, EventHandle, HintReader, HintSnapshot, InputDecorate, InputEdit,
     InputMarks, InputMode, InputRule, InputRulesReader, InputSnapshot, InputSubmit, Key,
     KeymapReader, LuaCommandReader, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission,
-    PluginReach, WinView, is_reserved,
+    PluginReach, WARM_TOOL_CAP, WinView, is_reserved,
 };
 use maki_providers::models_cache::ModelList;
 use maki_providers::{ContentBlock, Message, Model, ThinkingConfig};
@@ -626,6 +627,70 @@ pub enum Msg {
     Agent(Box<Envelope>),
 }
 
+/// A [`HashMap`] bounded to the `cap` newest keys. Past the cap, `insert`
+/// evicts the oldest key still in the map, so a long-lived map cannot retain
+/// values for entries nobody looks at any more. Reads go through `Deref`.
+pub(super) struct BoundedMap<K, V> {
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+    cap: usize,
+}
+
+impl<K: Clone + Eq + std::hash::Hash, V> BoundedMap<K, V> {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            cap: WARM_TOOL_CAP,
+        }
+    }
+
+    /// Inserts, evicting the oldest key past the cap.
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let out = self.map.insert(key.clone(), value);
+        self.order.push_back(key.clone());
+        while self.map.len() > self.cap {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+        out
+    }
+
+    fn remove<Q: ?Sized + Eq + std::hash::Hash>(&mut self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        let out = self.map.remove(key);
+        self.order.retain(|k| k.borrow() != key);
+        out
+    }
+
+    fn retain(&mut self, f: impl FnMut(&K, &mut V) -> bool) {
+        self.map.retain(f);
+        self.order.retain(|k| self.map.contains_key(k));
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
+impl<K, V> Deref for BoundedMap<K, V> {
+    type Target = HashMap<K, V>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl<K, V> DerefMut for BoundedMap<K, V> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.map
+    }
+}
+
 /// `--exit-on-done`: the end of a turn exits the app.
 struct ExitOnDone {
     /// How long a successful exit waits for background work, `None` for not
@@ -695,12 +760,14 @@ pub struct App {
     pub(crate) computer_in_use: bool,
     pub(super) background_moves: BackgroundMoves,
     /// Final results of moved calls whose receipt has not landed yet. The two
-    /// travel on different channels, and the receipt opens the tab.
-    pub(super) early_finals: HashMap<String, AgentEvent>,
+    /// travel on different channels, and the receipt opens the tab. Bounded to
+    /// the newest [`WARM_TOOL_CAP`] so a backlog of strays cannot hold whole
+    /// tool outputs.
+    pub(super) early_finals: BoundedMap<String, AgentEvent>,
     /// The last parts each call reported, by call id. Kept from the first
     /// report, since a call reports before it moves and `/tasks` lists the
-    /// parts only after.
-    pub(super) tool_parts: HashMap<String, Vec<ToolPart>>,
+    /// parts only after. Bounded like [`Self::early_finals`].
+    pub(super) tool_parts: BoundedMap<String, Vec<ToolPart>>,
 
     pub(crate) storage: StateDir,
     /// The folder trust state this run was started with. Frozen at startup on
@@ -850,8 +917,8 @@ impl App {
             background_elsewhere: 0,
             computer_in_use: true,
             background_moves: BackgroundMoves::default(),
-            early_finals: HashMap::new(),
-            tool_parts: HashMap::new(),
+            early_finals: BoundedMap::new(),
+            tool_parts: BoundedMap::new(),
             storage,
             trust: TrustState::Inert,
             usage_slot: Arc::new(ArcSwapOption::empty()),
