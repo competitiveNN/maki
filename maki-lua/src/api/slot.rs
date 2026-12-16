@@ -14,6 +14,7 @@ use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
 
 use crate::api::tool::permission_keys;
 use crate::api::util::dispatch::{DepthGuard, Reentry, call_swallowing};
+use crate::api::util::{shrink_map, shrink_vec};
 use crate::plugin_permissions::{Ceiling, Permission, PluginPermissions, grant_hint};
 
 /// Slot names the host fires itself. A plugin declaring one would shadow a
@@ -143,13 +144,12 @@ impl SlotStore {
 
     pub fn clear_plugin(&mut self, plugin: &str) {
         for entry in self.slots.values_mut() {
-            entry.layers.retain(|l| l.plugin.as_ref() != plugin);
+            shrink_vec(&mut entry.layers, |l| l.plugin.as_ref() != plugin);
             if entry.owner.as_deref() == Some(plugin) {
                 entry.default = None;
             }
         }
-        self.slots
-            .retain(|_, e| e.owner.is_some() || !e.layers.is_empty());
+        shrink_map(&mut self.slots, |_, e| e.owner.is_some() || !e.layers.is_empty());
         self.publish();
     }
 
@@ -1228,4 +1228,44 @@ mod tests {
             "the index drops with the plugin that registered the layer"
         );
     }
+
+    #[test]
+    fn clear_plugin_releases_capacity_retain_left_idle() {
+        let lua = Lua::new();
+        let mut store = SlotStore::new(Arc::default());
+        let gone: Vec<&str> = vec!["gone"; 100];
+        let keeper: Vec<&str> = vec!["keeper"; 50];
+        for i in 0..2000 {
+            let layers = if i == 0 {
+                let mut layers: Vec<SlotLayer> = layer_set(&lua, &keeper);
+                layers.extend::<Vec<SlotLayer>>(layer_set(&lua, &gone));
+                layers
+            } else {
+                layer_set(&lua, &gone)
+            };
+            store.slots.insert(
+                format!("s{i}"),
+                SlotEntry {
+                    owner: (i == 0).then(|| Arc::from("keeper")),
+                    layers,
+                    ..Default::default()
+                },
+            );
+        }
+        let map_cap = store.slots.capacity();
+        let layer_cap = store.slots["s0"].layers.capacity();
+        store.clear_plugin("gone");
+        let map_after = store.slots.capacity();
+        let layer_after = store.slots["s0"].layers.capacity();
+        assert_eq!(store.slots.len(), 1, "only the owned entry survives");
+        assert!(
+            map_after * 2 < map_cap,
+            "map capacity {map_after} vs {map_cap} before"
+        );
+        assert!(
+            layer_after * 2 < layer_cap,
+            "layer capacity {layer_after} vs {layer_cap} before"
+        );
+    }
 }
+

@@ -10,6 +10,7 @@ use crate::api::keymap::KeymapWriter;
 use crate::api::slot::parse_capability;
 use crate::api::util::command::{BuiltinAction, UiAction, ui_send};
 use crate::api::util::pair::{Pair, err_pair, pair};
+use crate::api::util::shrink_vec;
 use crate::plugin_permissions::PluginReach;
 use crate::runtime::{ConfigScope, Narrowed, any_plugin_loaded, plugin_loaded, strip_traceback};
 
@@ -77,7 +78,7 @@ fn publish(lua: &Lua) {
 pub(crate) fn clear_plugin_actions(lua: &Lua, plugin: &str) {
     if let Some(mut store) = lua.app_data_mut::<ActionStore>() {
         store.0.retain(|_, entries| {
-            entries.retain(|entry| entry.plugin.as_ref() != plugin);
+            shrink_vec(entries, |entry| entry.plugin.as_ref() != plugin);
             !entries.is_empty()
         });
     }
@@ -260,7 +261,7 @@ fn register_action(
     }
     if let Some(mut store) = lua.app_data_mut::<ActionStore>() {
         let entries = store.0.entry(Arc::from(name.as_str())).or_default();
-        entries.retain(|entry| entry.plugin != plugin);
+        shrink_vec(entries, |entry| entry.plugin != plugin);
         entries.push(ActionEntry {
             plugin,
             reach,
@@ -594,5 +595,31 @@ mod tests {
             listed(&host),
             [(USER_ACTION.to_owned(), GLOBAL_INIT.to_owned())]
         );
+    }
+
+    /// The outer store is a `BTreeMap`, which has no shrink/capacity API, so
+    /// the test watches the inner vec the removal path reclaims.
+    #[test]
+    fn clear_plugin_releases_capacity_retain_left_idle() {
+        let lua = Lua::new();
+        let mut store = ActionStore::default();
+        for i in 0..1000 {
+            store.0.entry(Arc::from("owner.act")).or_default().push(ActionEntry {
+                plugin: if i % 2 == 0 { "gone".into() } else { "kept".into() },
+                reach: PluginReach::new(PluginPermissions::denied()),
+                callback: lua.create_function(|_, ()| Ok(())).unwrap(),
+            });
+        }
+        lua.set_app_data(store);
+        let before = lua
+            .app_data_ref::<ActionStore>()
+            .unwrap()
+            .0["owner.act"]
+            .capacity();
+        clear_plugin_actions(&lua, "gone");
+        let store = lua.app_data_ref::<ActionStore>().unwrap();
+        let (after, len) = (store.0["owner.act"].capacity(), store.0["owner.act"].len());
+        assert_eq!(len, 500);
+        assert!(after * 2 < before, "capacity {after} vs {before} before");
     }
 }

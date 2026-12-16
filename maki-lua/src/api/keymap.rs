@@ -13,6 +13,7 @@ use crate::api::action::ActionInfo;
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::TableExt;
 use crate::api::util::pair::{Pair, pair};
+use crate::api::util::shrink_vec;
 use crate::key::Key;
 use crate::plugin_permissions::{PluginPermissions, require};
 use crate::runtime::plugin_loaded;
@@ -496,8 +497,9 @@ impl KeymapStore {
         if !live.load(Ordering::Acquire) {
             return SetOutcome::Stale;
         }
-        self.bindings
-            .retain(|b| b.buffer.as_ref().is_none_or(|buf| buf.strong_count() > 0));
+        shrink_vec(&mut self.bindings, |b| {
+            b.buffer.as_ref().is_none_or(|buf| buf.strong_count() > 0)
+        });
         let buffer = &opts.buffer;
         if opts.unique
             && let Some(owner) = modes.iter().find_map(|&m| self.owner_of(key, m, buffer))
@@ -536,7 +538,7 @@ impl KeymapStore {
     /// Returns whether the caller had a binding to remove in any of {modes}.
     pub fn del(&mut self, key: Key, modes: &[InputMode], plugin: &str, buffer: &Scope) -> bool {
         let before = self.bindings.len();
-        self.bindings.retain(|b| {
+        shrink_vec(&mut self.bindings, |b| {
             !(b.plugin.as_ref() == plugin
                 && modes.iter().any(|&m| b.is_for(key, m, scope_ptr(buffer))))
         });
@@ -562,7 +564,7 @@ impl KeymapStore {
     /// for a load that is gone, which the `clear_plugin` that already ran will
     /// never clear. [`Self::revive`] is the one way back.
     pub fn clear_plugin(&mut self, plugin: &str) {
-        self.bindings.retain(|b| b.plugin.as_ref() != plugin);
+        shrink_vec(&mut self.bindings, |b| b.plugin.as_ref() != plugin);
         if let Some(live) = self.plugins.get(plugin) {
             live.store(false, Ordering::Release);
         }
@@ -574,7 +576,7 @@ impl KeymapStore {
     /// the old one. Anything the old load's stragglers published in between
     /// goes with it: those bindings are dead and belong to nothing.
     pub fn revive(&mut self, plugin: &str) {
-        self.bindings.retain(|b| b.plugin.as_ref() != plugin);
+        shrink_vec(&mut self.bindings, |b| b.plugin.as_ref() != plugin);
         self.plugins.remove(plugin);
     }
 
@@ -1512,5 +1514,36 @@ mod tests {
         let mode = reader.sync_mode(focused);
         assert_eq!(writer.mode.get(), mode);
         mode
+    }
+
+    #[test]
+    fn clear_plugin_releases_capacity_retain_left_idle() {
+        let lua = Lua::new();
+        let mut store = KeymapStore::new();
+        let keys: Vec<String> = (b'a'..=b'z')
+            .chain(b'A'..=b'Z')
+            .map(|c| (c as char).to_string())
+            .collect();
+        // One entry per key and mode; `set` replaces a plugin's own entry, so
+        // each (key, mode, plugin) triple is one binding.
+        let mut i = 0;
+        for key in &keys {
+            for mode in [MODE, InputMode::Insert] {
+                bind(
+                    &mut store,
+                    &lua,
+                    key,
+                    if i % 2 == 0 { "gone" } else { "kept" },
+                    &[mode],
+                    false,
+                );
+                i += 1;
+            }
+        }
+        let before = store.bindings.capacity();
+        store.clear_plugin("gone");
+        let after = store.bindings.capacity();
+        assert_eq!(store.bindings.len(), 52);
+        assert!(after * 2 < before, "capacity {after} vs {before} before");
     }
 }

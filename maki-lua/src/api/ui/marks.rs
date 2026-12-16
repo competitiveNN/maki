@@ -14,6 +14,7 @@ use regex::{Captures, Regex};
 use super::buf::{parse_line, parse_style};
 use super::syntax::SyntaxRule;
 use crate::api::util::convert::{TableExt, reject_unknown_fields, required};
+use crate::api::util::shrink_vec;
 
 /// A pushed mark says where it goes, while a rule's mark goes on each match.
 const PUSHED_MARK_FIELDS: &[&str] = &[
@@ -374,7 +375,7 @@ impl InputRuleStore {
 
     pub fn clear_plugin(&mut self, plugin: &str) {
         let before = self.rules.len();
-        self.rules.retain(|(owner, _, _)| &**owner != plugin);
+        shrink_vec(&mut self.rules, |(owner, _, _)| &**owner != plugin);
         if self.rules.len() != before {
             self.publish();
         }
@@ -554,5 +555,20 @@ mod tests {
 
         lua.load(r#"ui.input_rules({ ns = "a" })"#).exec().unwrap();
         assert_eq!(conceals(), [Some("2".into())]);
+    }
+
+    #[test]
+    fn clear_plugin_releases_capacity_retain_left_idle() {
+        let (mut store, _reader) = InputRuleStore::new();
+        for i in 0..1000 {
+            let rule = InputRule::Pattern(PatternRule::new("(x)", conceal("<$1>")).unwrap());
+            let owner = if i % 2 == 0 { "gone" } else { "kept" };
+            store.rules.push((Arc::from(owner), format!("ns{i}"), rule));
+        }
+        let before = store.rules.capacity();
+        store.clear_plugin("gone");
+        let after = store.rules.capacity();
+        assert_eq!(store.rules.len(), 500);
+        assert!(after * 2 < before, "capacity {after} vs {before} before");
     }
 }

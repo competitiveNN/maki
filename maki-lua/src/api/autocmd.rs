@@ -11,6 +11,7 @@ use crate::agent_autocmd::{MESSAGE_KEY, host_event_fields};
 use crate::api::session::message_table;
 use crate::api::util::convert::TableExt;
 use crate::api::util::dispatch::{DepthGuard, Reentry};
+use crate::api::util::{shrink_map, shrink_vec};
 use crate::plugin_permissions::{Permission, grant_hint};
 use crate::runtime::{quoted_list, run_detached, strip_traceback, warn_plugin_once};
 
@@ -41,16 +42,16 @@ impl AutocmdStore {
 
     pub fn remove(&mut self, id: u64) {
         for entries in self.listeners.values_mut() {
-            entries.retain(|e| e.id != id);
+            shrink_vec(entries, |e| e.id != id);
         }
-        self.listeners.retain(|_, v| !v.is_empty());
+        shrink_map(&mut self.listeners, |_, v| !v.is_empty());
     }
 
     pub fn clear_plugin(&mut self, plugin: &str) {
         for entries in self.listeners.values_mut() {
-            entries.retain(|e| e.plugin.as_ref() != plugin);
+            shrink_vec(entries, |e| e.plugin.as_ref() != plugin);
         }
-        self.listeners.retain(|_, v| !v.is_empty());
+        shrink_map(&mut self.listeners, |_, v| !v.is_empty());
     }
 }
 
@@ -535,5 +536,56 @@ mod tests {
     fn match_rule(patterns: Option<&[&str]>, fired: Option<&str>) -> bool {
         let owned = patterns.map(|ps| ps.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
         pattern_matches(owned.as_deref(), fired)
+    }
+
+    #[test]
+    fn remove_releases_capacity_retain_left_idle() {
+        let lua = Lua::new();
+        let mut store = AutocmdStore::default();
+        for i in 0..1000 {
+            store.register(
+                "evt".into(),
+                AutocmdEntry {
+                    id: i,
+                    callback: lua.create_function(|_, ()| Ok(())).unwrap(),
+                    plugin: "p".into(),
+                    once: false,
+                    patterns: None,
+                    reads_content: false,
+                },
+            );
+        }
+        let before = store.listeners["evt"].capacity();
+        // Only the vec shrink can be seen here: 999 live of 1000 is not idle.
+        assert_eq!(store.listeners["evt"].capacity(), before);
+        for id in 0..995 {
+            store.remove(id);
+        }
+        let after = store.listeners["evt"].capacity();
+        assert!(after * 2 < before, "capacity {after} vs {before} before");
+    }
+
+    #[test]
+    fn clear_plugin_releases_capacity_retain_left_idle() {
+        let lua = Lua::new();
+        let mut store = AutocmdStore::default();
+        for i in 0..1000 {
+            store.register(
+                "evt".into(),
+                AutocmdEntry {
+                    id: i,
+                    callback: lua.create_function(|_, ()| Ok(())).unwrap(),
+                    plugin: if i % 2 == 0 { "gone" } else { "kept" }.into(),
+                    once: false,
+                    patterns: None,
+                    reads_content: false,
+                },
+            );
+        }
+        let before = store.listeners["evt"].capacity();
+        store.clear_plugin("gone");
+        let after = store.listeners["evt"].capacity();
+        assert_eq!(store.listeners["evt"].len(), 500);
+        assert!(after * 2 < before, "capacity {after} vs {before} before");
     }
 }
