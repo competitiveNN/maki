@@ -23,15 +23,13 @@ use crate::api::util::convert::{TableExt, bytes_arg};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::loader::EventHandle;
 use crate::plugin_permissions::PluginPermissions;
-use crate::runtime::LUA_MEMORY_LIMIT;
-
 /// All plugins share one Lua heap, and callers often copy what they read. So a
 /// big read fails here with a clear error, before it can run some other tool
 /// out of memory.
-pub(crate) const MAX_READ_BYTES: u64 = LUA_MEMORY_LIMIT as u64 / 8;
+pub(crate) const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
 const _: () = assert!(
-    MAX_READ_BYTES == 64 * 1024 * 1024,
-    "the Lua API docs and plugin option descs say 64 MiB, change them too"
+    crate::runtime::LUA_MEMORY_LIMIT as u64 >= MAX_READ_BYTES * 4,
+    "the lua heap must dwarf one read"
 );
 const NON_UTF8_CONTENT_ERR: &str = "non-utf8 content; use read_bytes";
 const SCAN_CHUNK: usize = 64 * 1024;
