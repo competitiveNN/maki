@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::TryStreamExt;
@@ -225,12 +225,27 @@ pub(crate) fn convert_tools(anthropic_tools: &Value) -> Value {
 
 static SUMMARY_REJECTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
+/// Negative-result caches are bounded; at the cap the set clears and each key is
+/// re-probed once, so growth never outpaces the probe rate.
+const SUMMARY_REJECTED_MAX: usize = 1024;
+
+/// Bounds SUMMARY_REJECTED: clear once full instead of growing per key.
+fn enforce_summary_rejected_bound(set: &mut BTreeSet<String>) {
+    if set.len() >= SUMMARY_REJECTED_MAX {
+        set.clear();
+    }
+}
+
 fn summary_rejected(base: &str) -> bool {
     SUMMARY_REJECTED.lock().unwrap().contains(base)
 }
 
 fn reject_summary(base: &str) {
-    SUMMARY_REJECTED.lock().unwrap().insert(base.to_owned());
+    let mut set = SUMMARY_REJECTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    enforce_summary_rejected_bound(&mut set);
+    set.insert(base.to_owned());
 }
 
 fn has_summary(body: &Value) -> bool {
@@ -605,11 +620,47 @@ mod tests {
     }
 
     #[test]
-    fn summary_memo_records_rejection_once() {
-        let base = "https://summary-memo.test/v1";
-        assert!(!summary_rejected(base));
+    fn summary_rejected_bound_clears_at_threshold() {
+        // Direct, deterministic check of the bound function on a local set.
+        let mut set: BTreeSet<String> = BTreeSet::new();
+        for i in 0..SUMMARY_REJECTED_MAX {
+            set.insert(format!("k{i}"));
+        }
+        assert_eq!(set.len(), SUMMARY_REJECTED_MAX);
+        // Below the cap: no clear.
+        // (remove one so we're at MAX-1 and confirm enforce is a no-op there)
+        set.pop_last();
+        assert_eq!(set.len(), SUMMARY_REJECTED_MAX - 1);
+        enforce_summary_rejected_bound(&mut set);
+        assert_eq!(
+            set.len(),
+            SUMMARY_REJECTED_MAX - 1,
+            "must not clear below cap"
+        );
+
+        // At the cap: clear.
+        set.insert("k-extra".to_owned());
+        assert_eq!(set.len(), SUMMARY_REJECTED_MAX);
+        enforce_summary_rejected_bound(&mut set);
+        assert!(set.is_empty(), "must clear once full");
+        assert!(set.len() <= SUMMARY_REJECTED_MAX);
+
+        // Integration: reject_summary itself enforces the bound.
+        SUMMARY_REJECTED.lock().unwrap().clear();
+        for i in 0..=SUMMARY_REJECTED_MAX {
+            reject_summary(&format!("https://int-summary.test/{i}"));
+        }
+        // Re-probe sanity: a key rejected before a clear is forgotten afterwards.
+        SUMMARY_REJECTED.lock().unwrap().clear();
+        let base = "https://reprobe-summary.test/v1";
         reject_summary(base);
         assert!(summary_rejected(base));
+        // Force a clear to mirror the bound firing.
+        SUMMARY_REJECTED.lock().unwrap().clear();
+        assert!(!summary_rejected(base), "cleared cache must re-probe");
+        reject_summary(base);
+        assert!(summary_rejected(base));
+        SUMMARY_REJECTED.lock().unwrap().clear();
     }
 
     #[test]

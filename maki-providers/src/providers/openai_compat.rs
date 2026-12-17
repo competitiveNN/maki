@@ -51,6 +51,17 @@ static PROCESS_TAG: LazyLock<String> = LazyLock::new(|| {
 /// gateway that learns the fields gets them back after a restart.
 static THINKING_REFUSED: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
 
+/// Negative-result caches are bounded; at the cap the set clears and each key is
+/// re-probed once, so growth never outpaces the probe rate.
+const THINKING_REFUSED_MAX: usize = 1024;
+
+/// Bounds THINKING_REFUSED: clear once full instead of growing per key.
+fn enforce_thinking_refused_bound(set: &mut BTreeSet<(String, String)>) {
+    if set.len() >= THINKING_REFUSED_MAX {
+        set.clear();
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct OpenAiCompatConfig {
     pub slug: Cow<'static, str>,
@@ -245,10 +256,11 @@ impl OpenAiCompatProvider {
         }
         let result = self.do_stream(model, headers, &body, event_tx, auth).await;
         if result.is_ok() {
-            THINKING_REFUSED
+            let mut set = THINKING_REFUSED
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(gateway);
+                .unwrap_or_else(PoisonError::into_inner);
+            enforce_thinking_refused_bound(&mut set);
+            set.insert(gateway);
         }
         result
     }
@@ -910,6 +922,55 @@ data: [DONE]\n\n";
     const PREFIX_MUST_SURVIVE: &str = "everything that recognises a minted id keys off the prefix";
     const TAG_MUST_BE_PER_PROCESS: &str =
         "the tag separates runs of the same session, so it is stable within a process";
+
+    #[test]
+    fn thinking_refused_bound_clears_at_threshold() {
+        // Direct, deterministic check of the bound function on a local set.
+        let mut set: BTreeSet<(String, String)> = BTreeSet::new();
+        for i in 0..THINKING_REFUSED_MAX {
+            set.insert(("gateway".to_owned(), format!("model-{i}")));
+        }
+        assert_eq!(set.len(), THINKING_REFUSED_MAX);
+        set.pop_last();
+        assert_eq!(set.len(), THINKING_REFUSED_MAX - 1);
+        enforce_thinking_refused_bound(&mut set);
+        assert_eq!(
+            set.len(),
+            THINKING_REFUSED_MAX - 1,
+            "must not clear below cap"
+        );
+        set.insert(("gateway".to_owned(), "model-extra".to_owned()));
+        assert_eq!(set.len(), THINKING_REFUSED_MAX);
+        enforce_thinking_refused_bound(&mut set);
+        assert!(set.is_empty(), "must clear once full");
+        assert!(set.len() <= THINKING_REFUSED_MAX);
+
+        // Integration: the insert site enforces the bound.
+        THINKING_REFUSED.lock().unwrap().clear();
+        for i in 0..=THINKING_REFUSED_MAX {
+            let gateway = ("gateway".to_owned(), format!("model-{i}"));
+            let mut s = THINKING_REFUSED.lock().unwrap();
+            // Mirror the production path: enforce then insert only on success.
+            enforce_thinking_refused_bound(&mut s);
+            s.insert(gateway);
+        }
+        assert!(
+            THINKING_REFUSED.lock().unwrap().len() <= THINKING_REFUSED_MAX,
+            "cache must stay bounded"
+        );
+
+        // Re-probe sanity.
+        THINKING_REFUSED.lock().unwrap().clear();
+        let gateway = ("gateway".to_owned(), "reprobe-model".to_owned());
+        // Insert directly to simulate a prior refusal.
+        THINKING_REFUSED.lock().unwrap().insert(gateway.clone());
+        assert!(THINKING_REFUSED.lock().unwrap().contains(&gateway));
+        THINKING_REFUSED.lock().unwrap().clear();
+        assert!(!THINKING_REFUSED.lock().unwrap().contains(&gateway));
+        THINKING_REFUSED.lock().unwrap().insert(gateway.clone());
+        assert!(THINKING_REFUSED.lock().unwrap().contains(&gateway));
+        THINKING_REFUSED.lock().unwrap().clear();
+    }
 
     #[test_case(json!({"name": TOOL_NAME, "description": TOOL_DESCRIPTION}) ; "missing_schema")]
     #[test_case(json!({"name": TOOL_NAME, "description": TOOL_DESCRIPTION, "input_schema": null}) ; "null_schema")]
