@@ -14,6 +14,12 @@ const STALE_READ_MSG: &str = "file changed since last read";
 /// so the map is bounded by construction instead of by a drop hook.
 const LOCK_PRUNE_AT: usize = 512;
 
+/// Past this size the `seen` map drops entries for gone files, and clears
+/// entirely if still over. Clearing is fail-open like a missing entry (the
+/// next edit is not checked stale), never a stale-accept, and the read path
+/// re-records on every read.
+const SEEN_PRUNE_AT: usize = 1024;
+
 /// Past this size a file is tracked by mtime alone, so recording a read of a
 /// huge file never costs a full pass over it.
 const DIGEST_MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -64,11 +70,31 @@ fn get_mtime(path: &Path) -> Option<SystemTime> {
 }
 
 fn content_digest(path: &Path) -> Option<ContentDigest> {
-    let small = fs::metadata(path).ok()?.len() <= DIGEST_MAX_BYTES;
-    small
-        .then(|| fs::read(path).ok())
-        .flatten()
-        .map(|content| Sha256::digest(content).into())
+    if fs::metadata(path).ok()?.len() > DIGEST_MAX_BYTES {
+        return None;
+    }
+    // Streamed, so a 4MiB read never holds a whole-file buffer transiently.
+    let file = fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let read = std::io::Read::read(&mut reader, &mut buf).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Some(hasher.finalize().into())
+}
+
+/// Drop entries whose file is gone; clear the rest only if still full. Both
+/// steps only lose staleness checks, never accept a stale read.
+fn prune_seen(map: &mut HashMap<FileKey, Seen>) {
+    map.retain(|key, _| key.as_path().exists());
+    if map.len() >= SEEN_PRUNE_AT {
+        map.clear();
+    }
 }
 
 impl Seen {
@@ -147,7 +173,11 @@ impl FileAccess {
     pub fn record_read(&self, key: &FileKey) {
         match Seen::now(key.as_path()) {
             Some(seen) => {
-                self.seen.lock().unwrap().insert(key.clone(), seen);
+                let mut map = self.seen.lock().unwrap();
+                if map.len() >= SEEN_PRUNE_AT {
+                    prune_seen(&mut map);
+                }
+                map.insert(key.clone(), seen);
             }
             None => warn!(
                 path = %key.as_path().display(),
@@ -276,5 +306,66 @@ mod tests {
             drop(access.acquire(&key).await);
         }
         assert!(access.locks.lock().unwrap().len() <= LOCK_PRUNE_AT);
+    }
+
+    #[test]
+    fn seen_prune_drops_gone_files_and_clears_when_still_full() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut map = HashMap::new();
+        for i in 0..SEEN_PRUNE_AT {
+            let path = dir.path().join(format!("{i}.rs"));
+            fs::write(&path, CONTENT).unwrap();
+            map.insert(FileKey::new(&path), Seen::now(&path).unwrap());
+        }
+        for i in 0..SEEN_PRUNE_AT / 2 {
+            fs::remove_file(dir.path().join(format!("{i}.rs"))).unwrap();
+        }
+        prune_seen(&mut map);
+        assert_eq!(map.len(), SEEN_PRUNE_AT - SEEN_PRUNE_AT / 2);
+
+        for i in SEEN_PRUNE_AT / 2..SEEN_PRUNE_AT {
+            fs::remove_file(dir.path().join(format!("{i}.rs"))).unwrap();
+        }
+        prune_seen(&mut map);
+        assert!(map.is_empty());
+    }
+
+    /// A cleared `seen` map is fail-open like a never-read file: the next
+    /// edit is not refused, even if the file changed in between.
+    #[test]
+    fn cleared_seen_allows_the_edit_without_a_stale_check() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(FILE);
+        fs::write(&path, CONTENT).unwrap();
+        let key = FileKey::new(&path);
+
+        let access = FileAccess::default();
+        access.record_read(&key);
+        foreign_edit(&path);
+        assert!(access.check_before_edit(&key).is_err());
+
+        access.seen.lock().unwrap().clear();
+        assert!(access.check_before_edit(&key).is_ok());
+    }
+
+    #[test]
+    fn streamed_digest_matches_a_whole_file_read_and_honours_the_size_cap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(FILE);
+        let content = b"maki digest sample\n".repeat(5000);
+        fs::write(&path, &content).unwrap();
+        assert_eq!(content_digest(&path), Some(Sha256::digest(&content[..]).into()));
+
+        fs::write(&path, b"changed").unwrap();
+        assert_ne!(
+            content_digest(&path),
+            Some(Sha256::digest(&content[..]).into())
+        );
+
+        File::create(&path)
+            .unwrap()
+            .set_len(DIGEST_MAX_BYTES + 1)
+            .unwrap();
+        assert_eq!(content_digest(&path), None);
     }
 }

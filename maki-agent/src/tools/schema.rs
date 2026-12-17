@@ -29,9 +29,12 @@ const UNKNOWN_KEYS_MAX: usize = 3;
 /// Keyed by the schema's JSON text, not `Value` equality, which ignores key
 /// order, so a hit always hands the model the property order the plugin wrote.
 /// Owned schemas only, so a reload drops the previous tree instead of leaking
-/// it; the map itself is the last owner.
+/// it; the map itself is the last owner. Bounded: past [`SCHEMAS_MAX`], clear
+/// and rebuild on demand -- callers hold owned `Arc`s, so nothing borrows the
+/// map's residency.
 static SCHEMAS: LazyLock<Mutex<HashMap<String, Arc<ParamSchema>>>> =
     LazyLock::new(Mutex::default);
+const SCHEMAS_MAX: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParamKind {
@@ -210,7 +213,11 @@ pub fn to_json_schema(s: &ParamSchema) -> Value {
 /// tree instead of leaking it. A broken schema is not cached and fails on
 /// every load.
 pub fn try_from_json(v: &Value) -> Result<Arc<ParamSchema>, String> {
-    match SCHEMAS.lock().unwrap().entry(v.to_string()) {
+    let mut cache = SCHEMAS.lock().unwrap();
+    if cache.len() >= SCHEMAS_MAX {
+        cache.clear();
+    }
+    match cache.entry(v.to_string()) {
         Entry::Occupied(cached) => Ok(Arc::clone(cached.get())),
         Entry::Vacant(slot) => {
             let schema = build_schema(v)?;
@@ -1747,6 +1754,36 @@ mod tests {
         let broken = json!({ "type": "array" });
         assert_eq!(try_from_json(&broken).unwrap_err(), ARRAY_MISSING_ITEMS);
         assert_eq!(try_from_json(&broken).unwrap_err(), ARRAY_MISSING_ITEMS);
+    }
+
+    /// Past `SCHEMAS_MAX` entries the cache clears itself; rebuild-on-demand
+    /// is the whole safety story, since callers own their `Arc`s.
+    #[test]
+    fn try_from_json_cache_stays_bounded() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap();
+        let probe = json!({ "description": "bound probe" });
+        // Two passes: concurrent tests keep inserting, so only a full second
+        // pass guarantees the bound is crossed and the cache cleared.
+        for pass in 0..2 {
+            for i in 0..SCHEMAS_MAX {
+                let v = if pass == 0 && i == SCHEMAS_MAX - 1 {
+                    probe.clone()
+                } else {
+                    json!({ "description": format!("bound filler {pass}-{i}") })
+                };
+                try_from_json(&v).unwrap();
+            }
+        }
+        // The map is now at the bound, so one more insert must clear first:
+        // the probe entry can never come back on its own.
+        let after = json!({ "description": "after the bound" });
+        try_from_json(&after).unwrap();
+        let cache = SCHEMAS.lock().unwrap();
+        assert!(
+            !cache.contains_key(&probe.to_string()),
+            "crossing the bound must clear the cache"
+        );
+        assert!(cache.contains_key(&after.to_string()));
     }
 
     #[test_case(json!({}) ; "empty_schema")]
