@@ -485,15 +485,22 @@ pub fn invalidate_for(path: &Path) {
 /// because the stale entry earns nothing over a re-walk.
 pub fn release_idle() {
     let mut roots = lock(&INDEXES);
+    let released = retain_idle(&mut roots);
+    if released > 0 {
+        debug!(released, "file index released");
+    }
+}
+
+/// Drops the entries no reader holds and no walk is running, and returns how
+/// many went. Local to {roots}, so tests can pin the rule without touching
+/// the registry its parallel siblings are reading.
+fn retain_idle(roots: &mut Vec<FileIndex>) -> usize {
     let before = roots.len();
     roots.retain(|index| {
         index.shared.readers.load(Ordering::Acquire) != 0
             || lock(&index.shared.walk).running
     });
-    if roots.len() == before {
-        return;
-    }
-    debug!(released = before - roots.len(), "file index released");
+    before - roots.len()
 }
 
 /// A root nobody is reading any more is dropped once the registry is over
@@ -1387,15 +1394,6 @@ mod tests {
         ranked.items.into_iter().map(|m| m.path).collect()
     }
 
-
-    /// A root that is on disk but not in the registry: the walk is stopped at
-    /// exactly [`FileIndex::cancel`], so its corpus stays fresh for a test that
-    /// drives the rest of the lifecycle by hand.
-
-    /// `detached` indexes skip the walk and `refresh`, so they are what a
-    /// released index has to be asked with: the walk is what makes a re-walk
-    /// observable here.
-
     fn ranked(index: &FileIndex, query: &str, limit: usize) -> Vec<String> {
         walked(index);
         paths(ask(index, query, limit, false))
@@ -2190,6 +2188,7 @@ mod tests {
     }
 
     /// The signal a plugin waits on instead of polling. One per walk that
+    /// ends, not one per batch, and it says how much of the tree it got.
     #[test]
     fn a_walk_that_lands_tells_the_host_once() {
         let dir = tree(&["a.rs", "b.rs"]);
@@ -2234,12 +2233,51 @@ mod tests {
         assert!(corpus.iter().eq(["a.rs"]), "the walk's own list, untouched");
     }
 
-    /// A walk that finished with nobody reading the tree holds it in the
-    /// registry forever, and the registry is a `Mutex<Vec<FileIndex>>` of
-    /// `Arc<Shared>`: dropping the entry drops the corpus with it. A re-walk
-    /// has to work for whoever asks next, so the ask has to be a real one.
+    /// The release rule is a predicate over a local vec, so it is pinned
+    /// without disturbing the roots parallel tests are holding.
+    #[test]
+    fn retain_idle_drops_a_finished_root_nobody_reads() {
+        let index = FileIndex::detached(DETACHED_ROOT);
+        index.extend(vec!["a.rs".to_owned()], true);
+        let mut roots = vec![index];
+        assert_eq!(retain_idle(&mut roots), 1);
+        assert!(roots.is_empty());
+    }
+
+    #[test]
+    fn retain_idle_keeps_a_root_a_reader_holds() {
+        let index = FileIndex::detached(DETACHED_ROOT);
+        index.extend(vec!["a.rs".to_owned()], true);
+        let _reader = index.clone().reader();
+        let mut roots = vec![index];
+        assert_eq!(retain_idle(&mut roots), 0);
+        assert_eq!(roots.len(), 1);
+    }
+
+    #[test]
+    fn retain_idle_keeps_a_root_with_a_walk_in_flight() {
+        let index = FileIndex::detached(DETACHED_ROOT);
+        index.extend(vec!["a.rs".to_owned()], true);
+        walking(&index);
+        let mut roots = vec![index];
+        assert_eq!(retain_idle(&mut roots), 0);
+        assert_eq!(roots.len(), 1);
+    }
+
+    /// The registry path end to end: a finished, unread root leaves
+    /// `INDEXES`, and the next ask for it is a real re-walk rather than a hit
+    /// on the dropped corpus. Every root that already exists is pinned with a
+    /// reader first, so the release can only touch this test's own, and the
+    /// lock keeps the release tests away from each other.
     #[test]
     fn release_idle_drops_an_unread_finished_index() {
+        static RELEASE_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = lock(&RELEASE_TEST_LOCK);
+        let pins: Vec<FileReader> = lock(&INDEXES)
+            .iter()
+            .map(|i| i.clone().reader())
+            .collect();
+
         let dir = tree(&["a.rs", "sub/b.rs"]);
         let root = dir.path().canonicalize().unwrap();
         let index = file_index(&root);
@@ -2247,8 +2285,7 @@ mod tests {
         assert_eq!(old.len(), 3, "the walk finished first");
 
         let shared = Arc::clone(&index.shared);
-        // No reader is held, so `readers` is back to zero, and the walk is
-        // done. The root has to go with the registry entry.
+        // No reader is held on this root, and the walk is done.
         assert_eq!(shared.readers.load(Ordering::Acquire), 0);
         assert!(!lock(&shared.walk).running);
         let old_corpus = Arc::clone(&old);
@@ -2264,8 +2301,7 @@ mod tests {
         }
 
         // Asking for the root again walks it: no entry is found, so this is a
-        // re-walk and not a hit on the old corpus. The guard above is dropped
-        // first, because the lookup takes the same registry.
+        // re-walk and not a hit on the old corpus.
         let again = file_index(&root);
         let corpus = walked(&again);
         assert!(
@@ -2274,60 +2310,6 @@ mod tests {
         );
         assert_eq!(corpus.len(), 3, "the re-walk found the whole tree");
         assert_eq!(corpus.iter().filter(|p| *p == "sub/b.rs").count(), 1);
-    }
-
-    #[test]
-    fn release_idle_keeps_an_index_that_something_is_reading() {
-        let dir = tree(&["a.rs"]);
-        let root = dir.path().canonicalize().unwrap();
-        let index = file_index(&root);
-        walked(&index);
-        let reader = index.clone().reader();
-        let shared = Arc::clone(&index.shared);
-
-        release_idle();
-
-        {
-            let held = lock(&INDEXES);
-            let held = held
-                .iter()
-                .find(|i| Arc::ptr_eq(&i.shared, &shared))
-                .expect("a held reader keeps its root in the registry")
-                .shared
-                .clone();
-            assert!(Arc::ptr_eq(&held, &shared));
-            assert_eq!(reader.corpus().len(), 1, "and the reader still answers");
-        }
-
-        drop(reader);
-        release_idle();
-        assert!(
-            lock(&INDEXES)
-                .iter()
-                .all(|i| !Arc::ptr_eq(&i.shared, &shared)),
-            "the last reader leaving is what releases it"
-        );
-    }
-
-    #[test]
-    fn release_idle_keeps_an_index_that_is_still_walking() {
-        let dir = tree(&["a.rs", "sub/b.rs"]);
-        let index = file_index(dir.path());
-        walked(&index);
-        let shared = Arc::clone(&index.shared);
-        walking(&index);
-
-        release_idle();
-
-        {
-            let held = lock(&INDEXES);
-            let held = held
-                .iter()
-                .find(|i| Arc::ptr_eq(&i.shared, &shared))
-                .expect("a walk in flight keeps its root in the registry")
-                .shared
-                .clone();
-            assert!(lock(&held.walk).running, "it is still walking");
-        }
+        drop(pins);
     }
 }
