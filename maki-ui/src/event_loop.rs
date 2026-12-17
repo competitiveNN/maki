@@ -1295,6 +1295,7 @@ impl<'t> EventLoop<'t> {
         {
             use std::sync::atomic::{AtomicU64, Ordering};
             static LAST_TRIM: AtomicU64 = AtomicU64::new(0);
+            static LAST_RELEASE: AtomicU64 = AtomicU64::new(0);
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1305,6 +1306,11 @@ impl<'t> EventLoop<'t> {
                 unsafe {
                     libc::malloc_trim(0);
                 }
+            }
+            let last = LAST_RELEASE.load(Ordering::Relaxed);
+            if now - last >= 60 {
+                LAST_RELEASE.store(now, Ordering::Relaxed);
+                maki_agent::release_idle();
             }
         }
     }
