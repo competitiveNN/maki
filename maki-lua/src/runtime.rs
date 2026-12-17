@@ -211,12 +211,16 @@ pub(crate) const LUA_MEMORY_LIMIT: usize = 320 * 1024 * 1024;
 /// ~50% over live instead of ~100%, so RSS tracks live use more closely.
 /// Step multiplier 300 stays inside Luau's recommended range for goal 150
 /// ([200,300]) so the collector keeps up with allocation bursts.
+/// 140, not 120: a lower goal only makes Luau's own cycle trigger earlier,
+/// i.e. more full cycles (more rescans of a mostly-live heap). The pacer's
+/// collect trigger already bounds idle dead heap to the headroom, so the
+/// extra goal pressure would buy no RSS.
 const LUA_GC_GOAL_PERCENT: i32 = 140;
 const LUA_GC_STEP_MULTIPLIER: i32 = 300;
 /// Hard cap on idle dead heap above the live floor between forced full
 /// collects. The old quarter-of-384MB rule left ~96MB idle when live use
-/// was small; 16MB bounds retained garbage without rescanning a big
-/// all-live heap on every op.
+/// was small; the 4MB headroom bounds retained garbage without rescanning
+/// a big all-live heap on every op.
 const GC_PRESSURE_HEADROOM: usize = 4 * 1024 * 1024;
 /// Moved calls a chat may have running at once, whatever moved them.
 pub(crate) const MAX_BACKGROUND_TASKS: usize = 16;
@@ -3036,7 +3040,7 @@ impl GcPacer {
 
 /// Heap size above which the pacer collects: live floor plus a fixed
 /// headroom, capped by a quarter of remaining limit. This bounds idle dead
-/// garbage to ~16MB in the common small-live case while preserving the
+/// garbage to ~4MB in the common small-live case while preserving the
 /// "big all-live heap is not rescanned per op" property.
 fn pressure_mark(live: usize, limit: usize) -> usize {
     let room = limit.saturating_sub(live);
@@ -5153,6 +5157,7 @@ async fn dispatch_async(
     };
     let mut jobs_changed = with_jobs(lua, |store| store.subscribe());
     if with_jobs(lua, |store| store.is_empty(&owner)) {
+        lua.expire_registry_values();
         lua.gc_collect().ok();
         return late_finish(&mut finish_rx).await;
     }
