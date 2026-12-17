@@ -142,10 +142,8 @@ async fn read_file(path: PathBuf, max_bytes: u64) -> IoResult<FileData> {
         // anonymous allocation is the one copy the VM makes at the boundary. A
         // zero reported size (an empty file, or a stream like /dev/zero) skips
         // the mapping so the read-and-limit path below still applies.
-        if size > 0 {
-            if let Ok(mmap) = unsafe { Mmap::map(&file) } {
-                return Ok(FileData::Mapped(mmap));
-            }
+        if size > 0 && let Ok(mmap) = unsafe { Mmap::map(&file) } {
+            return Ok(FileData::Mapped(mmap));
         }
 
         // Files can grow, and some streams report a size of zero.
