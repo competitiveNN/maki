@@ -6275,6 +6275,11 @@ pub fn spawn(
                         Request::ClearPlugin { plugin, reply } => {
                             drain_barrier(&rt.lua, &gate, &mut spawn_rx).await;
                             rt.clear_plugin(&plugin);
+                            // Explicit unload has no turn-end GC, so the dropped
+                            // RegistryKeys and the plugin's module graph stay
+                            // pinned until session end. drain_barrier above
+                            // guarantees no handler or guard is still live.
+                            collect_turn_garbage(&rt.lua);
                             // The explicit unload: the one place a package's
                             // grant is released.
                             maki_providers::plugin::release_granted(&plugin);
