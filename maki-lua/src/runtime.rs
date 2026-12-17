@@ -121,6 +121,12 @@ const GATE_SLOTS_OPEN: &str = "the inflight gate never closes";
 /// by the request, so eviction only costs latency, never correctness.
 /// The UI reuses this cap for how many finished bufs it keeps watching.
 pub const WARM_TOOL_CAP: usize = 8;
+/// Aggregate line budget across all warm tools. The count cap alone lets a
+/// handful of huge outputs (e.g. a multi-megabyte `bash` dump) pin their root
+/// bufs for the whole session; this evicts oldest once retained lines exceed
+/// the budget, while keeping at least the newest entry. Clicks that miss fall
+/// back to restore, so this only costs latency.
+const WARM_TOOL_LINES_BUDGET: usize = 200_000;
 const GC_STEP_INTERVAL: usize = 4;
 /// Only sets how fast the one-shot interrupt is re-armed after it fires, so
 /// the kill still lands within a poll of [`KILL_GRACE`]. The thread ticks even
@@ -1492,6 +1498,9 @@ async fn expire_to_background(
 struct WarmTool {
     id: String,
     handle: TaskHandle,
+    /// Root buf line count at warm time; drives the aggregate byte/lines
+    /// eviction budget without re-locking the handle.
+    lines: usize,
     _claim: Arc<BufsClaim>,
 }
 
@@ -3045,6 +3054,13 @@ impl GcPacer {
 fn pressure_mark(live: usize, limit: usize) -> usize {
     let room = limit.saturating_sub(live);
     live + room.min(GC_PRESSURE_HEADROOM).min(room / 4)
+}
+
+/// Whether the oldest warm tool must be evicted: over the count cap, or over
+/// the aggregate lines budget with more than the single newest entry present
+/// (so the just-warmed tool is never immediately evicted).
+fn should_evict_warm(count: usize, total_lines: usize) -> bool {
+    count > WARM_TOOL_CAP || (count > 1 && total_lines > WARM_TOOL_LINES_BUDGET)
 }
 
 /// Caps concurrent coroutines to avoid blowing the Lua stack.
@@ -5914,6 +5930,7 @@ async fn run_tool_call(
         // Warming a tool the UI never watches is harmless because its
         // clicks arrive as restore requests, which evict the entry.
         if let Some(root) = resolve_root_buf(&handle) {
+            let root_lines = root.len();
             // A fresh cell, because the original's cancel token and
             // deadline are stale: the watchdog interrupt would use them to
             // kill warm clicks.
@@ -5923,9 +5940,13 @@ async fn run_tool_call(
             warm.push_back(WarmTool {
                 id: id.clone(),
                 handle: Arc::new(Mutex::new(cell)),
+                lines: root_lines,
                 _claim: scope.bufs_claim(),
             });
-            if warm.len() > WARM_TOOL_CAP {
+            // Count cap, plus an aggregate lines budget so a few huge outputs
+            // cannot pin their bufs for the whole session. Always keep the
+            // newest entry (the one just warmed); evict oldest first.
+            while should_evict_warm(warm.len(), warm.iter().map(|w| w.lines).sum::<usize>()) {
                 warm.pop_front();
             }
         }
@@ -7056,6 +7077,44 @@ mod tests {
     #[test_case(600 * 1024 * 1024, 320 * 1024 * 1024, 600 * 1024 * 1024 ; "over_limit_does_not_grow_mark")]
     fn pressure_mark_bounds_idle_garbage(live: usize, limit: usize, expected: usize) {
         assert_eq!(pressure_mark(live, limit), expected);
+    }
+
+    #[test]
+    fn warm_eviction_count_cap() {
+        // Under both caps, nothing is evicted.
+        assert!(!should_evict_warm(1, 100));
+        assert!(!should_evict_warm(WARM_TOOL_CAP, WARM_TOOL_LINES_BUDGET));
+        // One over the count cap evicts oldest.
+        assert!(should_evict_warm(WARM_TOOL_CAP + 1, 100));
+    }
+
+    #[test]
+    fn warm_eviction_lines_budget_keeps_newest() {
+        // A single huge newest entry is kept (count == 1 guard), even over budget.
+        assert!(!should_evict_warm(1, WARM_TOOL_LINES_BUDGET + 1));
+        // Two entries over the aggregate budget evict oldest.
+        assert!(should_evict_warm(2, WARM_TOOL_LINES_BUDGET + 1));
+        // Budget not exceeded: no eviction even with multiple entries.
+        assert!(!should_evict_warm(2, WARM_TOOL_LINES_BUDGET));
+    }
+
+    #[test]
+    fn warm_eviction_budget_drains_oversized_queue() {
+        // Simulate the push loop: many huge bufs should drain until the
+        // aggregate fits the budget, not retain all WARM_TOOL_CAP entries.
+        let each = WARM_TOOL_LINES_BUDGET / 2 + 1;
+        let mut retained: Vec<usize> = Vec::new();
+        for _ in 0..WARM_TOOL_CAP {
+            retained.push(each);
+            while should_evict_warm(retained.len(), retained.iter().sum()) {
+                retained.remove(0);
+            }
+        }
+        assert!(retained.len() <= 2, "huge bufs drain to newest few");
+        assert!(
+            retained.iter().sum::<usize>() <= WARM_TOOL_LINES_BUDGET + each,
+            "aggregate is bounded"
+        );
     }
 
     #[test]
