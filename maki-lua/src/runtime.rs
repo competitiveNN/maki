@@ -1679,8 +1679,9 @@ impl BundledModules {
 /// get faster too.
 ///
 /// Entries carry the plugin that owns the chunk: a queued `Function` keeps
-/// its chunk's upvalues alive, and an unloaded plugin's chunk upvalues (which
-/// can be megabytes) must not outlive the unload.
+/// the chunk's proto and its env (the plugin env, and with it the module
+/// graph) alive, so an unloaded plugin's queued chunks must not outlive the
+/// unload.
 type CodegenQueue = Option<Arc<Mutex<Vec<(Arc<str>, Function)>>>>;
 
 fn queue_codegen(queue: &CodegenQueue, plugin: &Arc<str>, func: &Function) {
@@ -4471,7 +4472,15 @@ impl LuaRuntime {
             envs.0.insert(Arc::clone(&name), env.to_pointer() as usize);
         }
 
-        drop(self.drop_plugin_keys(&name));
+        let replaced = self.drop_plugin_keys(&name).is_some();
+        // A replaced load has no turn end of its own, so the dropped keys of
+        // the load it replaces stay pinned in mlua until the next expire.
+        // Flush them here, before the new chunk runs. A fresh load drops
+        // nothing, and a full GC per bundled plugin at startup would cost
+        // more than the retention it would bound.
+        if replaced {
+            collect_turn_garbage(&self.lua);
+        }
         // The one place a name `clear_plugin` tombstoned comes back live, so
         // a handler of the load being replaced cannot publish bindings that
         // fire for a load that is gone.
@@ -4639,6 +4648,12 @@ impl LuaRuntime {
         self.discard_pending(pending);
         with_packs(&self.lua, |packs| packs.pending.truncate(pack_ops));
         self.clear_plugin(plugin);
+        // A failed load has no turn end either, so its dropped keys would
+        // stay pinned until the next expire. The load ran behind a drain
+        // barrier and nothing of the failed plugin can be executing on the
+        // thread a rollback runs on, so the flush is as safe as the explicit
+        // unload's.
+        collect_turn_garbage(&self.lua);
         unload_ui(&self.lua, plugin);
     }
 
