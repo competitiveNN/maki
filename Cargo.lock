@@ -4034,6 +4034,7 @@ dependencies = [
  "maki-pack",
  "maki-providers",
  "maki-storage",
+ "memmap2",
  "mlua",
  "nucleo-matcher",
  "pin-project-lite",

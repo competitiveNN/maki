@@ -14,7 +14,8 @@ use std::time::UNIX_EPOCH;
 use maki_agent::tools::grep::{GrepParams, GrepResults, grep_count, grep_search};
 use maki_agent::{FileQuery, FileReader, Ranked};
 use maki_lua_macro::{lua_fn, lua_table};
-use mlua::{Buffer, Lua, Result as LuaResult, Table, Value};
+use memmap2::Mmap;
+use mlua::{Buffer, Lua, LuaString, Result as LuaResult, Table, Value};
 use tokio::task::spawn_blocking;
 use tracing::warn;
 
@@ -105,7 +106,25 @@ fn collect_dir_entries(
     }
 }
 
-async fn read_file(path: PathBuf, max_bytes: u64) -> IoResult<Vec<u8>> {
+/// File bytes for a whole-file read. A regular file is mapped so the caller can
+/// copy straight out of file-backed pages instead of a fresh anonymous `Vec`;
+/// streams and empty files, which cannot be mapped, fall back to a read.
+#[derive(Debug)]
+enum FileData {
+    Mapped(Mmap),
+    Read(Vec<u8>),
+}
+
+impl FileData {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            FileData::Mapped(m) => &m[..],
+            FileData::Read(v) => v,
+        }
+    }
+}
+
+async fn read_file(path: PathBuf, max_bytes: u64) -> IoResult<FileData> {
     spawn_blocking(move || {
         let too_large = || {
             IoError::new(
@@ -119,13 +138,23 @@ async fn read_file(path: PathBuf, max_bytes: u64) -> IoResult<Vec<u8>> {
             return Err(too_large());
         }
 
+        // Mapping keeps the source pages file-backed and evictable, so the only
+        // anonymous allocation is the one copy the VM makes at the boundary. A
+        // zero reported size (an empty file, or a stream like /dev/zero) skips
+        // the mapping so the read-and-limit path below still applies.
+        if size > 0 {
+            if let Ok(mmap) = unsafe { Mmap::map(&file) } {
+                return Ok(FileData::Mapped(mmap));
+            }
+        }
+
         // Files can grow, and some streams report a size of zero.
         let mut bytes = Vec::with_capacity(size as usize);
         file.take(max_bytes + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > max_bytes {
             return Err(too_large());
         }
-        Ok(bytes)
+        Ok(FileData::Read(bytes))
     })
     .await
     .map_err(IoError::other)?
@@ -484,20 +513,26 @@ fn read_line_window(
 /// end
 /// local tail = maki.fs.read("server.log", { offset = -50 })
 #[lua_fn(guard = FsRead)]
-async fn read(_lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<String>> {
+async fn read(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<LuaString>> {
     let abs = try_pair!(make_absolute(&path));
     let Some(opts) = opts.as_ref() else {
-        let bytes = try_pair!(read_file(abs, MAX_READ_BYTES).await);
-        return Ok(pair(
-            String::from_utf8(bytes).map_err(|_| NON_UTF8_CONTENT_ERR),
-        ));
+        let data = try_pair!(read_file(abs, MAX_READ_BYTES).await);
+        // Validate against the mapped pages, then let the VM make the single
+        // copy straight from them; no intermediate anonymous buffer.
+        let text = std::str::from_utf8(data.as_bytes()).map_err(|_| NON_UTF8_CONTENT_ERR);
+        return Ok(match text {
+            Ok(text) => (Some(lua.create_string(text)?), None),
+            Err(e) => (None, Some(e.to_string())),
+        });
     };
     let offset: i64 = opts.opt::<i64>("offset")?.unwrap_or(1);
     let limit: Option<u64> = opts.opt::<u64>("limit")?.filter(|l| *l > 0);
-    let text = spawn_blocking(move || read_line_window(&abs, offset, limit, SCAN_CHUNK))
-        .await
-        .map_err(mlua::Error::external)?;
-    Ok(pair(text))
+    let text = try_pair!(
+        spawn_blocking(move || read_line_window(&abs, offset, limit, SCAN_CHUNK))
+            .await
+            .map_err(mlua::Error::external)?
+    );
+    Ok((Some(lua.create_string(text)?), None))
 }
 
 /// Read the file at {path} as raw bytes in a Luau buffer. Pass {opts} to read
@@ -516,19 +551,18 @@ async fn read(_lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<St
 #[lua_fn(guard = FsRead)]
 async fn read_bytes(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<Buffer>> {
     let abs = try_pair!(make_absolute(&path));
-    let bytes = match opts.as_ref() {
-        Some(opts) => {
-            let offset: i64 = opts.opt::<i64>("offset")?.unwrap_or(0);
-            let len: Option<u64> = opts.opt("len")?;
-            try_pair!(
-                spawn_blocking(move || read_byte_window(&abs, offset, len))
-                    .await
-                    .map_err(mlua::Error::external)?
-            )
-        }
-        None => try_pair!(read_file(abs, MAX_READ_BYTES).await),
-    };
-    Ok((Some(lua.create_buffer(bytes)?), None))
+    if let Some(opts) = opts.as_ref() {
+        let offset: i64 = opts.opt::<i64>("offset")?.unwrap_or(0);
+        let len: Option<u64> = opts.opt("len")?;
+        let bytes = try_pair!(
+            spawn_blocking(move || read_byte_window(&abs, offset, len))
+                .await
+                .map_err(mlua::Error::external)?
+        );
+        return Ok((Some(lua.create_buffer(bytes)?), None));
+    }
+    let data = try_pair!(read_file(abs, MAX_READ_BYTES).await);
+    Ok((Some(lua.create_buffer(data.as_bytes())?), None))
 }
 
 /// Read a page of lines from the file at {path}, holding only that page, and
@@ -1665,6 +1699,24 @@ mod tests {
         assert_eq!(result, "world");
     }
 
+    // An empty file cannot be mapped, so it takes the read fallback and yields
+    // an empty string rather than an error.
+    #[tokio::test]
+    async fn read_empty_file_returns_empty_string() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("empty.txt");
+        std::fs::write(&file, "").unwrap();
+
+        let lua = Lua::new();
+        let tbl =
+            create_fs_table(&lua, &PluginPermissions::trusted(), Arc::from(TEST_PLUGIN)).unwrap();
+        let read: mlua::Function = tbl.get("read").unwrap();
+        let (text, err): (Option<String>, Option<String>) =
+            read.call_async(file.to_str().unwrap()).await.unwrap();
+        assert_eq!(err, None);
+        assert_eq!(text.as_deref(), Some(""));
+    }
+
     #[tokio::test]
     async fn read_missing_returns_nil_err() {
         let lua = Lua::new();
@@ -1919,7 +1971,7 @@ mod tests {
         std::fs::write(&path, contents).unwrap();
 
         let bytes = read_file(path, TEST_READ_LIMIT).await.unwrap();
-        assert_eq!(bytes, contents);
+        assert_eq!(bytes.as_bytes(), contents);
     }
 
     #[cfg(unix)]
