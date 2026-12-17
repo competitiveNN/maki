@@ -3904,3 +3904,75 @@ fn prune_drops_stale_order_keys_on_eviction() {
         "stale order keys pruned: order={order:?}"
     );
 }
+
+/// Finished tools far outside the drawn range drop their rendered snapshots
+/// and re-register as pending restores, so scrolling back re-fetches them.
+/// A running tool keeps its snapshot no matter how far it is.
+#[test]
+fn cold_tool_snapshots_are_released_and_pending_for_restore() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    // A restore channel must exist, or dropping a snapshot is pure loss.
+    let (tx, _rx) = unbounded_channel();
+    panel.set_restore_channel(Some(EventSender::new(tx, 0)));
+    for id in ["t1", "t2"] {
+        panel.tool_start(start(id, BASH_TOOL_NAME));
+        panel.tool_done(done(id));
+        panel.tool_snapshot(id, BufferSnapshot::plain_text("rendered".into()), None);
+    }
+    panel.tool_start(start("t3", BASH_TOOL_NAME));
+    panel.tool_snapshot("t3", BufferSnapshot::plain_text("live".into()), None);
+    rebuild(&mut panel);
+
+    // Far past the kept margin, so the finished tools are outside the range.
+    panel.scroll.seg = 100;
+    panel.release_snapshots_outside(100);
+
+    for id in ["t1", "t2"] {
+        let msg = panel
+            .messages
+            .iter()
+            .find(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == id))
+            .unwrap();
+        assert!(
+            msg.render_snapshot.is_none() && msg.render_header.is_none(),
+            "{id} kept its snapshots"
+        );
+        assert!(
+            panel.pending_restores.contains(id),
+            "{id} was not re-registered for restore"
+        );
+    }
+    let live = panel
+        .messages
+        .iter()
+        .find(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == "t3"))
+        .unwrap();
+    assert!(
+        live.render_snapshot.is_some(),
+        "a running tool must keep its snapshot"
+    );
+    assert!(!panel.pending_restores.contains("t3"));
+}
+
+/// Snapshots inside the drawn range plus margin stay: releasing at the exact
+/// viewport edge would make a one-row scroll thrash restores.
+#[test]
+fn near_viewport_tool_snapshots_are_kept() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let (tx, _rx) = unbounded_channel();
+    panel.set_restore_channel(Some(EventSender::new(tx, 0)));
+    panel.tool_start(start("near", BASH_TOOL_NAME));
+    panel.tool_done(done("near"));
+    panel.tool_snapshot("near", BufferSnapshot::plain_text("rendered".into()), None);
+    rebuild(&mut panel);
+
+    panel.release_snapshots_outside(panel.cache.segments().len().saturating_sub(1));
+
+    let msg = panel
+        .messages
+        .iter()
+        .find(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == "near"))
+        .unwrap();
+    assert!(msg.render_snapshot.is_some(), "a near snapshot was released");
+    assert!(!panel.pending_restores.contains("near"));
+}

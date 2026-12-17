@@ -1234,6 +1234,58 @@ impl MessagesPanel {
         }
     }
 
+    /// A finished tool's rendered snapshots are the largest thing its row
+    /// keeps outside the viewport. Dropping them the way segments just
+    /// outside keep dropping their encoded image protocols re-registers the
+    /// tool as a pending restore, so scrolling back re-fetches it. The
+    /// segment's drawn lines stay until the reply lands, so nothing on
+    /// screen changes.
+    fn release_snapshots_outside(&mut self, last_drawn: usize) {
+        let keep = self.scroll.seg.saturating_sub(IMAGE_KEEP_MARGIN_SEGMENTS)
+            ..=last_drawn.saturating_add(IMAGE_KEEP_MARGIN_SEGMENTS);
+        let dropped: Vec<String> = self
+            .cache
+            .segments()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !keep.contains(i))
+            .filter_map(|(_, seg)| seg.tool_id.clone())
+            .filter(|id| self.cold_snapshot_tool(id))
+            .collect();
+        for id in dropped {
+            if let Some(msg) = self.find_tool_msg_mut(&id) {
+                msg.render_snapshot = None;
+                msg.render_header = None;
+            }
+            self.pending_restores.insert(id);
+        }
+    }
+
+    /// Whether a tool's snapshots can be dropped. Only what a restore can
+    /// bring back: a channel must exist, or dropping is pure loss. Tools the
+    /// reader clicked or that are still watched stay warm (bounded by
+    /// [`TOOL_STATE_CAP`]), their snapshots are what a click, a theme rebake
+    /// or a session restore replays against.
+    fn cold_snapshot_tool(&self, tool_id: &str) -> bool {
+        if self.restore_event_tx.is_none()
+            || self.lua_clicks.contains_key(tool_id)
+            || self.watching(tool_id)
+        {
+            return false;
+        }
+        let Some(msg) = self
+            .messages
+            .iter()
+            .find(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
+        else {
+            return false;
+        };
+        msg.background.is_none()
+            && matches!(&msg.role, DisplayRole::Tool(t) if t.status != ToolStatus::InProgress)
+            && !self.pending_restores.contains(tool_id)
+            && (msg.render_snapshot.is_some() || msg.render_header.is_some())
+    }
+
     pub fn view(
         &mut self,
         frame: &mut Frame,
@@ -1327,6 +1379,7 @@ impl MessagesPanel {
             last_drawn = i;
         }
         self.release_images_outside(last_drawn);
+        self.release_snapshots_outside(last_drawn);
 
         if let Some(pp) = self.prompt_progress
             && pp.total > 0
