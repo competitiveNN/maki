@@ -6314,6 +6314,11 @@ pub fn spawn(
                             // The explicit unload: the one place a package's
                             // grant is released.
                             maki_providers::plugin::release_granted(&plugin);
+                            // The published provider registry keeps the
+                            // plugin's entries (and the hook registry keys
+                            // they hold) until a load cycle replaces the
+                            // whole generation, so they are dropped here.
+                            maki_providers::plugin::release_plugin(&plugin);
                             let _ = reply.send(());
                         }
                         Request::RunPlanAction {

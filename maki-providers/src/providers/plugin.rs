@@ -1679,6 +1679,29 @@ pub fn release_granted(package: &str) {
     GRANTED.write().unwrap().remove(package);
 }
 
+/// Drops the published entries a plugin registered, so an unloaded plugin
+/// stops serving its provider slugs and its hook closures are released.
+///
+/// The published registry is only ever replaced whole by [`commit_load`], so
+/// without this an unloaded plugin's entries stayed in it: their hooks hold
+/// the registry keys of the plugin's hook functions, and those keys pin the
+/// plugin's environment (and with it its module graph) until the next load
+/// cycle replaced the generation. An in-flight call keeps working: it holds
+/// its own handle to the entry it started with.
+pub fn release_plugin(plugin: &str) {
+    PROVIDERS.rcu(|current| {
+        let kept: Registry = current
+            .iter()
+            .filter(|(_, entry)| entry.owner.as_deref() != Some(plugin))
+            .map(|(slug, entry)| (slug.clone(), Arc::clone(entry)))
+            .collect();
+        if kept.len() == current.len() {
+            return Arc::clone(current);
+        }
+        Arc::new(kept)
+    });
+}
+
 /// Whether a slug is owned by a plugin: registered, or granted to an enabled
 /// package whose load failed. The catalog client must not serve a slug a
 /// package owns, because it would receive the key saved for that name.
@@ -2136,6 +2159,57 @@ mod tests {
         };
 
         assert_eq!((status, message.as_str()), (expected, TOKEN_ENDPOINT_ERROR));
+    }
+
+    /// An unloaded plugin's published entries must go with it: their hooks
+    /// hold the registry keys of the plugin's hook functions, and those keys
+    /// pin the plugin's environment (and with it its module graph). Another
+    /// plugin's entries and the ones registered outside a plugin stay.
+    #[test]
+    fn releasing_a_plugin_drops_only_its_published_entries() {
+        const OWNED: &str = "owned-plugin";
+        const OTHER: &str = "other-plugin";
+
+        begin_load();
+        for (slug, owner) in [
+            ("owned-slug", Some(OWNED)),
+            ("other-slug", Some(OTHER)),
+            ("free-slug", None),
+        ] {
+            let reg = registration(slug);
+            match owner {
+                Some(owner) => {
+                    register_plugin(
+                        Arc::from(owner),
+                        reg,
+                        DeclAuthority::ThirdParty,
+                        &[slug.to_owned()],
+                    )
+                    .unwrap();
+                }
+                None => {
+                    register(reg, DeclAuthority::ThirdParty, &[slug.to_owned()]).unwrap();
+                }
+            }
+        }
+        commit_load();
+        assert!(entries().contains_key("owned-slug"));
+        assert!(entries().contains_key("other-slug"));
+        assert!(entries().contains_key("free-slug"));
+
+        release_plugin(OWNED);
+        assert!(
+            !entries().contains_key("owned-slug"),
+            "the unloaded plugin's entry is still published"
+        );
+        assert!(
+            entries().contains_key("other-slug"),
+            "another plugin's entry must survive"
+        );
+        assert!(
+            entries().contains_key("free-slug"),
+            "an entry registered outside a plugin must survive"
+        );
     }
 
     /// One package's token must not survive being replaced by another. The
