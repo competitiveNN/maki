@@ -11,7 +11,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use maki_config::ThinkingDisplay;
@@ -631,13 +631,32 @@ pub(crate) fn serves_slug(slug: &str) -> bool {
     if let Some(catalog) = SHARED_CATALOG.get() {
         return catalog.providers.contains_key(slug);
     }
-    let Some(text) = catalog_cache_path().and_then(|path| fs::read_to_string(path).ok()) else {
+    let Some(path) = catalog_cache_path() else {
         return false;
     };
-    serde_json::from_str::<HashMap<String, schema::ProviderHead>>(&text)
-        .ok()
-        .and_then(|mut heads| heads.remove(slug))
-        .is_some_and(|head| is_servable(slug, &head.npm, head.api.is_some()))
+    with_cache_file(&path, |bytes| {
+        serde_json::from_slice::<HashMap<String, schema::ProviderHead>>(bytes)
+            .ok()
+            .and_then(|mut heads| heads.remove(slug))
+    })
+    .is_some_and(|head| is_servable(slug, &head.npm, head.api.is_some()))
+}
+
+/// Parse a cache file in place: the mapping is read directly so the raw bytes
+/// stay in the page cache instead of a heap copy. Falls back to a read when
+/// the mapping fails. Unreadable or unparseable files are `None`.
+fn with_cache_file<R>(path: &Path, parse: impl FnOnce(&[u8]) -> Option<R>) -> Option<R> {
+    let file = fs::File::open(path).ok()?;
+    let mapped = unsafe { memmap2::Mmap::map(&file) }.ok();
+    let fallback;
+    let bytes: &[u8] = match mapped.as_ref() {
+        Some(m) => m.as_ref(),
+        None => {
+            fallback = fs::read(path).ok()?;
+            &fallback
+        }
+    };
+    parse(bytes)
 }
 
 fn catalog_cache_path() -> Option<PathBuf> {
@@ -656,8 +675,16 @@ async fn load_cached_catalog() -> Option<schema::CatalogIndex> {
         return None;
     }
 
-    let text = tokio::fs::read_to_string(&path).await.ok()?;
-    let index: schema::CatalogIndex = serde_json::from_str(&text).ok()?;
+    // Parse straight off the mapping so the 5.5MB of raw bytes stay in the
+    // page cache instead of anonymous heap.
+    let index = tokio::task::spawn_blocking(move || {
+        with_cache_file(&path, |bytes| {
+            serde_json::from_slice::<schema::CatalogIndex>(bytes).ok()
+        })
+    })
+    .await
+    .ok()
+    .flatten()?;
     debug!("loaded catalog from cache");
     Some(index)
 }

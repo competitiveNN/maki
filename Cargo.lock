@@ -4160,6 +4160,7 @@ dependencies = [
  "keyring",
  "maki-config",
  "maki-storage",
+ "memmap2",
  "rcgen",
  "reqwest",
  "rustls",
