@@ -1677,12 +1677,33 @@ impl BundledModules {
 /// main function also compiles every function nested in it, and the native code
 /// lives on the shared proto, so closures already handed to the tool registry
 /// get faster too.
-type CodegenQueue = Option<Arc<Mutex<Vec<Function>>>>;
+///
+/// Entries carry the plugin that owns the chunk: a queued `Function` keeps
+/// its chunk's upvalues alive, and an unloaded plugin's chunk upvalues (which
+/// can be megabytes) must not outlive the unload.
+type CodegenQueue = Option<Arc<Mutex<Vec<(Arc<str>, Function)>>>>;
 
-fn queue_codegen(queue: &CodegenQueue, func: &Function) {
+fn queue_codegen(queue: &CodegenQueue, plugin: &Arc<str>, func: &Function) {
     if let Some(queue) = queue {
-        queue.lock().expect("codegen queue").push(func.clone());
+        queue
+            .lock()
+            .expect("codegen queue")
+            .push((Arc::clone(plugin), func.clone()));
     }
+}
+
+/// Drops the queued chunks of an unloaded plugin. The queue is only drained by
+/// the idle codegen step, so without this an unloaded plugin's chunk (and
+/// everything its upvalues captured) stayed pinned until the queue happened
+/// to drain, and repeated unload/reload stacked the graphs.
+fn drop_plugin_codegen(queue: &CodegenQueue, plugin: &str) {
+    let Some(queue) = queue else {
+        return;
+    };
+    queue
+        .lock()
+        .expect("codegen queue")
+        .retain(|(owner, _)| owner.as_ref() != plugin);
 }
 
 /// Runs `f` against the package declarations `init.lua` built up, or returns
@@ -1897,6 +1918,9 @@ struct ModuleLoader {
     require_root: Option<RequireRoot>,
     env: Table,
     codegen: CodegenQueue,
+    /// The plugin this loader belongs to, so a queued chunk is dropped with
+    /// its owner instead of outliving the unload.
+    plugin: Arc<str>,
     loaded: Table,
     loads: Arc<ModuleLoads>,
 }
@@ -1999,7 +2023,7 @@ impl ModuleLoader {
             )));
         };
 
-        queue_codegen(&self.codegen, &func);
+        queue_codegen(&self.codegen, &self.plugin, &func);
         Ok(func)
     }
 
@@ -4081,7 +4105,7 @@ impl LuaRuntime {
         let Some(queue) = self.codegen_queue.as_ref() else {
             return false;
         };
-        let Some(func) = queue.lock().expect("codegen queue").pop() else {
+        let Some((_plugin, func)) = queue.lock().expect("codegen queue").pop() else {
             return false;
         };
         let compiled = unsafe {
@@ -4096,6 +4120,10 @@ impl LuaRuntime {
 
     fn drop_plugin_keys(&mut self, name: &str) -> Option<Arc<maki_pack::lock::Lock>> {
         self.warm_tools.borrow_mut().clear();
+        // The unloaded plugin's queued chunks keep their upvalues alive until
+        // the idle codegen step pops them, so an unload/reload cycle stacked
+        // the old graphs. Drop them with their owner.
+        drop_plugin_codegen(&self.codegen_queue, name);
         with_jobs(&self.lua, |store| {
             store.kill_owner(&self.lua, &JobOwner::Plugin(Arc::from(name)));
             store.detach_plugin_callbacks(&self.lua, name);
@@ -4302,13 +4330,14 @@ impl LuaRuntime {
         maki: mlua::Table,
         require_root: Option<RequireRoot>,
         bundled_dirs: Arc<[&'static BundledPlugin]>,
+        plugin: &Arc<str>,
     ) -> Result<mlua::Table, mlua::Error> {
         let env = self.lua.create_table()?;
         env.set("maki", maki)?;
 
         env.set(
             "require",
-            self.create_require_fn(&env, require_root, bundled_dirs)?,
+            self.create_require_fn(&env, require_root, bundled_dirs, plugin)?,
         )?;
 
         let meta = self.lua.create_table()?;
@@ -4325,6 +4354,7 @@ impl LuaRuntime {
         env: &mlua::Table,
         require_root: Option<RequireRoot>,
         bundled_dirs: Arc<[&'static BundledPlugin]>,
+        plugin: &Arc<str>,
     ) -> Result<Function, mlua::Error> {
         let loader = Arc::new(ModuleLoader {
             bundled: self.bundled.clone(),
@@ -4332,6 +4362,7 @@ impl LuaRuntime {
             require_root,
             env: env.clone(),
             codegen: self.codegen_queue.clone(),
+            plugin: Arc::clone(plugin),
             loaded: self.lua.create_table()?,
             loads: Arc::default(),
         });
@@ -4434,7 +4465,7 @@ impl LuaRuntime {
             maki.set("pack", pack).map_err(map_err)?;
         }
         let env = self
-            .build_env(maki, require_root, bundled_dirs)
+            .build_env(maki, require_root, bundled_dirs, &name)
             .map_err(map_err)?;
         if let Some(mut envs) = self.lua.app_data_mut::<PluginEnvs>() {
             envs.0.insert(Arc::clone(&name), env.to_pointer() as usize);
@@ -4487,7 +4518,7 @@ impl LuaRuntime {
                     .into_function();
                     result = match main_fn {
                         Ok(function) => {
-                            queue_codegen(&self.codegen_queue, &function);
+                            queue_codegen(&self.codegen_queue, &name, &function);
                             as_plugin_load(function.call_async::<()>(())).await
                         }
                         Err(error) => Err(error),
@@ -4500,7 +4531,7 @@ impl LuaRuntime {
             }
             PluginLoad::Function { function, argument } => {
                 function.set_environment(env).map_err(map_err)?;
-                queue_codegen(&self.codegen_queue, &function);
+                queue_codegen(&self.codegen_queue, &name, &function);
                 as_plugin_load(function.call_async::<()>(argument)).await
             }
         };
@@ -7122,9 +7153,37 @@ mod tests {
         );
     }
 
+    /// An unloaded plugin's queued chunk keeps its upvalues alive until the
+    /// idle codegen step pops it, so an unload/reload cycle stacked the old
+    /// graphs. The purge must drop that plugin's entries and leave the
+    /// others alone.
     #[test]
-    fn gc_pacer_rescans_a_big_live_heap_only_once_it_grows() {
+    fn unloading_a_plugin_drops_its_queued_codegen_chunks() {
         let lua = Lua::new();
+        let queue: CodegenQueue = Some(Arc::default());
+
+        // A chunk with a large upvalue, so the queued Function visibly pins
+        // heap until nothing holds it.
+        let big = lua
+            .load(
+                "local held = string.rep('x', 500000)\nreturn function() return held end",
+            )
+            .into_function()
+            .unwrap();
+        let other = lua.load("return function() return 1 end").into_function().unwrap();
+
+        queue_codegen(&queue, &Arc::from("a"), &big);
+        queue_codegen(&queue, &Arc::from("b"), &other);
+        assert_eq!(queue.as_ref().unwrap().lock().unwrap().len(), 2);
+
+        drop_plugin_codegen(&queue, "a");
+        let left = queue.as_ref().unwrap().lock().unwrap();
+        assert_eq!(left.len(), 1, "only the unloaded plugin's entry goes");
+        assert_eq!(left[0].0.as_ref(), "b", "the other plugin keeps its chunk");
+    }
+
+    #[test]
+    fn gc_pacer_rescans_a_big_live_heap_only_once_it_grows() {        let lua = Lua::new();
         // Luau's own GC would free memory behind the pacer's back. A full
         // collect turns it back on, so it gets stopped again after each one.
         lua.gc_stop();
