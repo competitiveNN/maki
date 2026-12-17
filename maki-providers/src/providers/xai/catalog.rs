@@ -482,20 +482,8 @@ fn usable(record: &CacheRecord, now: u64) -> bool {
 }
 
 fn load_cache(now: u64) -> Option<Arc<CacheRecord>> {
-    let path = cache_path()?;
-    // Parse straight off the mapping so the raw bytes stay in the page cache
-    // instead of anonymous heap.
-    let file = fs::File::open(&path).ok()?;
-    let mapped = unsafe { memmap2::Mmap::map(&file) }.ok();
-    let fallback;
-    let bytes: &[u8] = match mapped.as_ref() {
-        Some(m) => m.as_ref(),
-        None => {
-            fallback = fs::read(&path).ok()?;
-            &fallback
-        }
-    };
-    let record = serde_json::from_slice::<CacheRecord>(bytes)
+    let bytes = fs::read(cache_path()?).ok()?;
+    let record = serde_json::from_slice::<CacheRecord>(&bytes)
         .ok()
         .filter(|record| usable(record, now))
         .map(Arc::new)?;

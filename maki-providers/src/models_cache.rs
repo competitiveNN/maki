@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 
 use maki_config::ModelPolicy;
 use maki_storage::{StateDir, blocking};
-use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
@@ -185,27 +184,10 @@ fn fingerprint<'a>(built: impl IntoIterator<Item = &'a str>) -> String {
 }
 
 async fn load_from(path: &Path) -> Option<ModelsCache> {
-    // Parse on a blocking thread straight off the mapping, so the raw bytes
-    // stay in the page cache instead of a heap copy. A cache that fails to
-    // parse (corrupt, or written by an incompatible version) is treated as
-    // absent: live discovery rewrites it.
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(&path).ok()?;
-        let mapped = unsafe { Mmap::map(&file) }.ok();
-        let fallback;
-        let bytes: &[u8] = match mapped.as_ref() {
-            Some(m) => m.as_ref(),
-            None => {
-                fallback = std::fs::read(path).ok()?;
-                &fallback
-            }
-        };
-        serde_json::from_slice(bytes).ok()
-    })
-    .await
-    .ok()
-    .flatten()
+    let bytes = tokio::fs::read(path).await.ok()?;
+    // A cache that fails to parse (corrupt, or written by an incompatible
+    // version) is treated as absent: live discovery rewrites it.
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn store_at(path: &Path, cache: &ModelsCache) {
