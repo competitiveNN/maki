@@ -3896,6 +3896,11 @@ struct LuaRuntime {
     bundled: BundledModules,
     codegen_queue: CodegenQueue,
     ui_action_tx: Option<UnboundedSender<UiAction>>,
+    /// The no-op host default for `permission.prompt`, made once per runtime.
+    /// The stub takes no captures and only ever answers "no decision", so one
+    /// RegistryKey function can serve every prompt; recreating it per call would
+    /// churn a fresh function+userdata pair each time.
+    prompt_default: Function,
 }
 
 impl LuaRuntime {
@@ -3923,11 +3928,21 @@ impl LuaRuntime {
         // Luau default goal 200 lets dead heap reach ~2x live before a cycle.
         // goal 150 + stepmul 300 (valid range for 150 is [200,300]) reclaims
         // sooner and steps faster, so resident memory tracks live use more.
-        let _ = lua.gc_set_mode(GcMode::Incremental(
+        // A silent failure here leaves the VM on goal 200 and the pacer's
+        // headroom no longer matches the configured tuning. `gc_set_mode`
+        // returns the effective mode, so warn if it is not the incremental
+        // mode we asked for rather than discarding it.
+        let effective = lua.gc_set_mode(GcMode::Incremental(
             GcIncParams::default()
                 .goal(LUA_GC_GOAL_PERCENT)
                 .step_multiplier(LUA_GC_STEP_MULTIPLIER),
         ));
+        if !matches!(effective, GcMode::Incremental(_)) {
+            tracing::warn!(
+                ?effective,
+                "gc_set_mode did not apply incremental tuning; the VM keeps the previous GC mode"
+            );
+        }
         let pending: PendingTools = Arc::new(Mutex::new(Vec::new()));
 
         let watchdog = Watchdog::spawn(&lua, Arc::clone(&shutdown));
@@ -4013,6 +4028,12 @@ impl LuaRuntime {
         }
 
         let live_tasks: LiveTasks = Rc::new(RefCell::new(HashMap::new()));
+        // The prompt chain's host default answers nil, which leaves the call to
+        // the real prompt. It is stateless, so make it once and reuse.
+        let prompt_default = lua.create_function(|_, _: MultiValue| Ok(())).map_err(|e| PluginError::Lua {
+            plugin: "<init>".to_owned(),
+            source: e,
+        })?;
         Ok(Self {
             _watchdog: watchdog,
             lua,
@@ -4030,6 +4051,7 @@ impl LuaRuntime {
             },
             codegen_queue: jit.then(Arc::default),
             ui_action_tx,
+            prompt_default,
         })
     }
 
@@ -5619,6 +5641,7 @@ async fn run_prompt(
     lua: &Lua,
     plugins: &PluginMap,
     gate: &Rc<InflightGate>,
+    default: &Function,
     run: PromptRun,
 ) -> Option<LayerAnswer> {
     let slot = PERMISSION_PROMPT_SLOT;
@@ -5629,11 +5652,10 @@ async fn run_prompt(
         req,
         ctx,
     } = run;
-    let (Ok(req), Ok(ctx), Ok(default)) = (
-        json_to_lua(lua, &req),
-        lua.create_userdata(*ctx),
-        lua.create_function(|_, _: MultiValue| Ok(())),
-    ) else {
+    let Ok(req) = json_to_lua(lua, &req) else {
+        return None;
+    };
+    let Ok(ctx) = lua.create_userdata(*ctx) else {
         return None;
     };
     let args = MultiValue::from_vec(vec![req, LuaValue::UserData(ctx)]);
@@ -5653,7 +5675,7 @@ async fn run_prompt(
         }));
     let allow_layer = layer_delegation(lua, plugins, cost);
     let names = [slot];
-    let chain = run_host_chain_with(lua, &names, default, args, &allow_layer, Some(observe));
+    let chain = run_host_chain_with(lua, &names, default.clone(), args, &allow_layer, Some(observe));
     let table = match run_awaited(lua, gate, cancel, deadline, chain).await {
         Ok(Ok(Some(values))) => match values.into_iter().next() {
             Some(LuaValue::Table(table)) => table,
@@ -6060,6 +6082,11 @@ pub fn spawn(
 
             let mut codegen_armed = false;
 
+            // The prompt chain reuses one stateless default for every
+            // `permission.prompt`; the loop moves `rt` into per-iteration
+            // async blocks, so keep it out of the loop.
+            let prompt_default = std::rc::Rc::new(rt.prompt_default.clone());
+
             runtime.block_on(local.run_until(async {
                 loop {
                     while let Ok(task) = spawn_rx.try_recv() {
@@ -6334,8 +6361,9 @@ pub fn spawn(
                             let lua = rt.lua.clone();
                             let plugins = Rc::clone(&rt.plugins);
                             let gate = Rc::clone(&gate);
+                            let pd = Rc::clone(&prompt_default);
                             spawn_local(async move {
-                                let answer = run_prompt(&lua, &plugins, &gate, run).await;
+                                let answer = run_prompt(&lua, &plugins, &gate, &pd, run).await;
                                 let _ = reply.send(answer);
                             });
                         }
@@ -6588,6 +6616,27 @@ mod tests {
         })
         .await;
         assert_eq!(offered, FINAL_DRAIN_BUDGET);
+    }
+
+    /// The hoisted `permission.prompt` host default is created once per runtime and
+    /// reused for every prompt. It must stay stateless and answer "no decision"
+    /// (empty MultiValue) every time it is called, so a second prompt on the
+    /// same function falls through to the real prompt instead of seeing a
+    /// consumed default.
+    #[test]
+    fn the_prompt_default_is_reusable_and_answers_no_decision() {
+        let lua = test_lua();
+        // Exactly the stub the runtime now hoists into `LuaRuntime`.
+        let default = lua.create_function(|_, _: MultiValue| Ok(())).unwrap();
+
+        for _ in 0..2 {
+            let out = futures::executor::block_on(default.clone().call_async::<MultiValue>(()))
+                .unwrap();
+            assert!(
+                out.is_empty(),
+                "the prompt default must answer nil so the call prompts"
+            );
+        }
     }
 
     #[test]
