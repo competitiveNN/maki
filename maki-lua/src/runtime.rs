@@ -120,7 +120,7 @@ const GATE_SLOTS_OPEN: &str = "the inflight gate never closes";
 /// cache: a click that misses it falls back to the restore item carried
 /// by the request, so eviction only costs latency, never correctness.
 /// The UI reuses this cap for how many finished bufs it keeps watching.
-pub const WARM_TOOL_CAP: usize = 16;
+pub const WARM_TOOL_CAP: usize = 8;
 const GC_STEP_INTERVAL: usize = 4;
 /// Only sets how fast the one-shot interrupt is re-armed after it fires, so
 /// the kill still lands within a poll of [`KILL_GRACE`]. The thread ticks even
@@ -205,19 +205,19 @@ const SPAWN_QUEUE_NOT_INIT: &str = "spawn queue not initialized";
 const QUEUE_RX_TAKEN: &str = "a queue's receiver is taken once, by the dispatcher";
 /// Without a cap, a runaway plugin OOM-kills the whole process.
 /// With one, it hits a catchable Lua error instead.
-pub(crate) const LUA_MEMORY_LIMIT: usize = 384 * 1024 * 1024;
+pub(crate) const LUA_MEMORY_LIMIT: usize = 320 * 1024 * 1024;
 /// Luau GC goal: live-heap percentage before a new cycle starts.
 /// Default is 200 (heap may grow to 2x live). 150 keeps dead heap to
 /// ~50% over live instead of ~100%, so RSS tracks live use more closely.
 /// Step multiplier 300 stays inside Luau's recommended range for goal 150
 /// ([200,300]) so the collector keeps up with allocation bursts.
-const LUA_GC_GOAL_PERCENT: i32 = 150;
+const LUA_GC_GOAL_PERCENT: i32 = 140;
 const LUA_GC_STEP_MULTIPLIER: i32 = 300;
 /// Hard cap on idle dead heap above the live floor between forced full
 /// collects. The old quarter-of-384MB rule left ~96MB idle when live use
 /// was small; 16MB bounds retained garbage without rescanning a big
 /// all-live heap on every op.
-const GC_PRESSURE_HEADROOM: usize = 8 * 1024 * 1024;
+const GC_PRESSURE_HEADROOM: usize = 4 * 1024 * 1024;
 /// Moved calls a chat may have running at once, whatever moved them.
 pub(crate) const MAX_BACKGROUND_TASKS: usize = 16;
 /// How long a Ctrl+B or a background deadline waits for a call's
@@ -7045,10 +7045,10 @@ mod tests {
     const PACER_LIVE: usize = 3 * MIB;
     const PACER_GARBAGE: usize = MIB;
 
-    #[test_case(0, 384 * 1024 * 1024, 8 * 1024 * 1024 ; "empty_heap_caps_at_fixed_headroom")]
-    #[test_case(100 * 1024 * 1024, 384 * 1024 * 1024, 108 * 1024 * 1024 ; "small_live_heap_uses_fixed_headroom")]
-    #[test_case(500 * 1024 * 1024, 384 * 1024 * 1024, 500 * 1024 * 1024 ; "near_limit_keeps_quarter_room_cap")]
-    #[test_case(600 * 1024 * 1024, 384 * 1024 * 1024, 600 * 1024 * 1024 ; "over_limit_does_not_grow_mark")]
+    #[test_case(0, 320 * 1024 * 1024, 4 * 1024 * 1024 ; "empty_heap_caps_at_fixed_headroom")]
+    #[test_case(100 * 1024 * 1024, 320 * 1024 * 1024, 104 * 1024 * 1024 ; "small_live_heap_uses_fixed_headroom")]
+    #[test_case(500 * 1024 * 1024, 320 * 1024 * 1024, 500 * 1024 * 1024 ; "near_limit_keeps_quarter_room_cap")]
+    #[test_case(600 * 1024 * 1024, 320 * 1024 * 1024, 600 * 1024 * 1024 ; "over_limit_does_not_grow_mark")]
     fn pressure_mark_bounds_idle_garbage(live: usize, limit: usize, expected: usize) {
         assert_eq!(pressure_mark(live, limit), expected);
     }

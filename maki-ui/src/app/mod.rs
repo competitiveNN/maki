@@ -657,6 +657,9 @@ impl<K: Clone + Eq + std::hash::Hash, V> BoundedMap<K, V> {
                 self.map.remove(&old);
             }
         }
+        if self.map.len() * 2 <= self.map.capacity() {
+            self.map.shrink_to_fit();
+        }
         out
     }
 
@@ -666,17 +669,31 @@ impl<K: Clone + Eq + std::hash::Hash, V> BoundedMap<K, V> {
     {
         let out = self.map.remove(key);
         self.order.retain(|k| k.borrow() != key);
+        if self.map.len() * 2 <= self.map.capacity() {
+            self.map.shrink_to_fit();
+        }
+        if self.order.len() * 2 <= self.order.capacity() {
+            self.order.shrink_to_fit();
+        }
         out
     }
 
     fn retain(&mut self, f: impl FnMut(&K, &mut V) -> bool) {
         self.map.retain(f);
         self.order.retain(|k| self.map.contains_key(k));
+        if self.map.len() * 2 <= self.map.capacity() {
+            self.map.shrink_to_fit();
+        }
+        if self.order.len() * 2 <= self.order.capacity() {
+            self.order.shrink_to_fit();
+        }
     }
 
     fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
+        self.map.shrink_to_fit();
+        self.order.shrink_to_fit();
     }
 }
 
