@@ -23,7 +23,7 @@ async fn load_stack(
     let mut plugin_host = PluginHost::start(
         Arc::clone(ToolRegistry::global_arc()),
         Interaction::None,
-        !cli.no_jit,
+        cli.jit_enabled(false), // ACP/headless: default no-jit to cut Lua RSS ~6MB
     )
     .context("initialize lua plugin host")?;
 

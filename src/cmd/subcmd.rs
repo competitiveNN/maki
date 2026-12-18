@@ -617,12 +617,12 @@ pub async fn auth_status(storage: &StateDir) -> Result<()> {
 
 pub async fn models(
     no_plugins: bool,
-    no_jit: bool,
+    jit: bool,
     refresh: bool,
     trust_mode: TrustMode,
 ) -> Result<()> {
     // Model listing calls plugin hooks, so the host outlives the fetch.
-    let (_host, config) = super::cli_stack(no_plugins, no_jit, trust_mode).await?;
+    let (_host, config) = super::cli_stack(no_plugins, jit, trust_mode).await?;
 
     let mut refresh_failure = None;
     if refresh {
@@ -658,12 +658,12 @@ pub async fn models(
 pub async fn index(
     path: &str,
     no_plugins: bool,
-    no_jit: bool,
+    jit: bool,
     trust_mode: TrustMode,
 ) -> Result<()> {
     // Load-bearing binding: `index` is a Lua builtin, and dropping the host
     // stops the Lua thread the tool runs on.
-    let (_host, _config) = super::cli_stack(no_plugins, no_jit, trust_mode).await?;
+    let (_host, _config) = super::cli_stack(no_plugins, jit, trust_mode).await?;
 
     let abs_path = Path::new(path)
         .canonicalize()
@@ -739,7 +739,7 @@ pub async fn prompt(
     }: PromptArgs,
     host_prompt: HostPrompt,
     no_plugins: bool,
-    no_jit: bool,
+    jit: bool,
     trust_mode: TrustMode,
 ) -> Result<()> {
     use maki_agent::agent::{load_instruction_text, plan_mode_update};
@@ -754,7 +754,7 @@ pub async fn prompt(
         bail!("--plan can only be used with the 'system' prompt variant");
     }
 
-    let (host, config) = super::cli_stack(no_plugins, no_jit, trust_mode).await?;
+    let (host, config) = super::cli_stack(no_plugins, jit, trust_mode).await?;
 
     let vars = template::env_vars();
     let reg = ToolRegistry::global_arc();

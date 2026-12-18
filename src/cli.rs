@@ -136,9 +136,13 @@ pub struct Cli {
     #[arg(long)]
     pub no_plugins: bool,
 
-    /// Run plugin Lua on the interpreter with full debug info (no native codegen)
-    #[arg(long)]
+    /// Run plugin Lua on the interpreter with full debug info (no native codegen). This is the default to minimize RSS.
+    #[arg(long, conflicts_with = "jit")]
     pub no_jit: bool,
+
+    /// Force Luau JIT/native codegen on (opt-in; increases RSS but speeds up plugin Lua)
+    #[arg(long, conflicts_with = "no_jit")]
+    pub jit: bool,
 
     /// Skip all permission prompts (allow everything)
     #[arg(long, alias = "dangerously-skip-permissions")]
@@ -399,6 +403,18 @@ impl Cli {
         });
         (secs > 0).then(|| Duration::from_secs(secs))
     }
+
+    /// Whether Luau JIT/native codegen should be enabled.
+    /// Memory-first default is no-JIT (lower RSS). Explicit --jit opts in.
+    pub fn jit_enabled(&self, default: bool) -> bool {
+        if self.jit {
+            true
+        } else if self.no_jit {
+            false
+        } else {
+            default
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -613,6 +629,7 @@ mod tests {
         "no-commands",
         "no-plugins",
         "no-jit",
+        "jit",
         "yolo",
         "trust",
         "exit-on-done",
@@ -648,6 +665,20 @@ mod tests {
     #[test_case("code_execution", "code_execution"; "snake_passthrough")]
     fn normalize_tool_name_valid_inputs(input: &str, expected: &str) {
         assert_eq!(normalize_tool_name(input).unwrap(), expected);
+    }
+
+    #[test]
+    fn jit_enabled_respects_explicit_flags_and_default() {
+        let base = || Cli::try_parse_from(["maki"]).unwrap();
+        let cli = base();
+        assert!(cli.jit_enabled(true));
+        assert!(!cli.jit_enabled(false));
+
+        let cli = Cli::try_parse_from(["maki", "--jit"]).unwrap();
+        assert!(cli.jit_enabled(false));
+
+        let cli = Cli::try_parse_from(["maki", "--no-jit"]).unwrap();
+        assert!(!cli.jit_enabled(true));
     }
 
     #[test]

@@ -143,10 +143,11 @@ async fn build_stack(
     fallback: Option<(Config, Model)>,
 ) -> Result<(Stack, Vec<String>)> {
     let cli = launch.cli;
+    let _headless = cli.print || cli.is_sdk_mode();
     let mut plugin_host = PluginHost::start(
         Arc::clone(ToolRegistry::global_arc()),
         launch.interaction,
-        !cli.no_jit,
+        cli.jit_enabled(false), // memory-first default: no JIT; pass --jit to opt in
     )
     .context("initialize lua plugin host")?;
 
