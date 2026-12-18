@@ -225,11 +225,46 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
     };
     let reader_task = tokio::spawn(read_stdin(in_tx));
 
-    while let Ok(Some(incoming)) = stop.race(in_rx.recv()).await {
-        match incoming {
-            Incoming::Line(line) => handle_line(&mut server, &line, &settings).await,
-            Incoming::Models(specs) => refresh_models(&mut server, specs),
-            Incoming::Relay(event) => server.relay.on_event(event),
+    let mut trim_tick = tokio::time::interval(std::time::Duration::from_secs(30));
+    trim_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // First tick completes immediately; consume it so we don't trim at startup.
+    trim_tick.tick().await;
+    let mut last_release = std::time::Instant::now();
+
+    enum Event { Msg(Option<Incoming>), Trim }
+    loop {
+        let event = stop
+            .race(async {
+                tokio::select! {
+                    msg = in_rx.recv() => Event::Msg(msg),
+                    _ = trim_tick.tick() => Event::Trim,
+                }
+            })
+            .await;
+        let Ok(event) = event else { break };
+        match event {
+            Event::Msg(Some(incoming)) => match incoming {
+                Incoming::Line(line) => handle_line(&mut server, &line, &settings).await,
+                Incoming::Models(specs) => refresh_models(&mut server, specs),
+                Incoming::Relay(event) => server.relay.on_event(event),
+            },
+            Event::Msg(None) => break,
+            Event::Trim => {
+                #[cfg(all(unix, target_env = "gnu"))]
+                // SAFETY: malloc_trim(0) is a glibc extension that releases free heap pages.
+                unsafe { libc::malloc_trim(0); }
+                #[cfg(unix)]
+                {
+                    // Return freed mimalloc pages promptly (mirrors purge_delay=0 tuning).
+                    unsafe extern "C" { fn mi_collect(force: bool); }
+                    // SAFETY: mi_collect is a process-wide heap maintenance call.
+                    unsafe { mi_collect(last_release.elapsed() >= std::time::Duration::from_secs(60)); }
+                }
+                if last_release.elapsed() >= std::time::Duration::from_secs(60) {
+                    last_release = std::time::Instant::now();
+                    maki_agent::release_idle();
+                }
+            }
         }
     }
 
