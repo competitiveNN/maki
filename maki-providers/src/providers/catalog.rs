@@ -631,10 +631,15 @@ pub(crate) fn serves_slug(slug: &str) -> bool {
     if let Some(catalog) = SHARED_CATALOG.get() {
         return catalog.providers.contains_key(slug);
     }
-    let Some(text) = catalog_cache_path().and_then(|path| fs::read_to_string(path).ok()) else {
+    let Some(path) = catalog_cache_path() else {
         return false;
     };
-    serde_json::from_str::<HashMap<String, schema::ProviderHead>>(&text)
+    let file = match fs::File::open(&path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let reader = std::io::BufReader::new(file);
+    serde_json::from_reader::<_, HashMap<String, schema::ProviderHead>>(reader)
         .ok()
         .and_then(|mut heads| heads.remove(slug))
         .is_some_and(|head| is_servable(slug, &head.npm, head.api.is_some()))
@@ -656,8 +661,15 @@ async fn load_cached_catalog() -> Option<schema::CatalogIndex> {
         return None;
     }
 
-    let text = tokio::fs::read_to_string(&path).await.ok()?;
-    let index: schema::CatalogIndex = serde_json::from_str(&text).ok()?;
+    // Stream-parse: avoid holding the whole 5MB+ JSON string next to the DOM.
+    let index = tokio::task::spawn_blocking(move || {
+        let file = fs::File::open(&path).ok()?;
+        let reader = std::io::BufReader::new(file);
+        serde_json::from_reader::<_, schema::CatalogIndex>(reader).ok()
+    })
+    .await
+    .ok()
+    .flatten()?;
     debug!("loaded catalog from cache");
     Some(index)
 }
