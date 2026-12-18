@@ -353,7 +353,7 @@ fn decode_eventstream_frame(buf: &[u8]) -> Result<(usize, Option<Vec<u8>>), Agen
 }
 
 pub(crate) struct Bedrock {
-    client: Client,
+    client: super::super::LazyClient,
     auth: Auth,
     base_url: Option<String>,
     top_p: Option<f64>,
@@ -364,7 +364,7 @@ pub(crate) struct Bedrock {
 impl Bedrock {
     pub fn new(timeouts: super::super::Timeouts) -> Self {
         Self {
-            client: super::super::http_client(timeouts),
+            client: super::super::LazyClient::new(timeouts),
             auth: auth_from_env(),
             base_url: env::var(BASE_URL_ENV).ok(),
             top_p: resolve_bedrock_top_p(),

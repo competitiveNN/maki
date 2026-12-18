@@ -13,7 +13,7 @@ use futures::TryStreamExt;
 use maki_storage::blocking;
 use maki_storage::id::SessionRef;
 use reqwest::header::HeaderValue;
-use reqwest::{Client, Method, Request, RequestBuilder};
+use reqwest::{Method, Request, RequestBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
@@ -399,7 +399,7 @@ fn resolve_auth_from_key(
 }
 
 pub struct Anthropic {
-    client: Client,
+    client: super::LazyClient,
     auth: Arc<Mutex<super::ResolvedAuth>>,
     key_pool: Option<KeyPool>,
     system_prefix: Option<String>,
@@ -423,7 +423,7 @@ impl Anthropic {
         let resolved = resolve_auth_from_key(pool.current(), resolved_base_url.clone())?;
         debug!(keys = pool.len(), "using API key authentication");
         Ok(Self {
-            client: super::http_client(timeouts),
+            client: super::LazyClient::new(timeouts),
             auth: Arc::new(Mutex::new(resolved)),
             key_pool: Some(pool),
             system_prefix: None,
@@ -440,7 +440,7 @@ impl Anthropic {
         timeouts: super::Timeouts,
     ) -> Self {
         Self {
-            client: super::http_client(timeouts),
+            client: super::LazyClient::new(timeouts),
             auth,
             key_pool: None,
             system_prefix: None,
@@ -761,6 +761,7 @@ pub(crate) async fn parse_sse(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::Client;
     use crate::test_support::{Canned, isolated_home, serve, sse_body, sse_event};
     use crate::{
         ContentBlock, EMPTY_RESPONSE_MARKER, InputTransformation, ProviderEvent, Role, StopReason,

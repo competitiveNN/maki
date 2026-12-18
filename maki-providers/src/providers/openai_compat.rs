@@ -88,7 +88,7 @@ impl From<OpenAiCompatConfig> for Cow<'static, OpenAiCompatConfig> {
 }
 
 pub(crate) struct OpenAiCompatProvider {
-    client: LazyClient,
+    client: super::LazyClient,
     config: Cow<'static, OpenAiCompatConfig>,
     stream_timeout: Duration,
     /// Env / `providers.toml` override, resolved once at construction. The
@@ -97,38 +97,6 @@ pub(crate) struct OpenAiCompatProvider {
     /// bare ollama host). Request-time `auth.base_url` still wins (custom,
     /// local, dynamic).
     resolved_base_url: Option<String>,
-}
-
-/// Builds the reqwest client, and so the one-time rustls/crypto/root-cert
-/// stack, on the first real request instead of at provider construction.
-/// Cache-only paths such as `maki models` list from the catalog and never send
-/// anything, so they avoid the TLS init entirely. `Deref` keeps every
-/// `self.client.<method>()` call and `&Client` coercion working unchanged.
-pub(crate) struct LazyClient {
-    timeouts: super::Timeouts,
-    client: std::sync::OnceLock<Client>,
-}
-
-impl LazyClient {
-    fn new(timeouts: super::Timeouts) -> Self {
-        Self {
-            timeouts,
-            client: std::sync::OnceLock::new(),
-        }
-    }
-
-    fn resolve(&self) -> &Client {
-        self.client
-            .get_or_init(|| super::http_client(self.timeouts))
-    }
-}
-
-impl std::ops::Deref for LazyClient {
-    type Target = Client;
-
-    fn deref(&self) -> &Client {
-        self.resolve()
-    }
 }
 
 impl OpenAiCompatProvider {
@@ -144,7 +112,7 @@ impl OpenAiCompatProvider {
             maki_config::providers::configured_base_url(&config.slug, providers.get(&config.slug))
         };
         Self {
-            client: LazyClient::new(timeouts),
+            client: super::LazyClient::new(timeouts),
             config,
             stream_timeout: timeouts.stream,
             resolved_base_url,
@@ -1712,7 +1680,7 @@ data: [DONE]\n\n";
 
     fn test_provider() -> OpenAiCompatProvider {
         OpenAiCompatProvider {
-            client: super::LazyClient::new(super::super::Timeouts::default()),
+            client: crate::providers::LazyClient::new(super::super::Timeouts::default()),
             config: Cow::Borrowed(&TEST_CONFIG),
             stream_timeout: TEST_STREAM_TIMEOUT,
             resolved_base_url: None,

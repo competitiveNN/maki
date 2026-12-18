@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::iter;
+use std::ops::Deref;
 use std::pin::Pin;
 use std::str::from_utf8;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::Buf;
@@ -529,6 +530,34 @@ pub(crate) fn http_client(timeouts: Timeouts) -> Client {
                 .build()
                 .expect("an HTTP client without trust roots always builds")
         })
+}
+
+/// Builds the reqwest client (and thus the one-time rustls/crypto/root-cert
+/// stack) on the first request instead of at provider construction. Cache-only
+/// paths such as `maki models` listing never send anything, so they skip TLS
+/// init entirely. `Deref` keeps every `self.client.<method>()` call and
+/// `&Client` coercion working unchanged.
+pub(crate) struct LazyClient {
+    timeouts: Timeouts,
+    client: OnceLock<Client>,
+}
+
+impl LazyClient {
+    pub(crate) fn new(timeouts: Timeouts) -> Self {
+        Self { timeouts, client: OnceLock::new() }
+    }
+
+    fn resolve(&self) -> &Client {
+        self.client.get_or_init(|| http_client(self.timeouts))
+    }
+}
+
+impl Deref for LazyClient {
+    type Target = Client;
+
+    fn deref(&self) -> &Client {
+        self.resolve()
+    }
 }
 
 /// `Client::execute` arms the timeouts as it is called, so the send and the

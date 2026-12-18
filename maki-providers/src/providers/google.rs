@@ -4,7 +4,7 @@ use std::time::Duration;
 use futures::TryStreamExt;
 use maki_storage::blocking;
 use maki_storage::id::{MakiId, SessionRef};
-use reqwest::{Client, Request, RequestBuilder};
+use reqwest::{Request, RequestBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
@@ -26,7 +26,7 @@ use crate::{
     StreamResponse, ThinkingConfig, TokenUsage,
 };
 
-use super::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth, SseBody, http_client, ok_sse, ok_text};
+use super::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth, SseBody, ok_sse, ok_text};
 
 pub(crate) const SLUG: &str = "google";
 const DISPLAY_NAME: &str = "Google";
@@ -118,7 +118,7 @@ fn resolve_auth_from_key(key: &str, base_url: Option<String>) -> Result<Resolved
 }
 
 pub struct Google {
-    client: Client,
+    client: super::LazyClient,
     auth: Arc<Mutex<ResolvedAuth>>,
     key_pool: Option<KeyPool>,
     stream_timeout: Duration,
@@ -135,7 +135,7 @@ impl Google {
         let resolved_base_url = resolve_google_base_url();
         let resolved = resolve_auth_from_key(pool.current(), resolved_base_url.clone())?;
         Ok(Self {
-            client: http_client(timeouts),
+            client: super::LazyClient::new(timeouts),
             auth: Arc::new(Mutex::new(resolved)),
             key_pool: Some(pool),
             stream_timeout: timeouts.stream,
@@ -150,7 +150,7 @@ impl Google {
     ) -> Self {
         let resolved_base_url = auth.lock().unwrap().base_url.clone();
         Self {
-            client: http_client(timeouts),
+            client: super::LazyClient::new(timeouts),
             auth,
             key_pool: None,
             stream_timeout: timeouts.stream,

@@ -113,7 +113,7 @@ const AIC_TO_USD_PER_MILLION: f64 = 10_000.0;
 const NANO_AIU_PER_USD: f64 = 100_000_000_000.0;
 
 pub struct Copilot {
-    client: Client,
+    client: super::LazyClient,
     stream_timeout: Duration,
     credentials: Credentials,
     system_prefix: Option<String>,
@@ -134,7 +134,7 @@ impl Copilot {
     pub fn new(timeouts: super::Timeouts) -> Result<Self, AgentError> {
         auth::load_token()?;
         Ok(Self {
-            client: super::http_client(timeouts),
+            client: super::LazyClient::new(timeouts),
             stream_timeout: timeouts.stream,
             credentials: Credentials::Discovered(AsyncMutex::default()),
             system_prefix: None,
@@ -147,7 +147,7 @@ impl Copilot {
         timeouts: super::Timeouts,
     ) -> Self {
         Self {
-            client: super::http_client(timeouts),
+            client: super::LazyClient::new(timeouts),
             stream_timeout: timeouts.stream,
             credentials: Credentials::Routed(auth),
             system_prefix: None,
