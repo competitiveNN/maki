@@ -225,9 +225,8 @@ impl History {
         if added.is_empty() {
             return;
         }
-        let mut grown = StoredFrame::clone(stored);
+        let grown = Arc::make_mut(stored);
         grown.mcp_tools.extend_from_slice(added);
-        *stored = Arc::new(grown);
         self.unsaved = true;
         self.publish();
     }

@@ -540,6 +540,32 @@ impl ToolOutput {
         out
     }
 
+    /// Consuming variant of [`Self::as_text`]: takes ownership of the stored
+    /// text instead of cloning it, so a tool result that is about to be
+    /// dropped (e.g. folded into a [`ContentBlock::ToolResult`]) does not
+    /// duplicate its payload. Falls back to cloning only where the text is
+    /// derived (ReadCode line numbering, Image captions).
+    pub fn into_text(self) -> String {
+        match self {
+            Self::Plain(mut t) | Self::Markdown(mut t) | Self::ReadDir(mut t) => {
+                let mut out = std::mem::take(&mut t.text);
+                if let Some(blocks) = t.instructions.take() {
+                    append_instructions(&mut out, &blocks);
+                }
+                out
+            }
+            Self::Diff { summary, .. } => summary,
+            Self::TodoList(_) => "ok".into(),
+            other => {
+                let mut out = other.as_display_text();
+                if let Some(blocks) = other.instructions() {
+                    append_instructions(&mut out, blocks);
+                }
+                out
+            }
+        }
+    }
+
     /// `None` for images and diffs, which have no slot for blocks.
     pub fn instructions_slot(&mut self) -> Option<&mut Option<Vec<InstructionBlock>>> {
         match self {
@@ -722,15 +748,31 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
         if r.backgrounded {
             receipts.push(r.id.clone());
         }
+        let is_error = r.is_error;
+        let id = r.id;
+        let output = r.output;
+        // Borrowed images must be collected before try_unwrap moves output.
+        let new_images = output
+            .images()
+            .iter()
+            .map(|source| ContentBlock::Image {
+                source: source.clone(),
+            })
+            .collect::<Vec<_>>();
+        let loaded_tools = output.loaded_tools().to_vec();
+        // Consume the payload when this is the last reference, avoiding a
+        // clone of the stored text; otherwise fall back to cloning.
+        let text = match std::sync::Arc::try_unwrap(output) {
+            Ok(o) => o.into_text(),
+            Err(arc) => arc.as_text(),
+        };
         content.push(ContentBlock::ToolResult {
-            tool_use_id: r.id,
-            content: r.output.as_text().into(),
-            is_error: r.is_error,
-            loaded_tools: r.output.loaded_tools().to_vec(),
+            tool_use_id: id,
+            content: text.into(),
+            is_error,
+            loaded_tools,
         });
-        images.extend(r.output.images().iter().map(|source| ContentBlock::Image {
-            source: source.clone(),
-        }));
+        images.extend(new_images);
     }
     // Anthropic wants every tool_result before other content in the user
     // message, so images go after all results.
