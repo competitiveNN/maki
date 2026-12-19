@@ -120,13 +120,13 @@ const GATE_SLOTS_OPEN: &str = "the inflight gate never closes";
 /// cache: a click that misses it falls back to the restore item carried
 /// by the request, so eviction only costs latency, never correctness.
 /// The UI reuses this cap for how many finished bufs it keeps watching.
-pub const WARM_TOOL_CAP: usize = 8;
+pub const WARM_TOOL_CAP: usize = 4;
 /// Aggregate line budget across all warm tools. The count cap alone lets a
 /// handful of huge outputs (e.g. a multi-megabyte `bash` dump) pin their root
 /// bufs for the whole session; this evicts oldest once retained lines exceed
 /// the budget, while keeping at least the newest entry. Clicks that miss fall
 /// back to restore, so this only costs latency.
-const WARM_TOOL_LINES_BUDGET: usize = 200_000;
+const WARM_TOOL_LINES_BUDGET: usize = 100_000;
 const GC_STEP_INTERVAL: usize = 4;
 /// Only sets how fast the one-shot interrupt is re-armed after it fires, so
 /// the kill still lands within a poll of [`KILL_GRACE`]. The thread ticks even
@@ -224,10 +224,9 @@ pub(crate) const LUA_MEMORY_LIMIT: usize = 320 * 1024 * 1024;
 const LUA_GC_GOAL_PERCENT: i32 = 140;
 const LUA_GC_STEP_MULTIPLIER: i32 = 300;
 /// Hard cap on idle dead heap above the live floor between forced full
-/// collects. The old quarter-of-384MB rule left ~96MB idle when live use
-/// was small; the 4MB headroom bounds retained garbage without rescanning
-/// a big all-live heap on every op.
-const GC_PRESSURE_HEADROOM: usize = 4 * 1024 * 1024;
+/// collects. Memory-first: 2MB headroom (was 4MB) bounds retained garbage
+/// tighter at the cost of more frequent full collects on small heaps.
+const GC_PRESSURE_HEADROOM: usize = 2 * 1024 * 1024;
 /// Moved calls a chat may have running at once, whatever moved them.
 pub(crate) const MAX_BACKGROUND_TASKS: usize = 16;
 /// How long a Ctrl+B or a background deadline waits for a call's
@@ -7123,12 +7122,12 @@ mod tests {
     }
 
     const MIB: usize = 1024 * 1024;
-    const PACER_HEADROOM: usize = 4 * MIB;
+    const PACER_HEADROOM: usize = 2 * MIB;
     const PACER_LIVE: usize = 3 * MIB;
     const PACER_GARBAGE: usize = MIB;
 
-    #[test_case(0, 320 * 1024 * 1024, 4 * 1024 * 1024 ; "empty_heap_caps_at_fixed_headroom")]
-    #[test_case(100 * 1024 * 1024, 320 * 1024 * 1024, 104 * 1024 * 1024 ; "small_live_heap_uses_fixed_headroom")]
+    #[test_case(0, 320 * 1024 * 1024, 2 * 1024 * 1024 ; "empty_heap_caps_at_fixed_headroom")]
+    #[test_case(100 * 1024 * 1024, 320 * 1024 * 1024, 102 * 1024 * 1024 ; "small_live_heap_uses_fixed_headroom")]
     #[test_case(500 * 1024 * 1024, 320 * 1024 * 1024, 500 * 1024 * 1024 ; "near_limit_keeps_quarter_room_cap")]
     #[test_case(600 * 1024 * 1024, 320 * 1024 * 1024, 600 * 1024 * 1024 ; "over_limit_does_not_grow_mark")]
     fn pressure_mark_bounds_idle_garbage(live: usize, limit: usize, expected: usize) {
