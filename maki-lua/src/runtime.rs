@@ -1659,16 +1659,25 @@ impl BundledModules {
         rel_path: &str,
     ) -> Result<Option<Arc<Vec<u8>>>, mlua::Error> {
         let key = format!("{}/{rel_path}", plugin.name);
-        let mut cache = self.bytecode.lock().expect("bytecode cache");
-        if let Some(cached) = cache.get(&key) {
-            return Ok(Some(Arc::clone(cached)));
+        {
+            let cache = self.bytecode.lock().expect("bytecode cache");
+            if let Some(cached) = cache.get(&key) {
+                return Ok(Some(Arc::clone(cached)));
+            }
         }
         let Some(source) = plugin.source(rel_path) else {
             return Ok(None);
         };
         let compiled = Arc::new(self.compiler.compile(source)?);
-        cache.insert(key, Arc::clone(&compiled));
-        Ok(Some(compiled))
+        let mut cache = self.bytecode.lock().expect("bytecode cache");
+        cache.entry(key.clone()).or_insert_with(|| Arc::clone(&compiled));
+        Ok(Some(cache.get(&key).expect("just inserted").clone()))
+    }
+
+    /// Drop compiled bytecode cache to release memory after plugin load
+    /// bursts. Entries are recompiled on demand (cheap, small modules).
+    fn clear_cache(&self) {
+        self.bytecode.lock().expect("bytecode cache").clear();
     }
 }
 
@@ -2679,6 +2688,17 @@ fn collect_turn_garbage(lua: &Lua) {
     lua.gc_collect().ok();
 }
 
+/// Stronger compaction pass for session-end / unload: expire stale registry
+/// refs, full collect, then a second collect to reclaim what the first sweep
+/// turned into garbage (finalized userdata/tables). This mitigates Lua heap
+/// fragmentation after large session/plugin teardowns.
+fn compact_lua_heap(lua: &Lua) {
+    lua.expire_registry_values();
+    lua.gc_collect().ok();
+    lua.expire_registry_values();
+    lua.gc_collect().ok();
+}
+
 async fn run_host_hook(lua: &Lua, hook: HostHook) {
     match hook {
         HostHook::Autocmd {
@@ -2717,9 +2737,9 @@ async fn run_host_hook(lua: &Lua, hook: HostHook) {
             // Nothing can pick from this session's plan form again.
             clear_session_rows(lua, &end.session.to_string());
             clear_session_hints(lua, end.session);
-            // Turn-end GC never runs for an idle/deleted session; collect now
+            // Turn-end GC never runs for an idle/deleted session; compact now
             // that handlers ran and session-owned state was torn down.
-            collect_turn_garbage(lua);
+            compact_lua_heap(lua);
             if let Some((_, reply)) = end.wait {
                 let _ = reply.send(());
             }
@@ -6207,7 +6227,15 @@ pub fn spawn(
                     };
                     match msg {
                         Request::Shutdown => break,
-                        Request::WarmJit => codegen_armed = true,
+                        Request::WarmJit => {
+                            // Builtin/plugin load burst is done: drop compiled
+                            // bytecode cache (recompilable on demand) and compact
+                            // the Lua heap to release load-time fragmentation.
+                            rt.bundled.clear_cache();
+                            rt.lua.expire_registry_values();
+                            rt.lua.gc_collect().ok();
+                            codegen_armed = true;
+                        }
                         Request::InstallSessionSnapshot { provider } => {
                             rt.lua
                                 .set_app_data(crate::api::session::SessionSnapshotSlot(provider));
@@ -6324,7 +6352,7 @@ pub fn spawn(
                             // RegistryKeys and the plugin's module graph stay
                             // pinned until session end. drain_barrier above
                             // guarantees no handler or guard is still live.
-                            collect_turn_garbage(&rt.lua);
+                            compact_lua_heap(&rt.lua);
                             // The explicit unload: the one place a package's
                             // grant is released.
                             maki_providers::plugin::release_granted(&plugin);
