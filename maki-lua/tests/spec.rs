@@ -17,6 +17,7 @@ const LANG_SPEC_DIR: &str = concat!(
 );
 const THIS_FILE: &str = include_str!("spec.rs");
 
+#[test_case("cocomem", include_str!("../../plugins/cocomem/tests/spec.lua") ; "cocomem_plugin_spec")]
 #[test_case("completion", include_str!("../../plugins/completion/tests/spec.lua") ; "completion_plugin_spec")]
 #[test_case("edit", include_str!("../../plugins/edit/tests/spec.lua") ; "edit_plugin_spec")]
 #[test_case("index", include_str!("../../plugins/index/tests/spec.lua") ; "index_plugin_spec")]

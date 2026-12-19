@@ -122,6 +122,7 @@ pub const MIN_RETRY_MAX_MS: u64 = 1;
 pub const DEFAULT_BUILTINS: &[&str] = &[
     "bash",
     "batch",
+    "cocomem",
     "code_execution",
     "compaction",
     "completion",
