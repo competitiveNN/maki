@@ -143,6 +143,7 @@ fn tab(shared: &Shared, cwd: &str) -> (SessionRuntime, MakiId) {
             last_tasks: TaskWatch::default(),
             notifications: RunNotificationState::default(),
             slot: cell,
+            base: slot,
         },
         id,
     )

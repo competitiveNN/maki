@@ -148,6 +148,7 @@ fn tab(shared: &Shared, cwd: &str, slot: Arc<ModelSlot>) -> (SessionRuntime, Mak
             last_tasks: TaskWatch::default(),
             notifications: RunNotificationState::default(),
             slot: cell,
+            base: slot,
         },
         id,
     )
@@ -257,6 +258,7 @@ fn set_model(el: &mut EventLoop<'_>, session: Option<String>) -> oneshot::Receiv
         spec: Some(STARTUP_SPEC.to_owned()),
         thinking: None,
         fast: None,
+        context_window: None,
         session,
     };
     let (reply_tx, reply_rx) = oneshot::channel();
@@ -337,6 +339,7 @@ async fn model_settings_alone_land_on_the_named_session() {
         spec: None,
         thinking: None,
         fast: Some(false),
+        context_window: None,
         session: Some(bg_id.to_string()),
     };
     let (reply_tx, reply_rx) = oneshot::channel();
@@ -354,6 +357,7 @@ async fn model_settings_alone_land_on_the_named_session() {
             spec: None,
             thinking: None,
             fast: None,
+            context_window: None,
             session: Some(ghost),
         },
         reply_tx,

@@ -504,6 +504,8 @@ mod tests {
                 title: title.to_owned(),
                 cwd: cwd.to_owned(),
                 updated_at,
+                symbol: None,
+                last_message_at: 0,
             })
             .collect();
         insta::assert_snapshot!(snapshot, render_table(&summaries, TABLE_NOW, budget));
