@@ -1,5 +1,6 @@
 ---
 source: src/cli.rs
+assertion_line: 645
 expression: command.render_long_help()
 ---
 AI coding agent for the terminal
@@ -32,7 +33,7 @@ Options:
           Attach an image to the prompt in --print mode as vision content (repeatable)
 
   -m, --model <MODEL>
-          Model spec (provider/model-id). Defaults to last used model, then configured default_model, then auto-detected
+          Model spec (provider/model-id). Defaults to configured default_model, then last used model, then auto-detected
 
       --verbose
           Include full turn-by-turn messages in --print output
@@ -64,7 +65,10 @@ Options:
           Skip user `init.lua` files (global and project) but keep the Lua host and every builtin plugin running, so tools and the default keymap still load. Use this to recover from a broken `init.lua` or keymap override. Only Lua `init.lua` files are affected; `permissions.toml`, custom commands, and env files load as usual
 
       --no-jit
-          Run plugin Lua on the interpreter with full debug info (no native codegen)
+          Run plugin Lua on the interpreter with full debug info (no native codegen). This is the default to minimize RSS
+
+      --jit
+          Force Luau JIT/native codegen on (opt-in; increases RSS but speeds up plugin Lua)
 
       --yolo
           Skip all permission prompts (allow everything)
