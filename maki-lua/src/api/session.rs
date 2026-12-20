@@ -477,6 +477,7 @@ fn block_table(lua: &Lua, block: &ContentBlock) -> LuaResult<Value> {
             thinking,
             signature,
             reasoning_id,
+            progress_update: _,
         } => {
             let len = 2 + usize::from(signature.is_some()) + usize::from(reasoning_id.is_some());
             let table = lua.create_table_with_capacity(0, len)?;
@@ -2638,11 +2639,13 @@ mod tests {
                         thinking: THOUGHT.into(),
                         signature: Some(SIGNATURE.into()),
                         reasoning_id: Some("reasoning".into()),
+                        progress_update: false,
                     },
                     ContentBlock::Thinking {
                         thinking: THOUGHT.into(),
                         signature: None,
                         reasoning_id: None,
+                        progress_update: false,
                     },
                     ContentBlock::RedactedThinking {
                         data: SIGNATURE.into(),
@@ -2682,6 +2685,7 @@ mod tests {
                 thinking: THOUGHT.into(),
                 signature: None,
                 reasoning_id: None,
+                progress_update: false,
             }]),
             Message {
                 role: Role::Assistant,
