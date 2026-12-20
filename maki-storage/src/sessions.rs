@@ -960,7 +960,6 @@ struct StructuralMeta {
     title: String,
     symbol: Option<String>,
     subagents: Vec<StoredSubagent>,
-    usage_by_model: HashMap<String, StoredTokenUsage>,
     meta: SessionMeta,
 }
 
@@ -970,7 +969,6 @@ impl StructuralMeta {
             title: session.title.clone(),
             symbol: session.symbol.clone(),
             subagents: session.subagents.clone(),
-            usage_by_model: session.usage_by_model.clone(),
             meta: session.meta.clone(),
         }
     }
@@ -979,7 +977,6 @@ impl StructuralMeta {
         self.title != session.title
             || self.symbol != session.symbol
             || self.subagents != session.subagents
-            || self.usage_by_model != session.usage_by_model
             || self.meta != session.meta
     }
 }
