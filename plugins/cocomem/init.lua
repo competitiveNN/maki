@@ -5,8 +5,14 @@ local function notify(msg)
   Toast.show(msg, { title = "cocomem" })
 end
 
+local active_win = nil
+
 local function show(text)
-  local buf = maki.ui.buf()
+  if active_win then
+    active_win:close()
+    active_win = nil
+  end
+  local buf = maki.ui.buf({ scratch = true })
   local lines = {}
   for line in string.gmatch((text or "") .. "\n", "([^\n]*)\n") do
     lines[#lines + 1] = line
@@ -21,19 +27,23 @@ local function show(text)
     height = "80%",
     border = "rounded",
     focus = true,
-    footer = { { "Esc/q/Enter", "close" } },
+    footer = { { "Esc/q", "close" } },
   })
-  while win do
-    local ev = win:recv(100)
+  active_win = win
+  while active_win == win do
+    local ev = win:recv()
     if not ev or ev.type == "close" then
       break
     elseif ev.type == "key" then
       local k = ev.key
-      if k == "<Esc>" or k == "q" or k == "<CR>" then
+      if k == "<Esc>" or k == "<C-c>" or k == "q" then
         win:close()
         break
       end
     end
+  end
+  if active_win == win then
+    active_win = nil
   end
 end
 
