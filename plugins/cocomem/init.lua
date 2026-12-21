@@ -15,13 +15,26 @@ local function show(text)
     lines[1] = ""
   end
   buf:set_lines(lines)
-  maki.ui.open_win(buf, {
+  local win = maki.ui.open_win(buf, {
     title = " Cocomem ",
     width = "80%",
     height = "80%",
     border = "rounded",
     focus = true,
+    footer = { { "Esc/q/Enter", "close" } },
   })
+  while win do
+    local ev = win:recv(100)
+    if not ev or ev.type == "close" then
+      break
+    elseif ev.type == "key" then
+      local k = ev.key
+      if k == "<Esc>" or k == "q" or k == "<CR>" then
+        win:close()
+        break
+      end
+    end
+  end
 end
 
 local function session_list()
