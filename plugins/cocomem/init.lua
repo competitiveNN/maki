@@ -150,7 +150,8 @@ maki.api.register_tool({
 
 maki.api.register_command({
   name = "/cocomem",
-  description = "Search and read session history",
+  description = "Session history: /cocomem [sessions|search <query>|read <id> [index]|brief]",
+  nargs = "*",
   handler = function(opts)
     opts = opts or {}
     local args = opts.args or ""
@@ -165,6 +166,9 @@ maki.api.register_command({
     elseif sub == "read" then
       input.session = parts[2]
       input.index = tonumber(parts[3])
+    elseif sub ~= "sessions" and sub ~= "brief" then
+      show("usage: /cocomem [sessions|search <query>|read <id> [index]|brief]")
+      return
     end
     local out = execute(input)
     if type(out) == "string" then
