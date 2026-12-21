@@ -49,6 +49,21 @@ case("format_brief", function()
   eq(out, "Recent sessions:\n- abc t")
 end)
 
+case("fts_query builds prefix AND terms", function()
+  eq(h.fts_query("merge queue failed"), "merge* AND queue* AND failed*")
+  eq(h.fts_query(""), nil)
+  eq(h.fts_query("  ***  "), nil)
+end)
+
+case("role_of and format_hits/read", function()
+  eq(h.role_of({ role = "user" }), "user")
+  local hits = h.format_hits({ { session_id = "s1", idx = 2, role = "user", snippet = "hello world" } }, "hello")
+  assert(hits:find("s1:2", 1, true), hits)
+  assert(hits:find("[user]", 1, true), hits)
+  local read = h.format_read({ { idx = 1, role = "user", text = "hi" } }, "s1", 1)
+  assert(read:find("1 [user]: hi", 1, true), read)
+end)
+
 if #failures > 0 then
   error(table.concat(failures, "\n"))
 end

@@ -1,2 +1,4 @@
 [permissions]
 session_read = true
+fs_read = true
+fs_write = true
