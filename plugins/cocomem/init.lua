@@ -91,12 +91,12 @@ end
 
 local function ensure_schema(db)
   local stmts = {
-    "PRAGMA journal_mode=WAL",
     "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, title TEXT, updated_at INTEGER, message_count INTEGER, indexed_at INTEGER)",
     "CREATE TABLE IF NOT EXISTS messages(session_id TEXT NOT NULL, idx INTEGER NOT NULL, role TEXT, text TEXT, PRIMARY KEY(session_id, idx))",
     "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id)",
   }
+  pcall(q, db, "PRAGMA journal_mode=WAL")
   for _, s in ipairs(stmts) do
     local _, err = exec(db, s)
     if err then return nil, err end
@@ -372,7 +372,7 @@ maki.api.register_tool({
     .. "- index: (re)index sessions now.\n"
     .. "- status: index/db status.\n"
     .. "- query: read-only SQL (SELECT/WITH/PRAGMA/EXPLAIN).\n"
-    .. "- describe: show index schema." 
+    .. "- describe: show index schema.",
   schema = {
     type = "object",
     properties = {
