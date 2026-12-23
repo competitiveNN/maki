@@ -4819,27 +4819,67 @@ mod tests {
         );
     }
 
-    #[test_case(
-        vec![tool_call_response("nonexistent_tool_xyz", "t1"), text_response(StopReason::EndTurn)],
-        "t1"
-        ; "parse_error"
-    )]
-    #[test_case(
-        vec![tool_call_response("glob", "t1"), tool_call_response("glob", "t2"), tool_call_response("glob", "t3"), text_response(StopReason::EndTurn)],
-        "t3"
-        ; "doom_loop"
-    )]
     #[tokio::test]
-    async fn error_emits_tool_done_event(responses: Vec<StreamResponse>, expected_error_id: &str) {
+    async fn parse_error_emits_error_tool_done_event() {
         let mut history = History::new(Vec::new());
-        let (mut agent, mut event_rx) = make_agent(MockProvider::new(responses), &mut history);
+        let (mut agent, mut event_rx) = make_agent(
+            MockProvider::new(vec![
+                tool_call_response("nonexistent_tool_xyz", "t1"),
+                text_response(StopReason::EndTurn),
+            ]),
+            &mut history,
+        );
         let _ = agent.run(default_input()).await;
         drop(agent);
         let events = drain_events(&mut event_rx);
 
         assert!(has_event(&events, |e| matches!(
             e,
-            AgentEvent::ToolDone(done) if done.is_error && done.id == expected_error_id
+            AgentEvent::ToolDone(done) if done.is_error && done.id == "t1"
+        )));
+    }
+
+    #[tokio::test]
+    async fn doom_loop_emits_warning_notice_not_tool_error() {
+        let mut history = History::new(Vec::new());
+        let (mut agent, mut event_rx) = make_agent(
+            MockProvider::new(vec![
+                tool_call_response("glob", "t1"),
+                tool_call_response("glob", "t2"),
+                tool_call_response("glob", "t3"),
+                text_response(StopReason::EndTurn),
+            ]),
+            &mut history,
+        );
+        let _ = agent.run(default_input()).await;
+        drop(agent);
+        let events = drain_events(&mut event_rx);
+
+        let done = events.iter().find_map(|e| match &e.event {
+            AgentEvent::ToolDone(done) if done.id == "t3" => Some(done.as_ref()),
+            _ => None,
+        });
+        let done = done.expect("doom-loop tool result");
+        assert!(!done.is_error);
+        assert_eq!(done.output.as_text(), "Skipped repeated tool call.");
+
+        let notice = history
+            .as_slice()
+            .iter()
+            .find(|m| m.is_observation())
+            .expect("doom-loop warning in chat");
+        assert_eq!(
+            notice.first_text_content(),
+            Some(
+                "You have called this tool with the same (or nearly identical) input 3 times in a row. You are stuck in a loop. Break out and try a different approach."
+            )
+        );
+        assert_eq!(notice.display_text.as_deref(), Some("Tool call loop detected"));
+        assert!(events.iter().any(|e| matches!(
+            &e.event,
+            AgentEvent::ObservationLine { text, detail: Some(detail), .. }
+            if text == "Tool call loop detected"
+                && detail == "You have called this tool with the same (or nearly identical) input 3 times in a row. You are stuck in a loop. Break out and try a different approach."
         )));
     }
 

@@ -37,6 +37,8 @@ use maki_storage::id::SessionRef;
 
 const DOOM_LOOP_THRESHOLD: usize = 3;
 const DOOM_LOOP_MESSAGE: &str = "You have called this tool with the same (or nearly identical) input 3 times in a row. You are stuck in a loop. Break out and try a different approach.";
+const DOOM_LOOP_NOTICE: &str = "Tool call loop detected";
+const DOOM_LOOP_SKIPPED: &str = "Skipped repeated tool call.";
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
 const INVALID_ARGUMENTS_PREFIX: &str = "invalid tool input: the arguments were not valid JSON";
 /// A frame never drops a tool, so a server that went away, or stopped
@@ -94,6 +96,9 @@ impl RecentCalls {
     }
 
     fn is_doom_loop(&self, name: &str, input: &Value) -> bool {
+        if name == BASH_TOOL && is_monitoring_shell(input) {
+            return false;
+        }
         let hash = Self::hash_input(input);
         self.0.len() >= DOOM_LOOP_THRESHOLD - 1
             && self
@@ -119,6 +124,129 @@ fn trim_strings(value: &mut Value) {
         Value::Object(map) => map.values_mut().for_each(trim_strings),
         _ => {}
     }
+}
+
+const MONITORING_COMMANDS: &[&str] = &[
+    "date",
+    "ps",
+    "printf",
+    "echo",
+    "head",
+    "tail",
+    "grep",
+    "wc",
+    "cut",
+    "tr",
+    "uniq",
+    "sleep",
+    "uptime",
+    "free",
+    "df",
+    "vmstat",
+    "iostat",
+    "mpstat",
+    "sar",
+    "top",
+    "lscpu",
+    "nproc",
+    "who",
+    "w",
+    "ss",
+    "netstat",
+    "lsof",
+    "sensors",
+    "nvidia-smi",
+];
+
+fn is_monitoring_shell(input: &Value) -> bool {
+    let Some(command) = input.get(BASH_COMMAND_FIELD).and_then(Value::as_str) else {
+        return false;
+    };
+    let language = tree_sitter_bash::LANGUAGE.into();
+    let mut parser = tree_sitter::Parser::new();
+    if parser.set_language(&language).is_err() {
+        return false;
+    }
+    let Some(tree) = parser.parse(command, None) else {
+        return false;
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return false;
+    }
+    shell_node_allowed(root, command)
+}
+
+fn shell_node_allowed(node: tree_sitter::Node<'_>, source: &str) -> bool {
+    match node.kind() {
+        "command" => {
+            let Some(name_node) = node.child_by_field_name("name") else {
+                return false;
+            };
+            let Ok(name) = name_node.utf8_text(source.as_bytes()) else {
+                return false;
+            };
+            if !MONITORING_COMMANDS.contains(&name) {
+                return false;
+            }
+            if name == "date" {
+                let mut cursor = node.walk();
+                let args_valid = node
+                    .named_children(&mut cursor)
+                    .filter(|child| child.id() != name_node.id())
+                    .all(|child| {
+                        child
+                            .utf8_text(source.as_bytes())
+                            .is_ok_and(date_arg_allowed)
+                    });
+                if !args_valid {
+                    return false;
+                }
+            }
+            shell_children_allowed(node, source)
+        }
+        "program"
+        | "list"
+        | "pipeline"
+        | "do_group"
+        | "for_statement"
+        | "string"
+        | "string_content"
+        | "raw_string"
+        | "ansi_c_string"
+        | "translated_string"
+        | "concatenation"
+        | "simple_expansion"
+        | "expansion"
+        | "special_variable_name"
+        | "variable_name"
+        | "variable_assignment"
+        | "word"
+        | "number"
+        | "comment"
+        | "command_name" => shell_children_allowed(node, source),
+        _ => false,
+    }
+}
+
+fn shell_children_allowed(node: tree_sitter::Node<'_>, source: &str) -> bool {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .all(|child| shell_node_allowed(child, source))
+}
+
+fn date_arg_allowed(arg: &str) -> bool {
+    let arg = arg.trim();
+    if arg.starts_with('+') {
+        return true;
+    }
+    if !arg.starts_with('-') {
+        return false;
+    }
+    if arg == "-s" || arg.starts_with("--set") {
+        return false;
+    }
+    arg.starts_with("--") || !arg[1..].contains('s')
 }
 
 /// Every tool call in maki lands here (native, Lua, MCP, subagents, batch
@@ -1378,12 +1506,19 @@ pub(super) async fn process_tool_calls(
     history.push(response.message);
 
     let mut immediate_errors: Vec<ToolDoneEvent> = Vec::new();
+    let mut doom_loops = 0usize;
     let mut runnable: Vec<(String, String, Value)> = Vec::new();
 
     for (id, name, input, input_error) in tool_uses {
         if recent_calls.is_doom_loop(&name, &input) {
             warn!(tool = %name, "doom loop detected, skipping execution");
-            immediate_errors.push(ToolDoneEvent::error(id.clone(), DOOM_LOOP_MESSAGE));
+            doom_loops += 1;
+            immediate_errors.push(ToolDoneEvent::new(
+                id.clone(),
+                Arc::from(name.as_str()),
+                ToolOutput::Plain(DOOM_LOOP_SKIPPED.into()),
+                false,
+            ));
         } else if let Some(error) = input_error {
             warn!(tool = %name, error = %error, "tool call arguments were not valid JSON");
             let text = format!(
@@ -1455,6 +1590,17 @@ pub(super) async fn process_tool_calls(
         message: Box::new(tool_msg.clone()),
     })?;
     history.push(tool_msg);
+    for _ in 0..doom_loops {
+        let mut notice = maki_providers::Message::observation(DOOM_LOOP_MESSAGE.to_owned());
+        notice.display_text = Some(DOOM_LOOP_NOTICE.to_owned());
+        history.push(notice);
+        event_tx.send(AgentEvent::ObservationLine {
+            text: DOOM_LOOP_NOTICE.to_owned(),
+            detail: Some(DOOM_LOOP_MESSAGE.to_owned()),
+            markdown: false,
+            end: None,
+        })?;
+    }
     Ok(moved)
 }
 
@@ -1667,6 +1813,27 @@ mod tests {
             RecentCalls::hash_input(&a) == RecentCalls::hash_input(&b),
             same
         );
+    }
+
+    const MONITORING_SAMPLE: &str = r#"date -u +%H:%M:%S; for p in 270244 3155529; do printf '%s ' "$p"; ps -o pcpu=,time=,stat= -p "$p"; done; echo ---; ps -eo pid,pcpu,time,stat --sort=-pcpu | head -6"#;
+
+    #[test_case(MONITORING_SAMPLE, true ; "monitoring_sample")]
+    #[test_case("date -u +%H:%M:%S", true ; "date")]
+    #[test_case("ps -eo pid,pcpu | head -6", true ; "pipeline")]
+    #[test_case("rm -rf /tmp/x; date", false ; "write_command")]
+    #[test_case("date -s 2026-01-01", false ; "date_set_rejected")]
+    #[test_case("echo hi > /tmp/out", false ; "redirect_rejected")]
+    #[test_case("echo $(rm -rf /)", false ; "substitution_rejected")]
+    #[test_case("ps && rm /tmp/x", false ; "mixed_chain_rejected")]
+    fn monitoring_shell(command: &str, expected: bool) {
+        assert_eq!(is_monitoring_shell(&json!({"command": command})), expected);
+    }
+
+    #[test]
+    fn monitoring_shell_never_trips_the_doom_loop() {
+        let input = json!({"command": MONITORING_SAMPLE});
+        let history = [("bash", input.clone()), ("bash", input.clone())];
+        assert!(!recent_calls(&history).is_doom_loop("bash", &input));
     }
 
     fn local_ctx(
@@ -3723,16 +3890,40 @@ mod tests {
             )
             .await
             .unwrap();
-            let text = iter::from_fn(|| rx.try_recv().ok())
-                .find_map(|env| match env.event {
-                    AgentEvent::ToolDone(done) => Some(done.output.as_text()),
+            let events: Vec<AgentEvent> = iter::from_fn(|| rx.try_recv().ok())
+                .map(|env| env.event)
+                .collect();
+            let done = events
+                .iter()
+                .find_map(|event| match event {
+                    AgentEvent::ToolDone(done) => Some(done),
                     _ => None,
                 })
                 .expect("a tool result");
             if attempt == DOOM_LOOP_THRESHOLD {
-                assert_eq!(text, DOOM_LOOP_MESSAGE);
+                assert!(!done.is_error);
+                assert_eq!(done.output.as_text(), DOOM_LOOP_SKIPPED);
+                let notice = history
+                    .as_slice()
+                    .iter()
+                    .rev()
+                    .find(|message| message.is_observation())
+                    .expect("a chat warning");
+                assert_eq!(notice.first_text_content(), Some(DOOM_LOOP_MESSAGE));
+                assert_eq!(notice.display_text.as_deref(), Some(DOOM_LOOP_NOTICE));
+                assert!(events.iter().any(|event| matches!(
+                    event,
+                    AgentEvent::ObservationLine { text, detail: Some(detail), .. }
+                    if text == DOOM_LOOP_NOTICE && detail == DOOM_LOOP_MESSAGE
+                )));
             } else {
-                assert!(text.starts_with(INVALID_ARGUMENTS_PREFIX), "got: {text}");
+                assert!(done.is_error);
+                assert!(
+                    done.output.as_text().starts_with(INVALID_ARGUMENTS_PREFIX),
+                    "got: {}",
+                    done.output.as_text()
+                );
+                assert!(history.as_slice().iter().all(|m| !m.is_observation()));
             }
         }
     }
