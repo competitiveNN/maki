@@ -235,6 +235,7 @@ fn build_two_tabs(
             waiting: SlotWaiters::default(),
             stored_writes: TaskTracker::new(),
             cwd_lost: false,
+            last_cwd_check: None,
             _model_fetch_task: AbortOnDropHandle::new(tokio::spawn(async {})),
         },
         bg_id,

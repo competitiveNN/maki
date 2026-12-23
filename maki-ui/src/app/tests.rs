@@ -4466,12 +4466,11 @@ fn waiting_tool_animates_at_the_spinner_rate() {
     assert_eq!(app.cadence(), Cadence::SPINNER);
 }
 
-/// The bar spins for a whole streaming turn, again while a restore is in
-/// flight, and once more for a retry countdown. The old `is_animating` only
-/// knew about the restore, so the other two froze mid turn.
+/// The bar spins for a whole streaming turn and while a restore is in
+/// flight. A retry countdown only changes once a second, so it arms a clock
+/// wake for the next second instead of pinning the spinner repaint rate.
 #[test_case(Status::Streaming, false, false => Cadence::SPINNER ; "streaming_turn")]
 #[test_case(Status::Idle, true, false => Cadence::SPINNER ; "restoring_session")]
-#[test_case(Status::Idle, false, true => Cadence::SPINNER ; "retry_countdown")]
 #[test_case(Status::Idle, false, false => Cadence::IDLE ; "nothing_in_flight")]
 fn status_bar_motion_reaches_app_cadence(
     status: Status,
@@ -4489,6 +4488,21 @@ fn status_bar_motion_reaches_app_cadence(
         });
     }
     app.cadence()
+}
+
+#[test]
+fn retry_countdown_wakes_once_a_second_without_spinning() {
+    let mut app = app_without_splash();
+    app.retry_info = Some(RetryInfo {
+        attempt: 1,
+        message: RETRY_MESSAGE.into(),
+        // Due inside a few hundred ms, so the loop arms a wake for the next
+        // whole-second boundary; far enough that the idle poll alone would not.
+        deadline: Instant::now() + Duration::from_millis(900),
+    });
+    let cadence = app.cadence();
+    assert_ne!(cadence, Cadence::SPINNER, "a countdown must not pin the spinner");
+    assert!(cadence.frame().is_some(), "the next second has to be looked at");
 }
 
 /// `App::cadence` asks `overlays()` as a group, so a moving overlay only

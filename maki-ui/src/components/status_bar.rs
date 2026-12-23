@@ -187,13 +187,35 @@ impl StatusBar {
         self.flash = self.queued.pop_front().map(|msg| (msg, Instant::now()));
     }
 
-    /// A queue claims frames too. Startup fills it and then the UI sits idle,
-    /// so without frames the next message would never get its turn.
+    /// Motion (working/restoring) owns a spinner. A flash only needs a wake
+    /// when it expires so the next queued message can take its place; a retry
+    /// countdown changes once per second. Neither needs a continuous spinner
+    /// repaint rate when idle.
     pub fn cadence(&self, motion: &Motion) -> Cadence {
-        Cadence::when(
-            motion.working || motion.restoring || motion.retry.is_some() || !self.queued.is_empty(),
-            Cadence::SPINNER,
-        )
+        if motion.working || motion.restoring {
+            return Cadence::SPINNER;
+        }
+        let mut next = Cadence::IDLE;
+        if let Some((_, shown_at)) = &self.flash {
+            let elapsed = shown_at.elapsed();
+            let remaining = self.flash_duration.saturating_sub(elapsed);
+            // Expiry swaps or clears the line; `clear_expired_hint` owes the frame.
+            next = Cadence::any([next, Cadence::deadline(remaining)]);
+        }
+        if let Some(retry) = motion.retry {
+            let remaining = retry
+                .deadline
+                .saturating_duration_since(Instant::now());
+            let secs = remaining.as_secs();
+            let due = if secs == 0 {
+                Duration::ZERO
+            } else {
+                // Wake at the next whole-second boundary so the countdown ticks once/sec.
+                remaining.saturating_sub(Duration::from_secs(secs - 1))
+            };
+            next = Cadence::any([next, Cadence::clock(due)]);
+        }
+        next
     }
 
     pub fn view(&self, frame: &mut Frame, area: Rect, ctx: &StatusBarContext) {
@@ -882,15 +904,27 @@ mod tests {
         assert_eq!(bar.flash_text(), None, "{EXPECT_DRAINS}");
     }
 
+    /// A flash that is waiting to be shown must still get the loop back once
+    /// the one on screen expires, without pinning the spinner repaint rate:
+    /// that cost a repaint every 80ms for however long a startup warning sat.
     #[test]
     fn a_queue_claims_frames() {
         let mut bar = StatusBar::new(FLASH_TTL);
         bar.queue_flash(FLASH_MSG.into());
+        // Far-off expiry: the idle poll is what comes back for it.
         assert_eq!(bar.cadence(&STILL), Cadence::IDLE, "{EXPECT_IDLE}");
 
         bar.queue_flash(FLASH_MSG.into());
+        assert_eq!(bar.cadence(&STILL), Cadence::IDLE, "{EXPECT_IDLE}");
 
-        assert_eq!(bar.cadence(&STILL), Cadence::SPINNER, "{EXPECT_TICKING}");
+        // Due soon: a wake is armed for expiry, but no motion is claimed.
+        let mut soon = StatusBar::new(Duration::from_millis(30));
+        soon.queue_flash(FLASH_MSG.into());
+        soon.queue_flash(FLASH_MSG.into());
+        let c = soon.cadence(&STILL);
+        assert!(c.frame().is_some(), "{EXPECT_TICKING}");
+        assert!(!c.moves(), "an expiry wake must not claim motion");
+        assert_ne!(c, Cadence::SPINNER, "queued flashes must not pin the spinner");
     }
 
     #[test]

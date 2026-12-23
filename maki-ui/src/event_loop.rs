@@ -710,6 +710,8 @@ pub(crate) struct EventLoop<'t> {
     stored_writes: TaskTracker,
     /// Whether the cwd was gone last frame, so the flash shows once per loss.
     cwd_lost: bool,
+    /// Rate-limit cwd existence checks (syscall) in the idle tick.
+    last_cwd_check: Option<Instant>,
     _model_fetch_task: AbortOnDropHandle<()>,
 }
 
@@ -1135,6 +1137,7 @@ impl<'t> EventLoop<'t> {
             waiting: SlotWaiters::default(),
             stored_writes: TaskTracker::new(),
             cwd_lost: false,
+            last_cwd_check: None,
             _model_fetch_task: bg.task,
         })
     }
@@ -1315,10 +1318,18 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// One `getcwd` a frame, so a deleted directory is reported before it
-    /// surfaces as an unrelated "no such file". The frame that flashes owes a
-    /// paint, or an idle loop lets it expire unseen.
+    /// Rate-limited `getcwd` so a deleted directory is reported before it
+    /// surfaces as an unrelated "no such file", without a syscall every tick.
+    /// The frame that flashes owes a paint, or an idle loop lets it expire unseen.
     fn watch_cwd(&mut self) -> Dirty {
+        const CWD_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+        let now = Instant::now();
+        if let Some(last) = self.last_cwd_check {
+            if now.duration_since(last) < CWD_CHECK_INTERVAL {
+                return Dirty::NO;
+            }
+        }
+        self.last_cwd_check = Some(now);
         let lost = std::env::current_dir().is_err();
         if lost == self.cwd_lost {
             return Dirty::NO;
@@ -1338,13 +1349,15 @@ impl<'t> EventLoop<'t> {
         let mut dirty = self.watch_cwd();
         // A quit ends the whole process, so each session's double press
         // counts the background tasks of all of them.
-        let running: usize = self
-            .sessions
-            .iter()
-            .map(|rt| rt.app.running_background_tasks().count())
-            .sum();
-        for rt in &mut self.sessions {
-            rt.app.background_elsewhere = running - rt.app.running_background_tasks().count();
+        let mut per_session = Vec::with_capacity(self.sessions.len());
+        let mut running = 0usize;
+        for rt in &self.sessions {
+            let n = rt.app.running_background_tasks().count();
+            per_session.push(n);
+            running += n;
+        }
+        for (rt, n) in self.sessions.iter_mut().zip(per_session) {
+            rt.app.background_elsewhere = running.saturating_sub(n);
         }
         for (i, rt) in self.sessions.iter_mut().enumerate() {
             if i == self.focused {

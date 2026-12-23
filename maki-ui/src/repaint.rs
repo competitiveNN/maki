@@ -34,7 +34,9 @@ use crate::animation::SPINNER_FRAME;
 
 /// How long the loop may sleep when nothing is animating. Real events wake it
 /// immediately, so this only bounds how stale a polled result can get.
-pub const IDLE_POLL: Duration = Duration::from_millis(100);
+/// Kept modest so clock-driven UI (flash expiry/countdown) stays responsive,
+/// while avoiding excessive idle wakeups. Real events wake the loop immediately.
+pub const IDLE_POLL: Duration = Duration::from_millis(250);
 
 /// Fast enough that per-character reveals and colour fades look continuous.
 const SMOOTH_FRAME: Duration = Duration::from_millis(16);
@@ -184,6 +186,19 @@ impl Cadence {
         }
     }
 
+    /// A wake is due at {due}, but nothing on screen changes by itself: what
+    /// the wake handles (a flash expiring, a queue advancing) reports its own
+    /// [`Dirty`]. Pinning motion here would repaint a still screen.
+    pub fn deadline(due: Duration) -> Self {
+        if due > IDLE_POLL {
+            return Self::IDLE;
+        }
+        Self {
+            frame: Some(due),
+            moves: false,
+        }
+    }
+
     /// `cadence` while `applies`, else [`Cadence::IDLE`].
     pub fn when(applies: bool, cadence: Self) -> Self {
         if applies { cadence } else { Self::IDLE }
@@ -259,6 +274,12 @@ mod tests {
         let mixed = Cadence::any([Cadence::SPINNER, Cadence::PENDING]);
         assert_eq!(mixed.frame(), Cadence::PENDING.frame(), "{EXPECT_SOONEST}");
         assert!(mixed.moves(), "{EXPECT_MOTION_KEPT}");
+    }
+
+    #[test_case(IDLE_POLL * 5, Cadence::IDLE ; "deadline_far_off_waits_for_the_idle_poll")]
+    #[test_case(Duration::ZERO, Cadence { frame: Some(Duration::ZERO), moves: false } ; "deadline_due_now_owes_no_motion")]
+    fn deadline_arms_a_wake_but_never_motion(due: Duration, expected: Cadence) {
+        assert_eq!(Cadence::deadline(due), expected);
     }
 
     #[test_case(IDLE_POLL * 5, Cadence::IDLE ; "far_off_waits_for_the_idle_poll")]

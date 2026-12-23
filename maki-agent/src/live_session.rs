@@ -835,7 +835,12 @@ impl AgentSeed {
     }
 
     pub fn set_chat_settings(&self, opts: RequestOptions, mode: &AgentMode) {
-        *lock(&self.chat_settings) = (opts, mode.plan_path().is_some());
+        let next = (opts, mode.plan_path().is_some());
+        let mut cur = lock(&self.chat_settings);
+        if *cur == next {
+            return;
+        }
+        *cur = next;
     }
 
     pub fn chat_opts(&self) -> RequestOptions {
