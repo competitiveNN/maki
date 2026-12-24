@@ -4514,8 +4514,15 @@ fn open_overlay_motion_reaches_app_cadence() {
 
     let (event_tx, _event_rx) = unbounded_channel::<maki_lua::WinEvent>();
     let (_cmd_tx, cmd_rx) = unbounded_channel::<maki_lua::WinCommand>();
+    let buf = Arc::new(maki_agent::SharedBuf::new());
+    buf.append(maki_agent::SnapshotLine {
+        spans: vec![maki_agent::SnapshotSpan {
+            text: "x".into(),
+            style: maki_agent::SpanStyle::Named("spinner".into()),
+        }],
+    });
     app.float_mgr.open(
-        Arc::new(maki_agent::SharedBuf::new()),
+        buf,
         maki_lua::FloatConfig::default(),
         true,
         event_tx,
@@ -4524,7 +4531,7 @@ fn open_overlay_motion_reaches_app_cadence() {
     assert_eq!(
         app.cadence(),
         Cadence::SPINNER,
-        "an open float's spinners only turn if the app keeps painting"
+        "a visible float spinner only turns if the app keeps painting"
     );
 
     app.close_all_overlays();

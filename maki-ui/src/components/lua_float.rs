@@ -19,7 +19,7 @@ use crate::components::{
     scrollbar::render_vertical_scrollbar,
     tool_display::{SPINNER_STYLE_NAME, SPINNER_STYLE_PREFIX, resolve_span_style},
 };
-use crate::repaint::{Cadence, Dirty};
+use crate::repaint::{Cadence, Dirty, IDLE_POLL};
 use crate::theme;
 
 /// Blank rows kept between two windows of the same stack.
@@ -78,6 +78,7 @@ struct FloatWindow {
     last_content: Rect,
     cursor: usize,
     visible: bool,
+    has_spinner: bool,
     /// Whether the window asked for focus when it opened. A window that did
     /// not is never handed focus later either: it is up while the user types
     /// somewhere else, and focusing it would turn it into a key sink.
@@ -274,6 +275,7 @@ impl FloatManager {
         }
 
         let visible = config.visible;
+        let has_spinner = snapshot_has_spinner(&cached_lines);
         let win = FloatWindow {
             id,
             buf,
@@ -284,6 +286,7 @@ impl FloatManager {
             last_content: Rect::default(),
             cursor: 0,
             visible,
+            has_spinner,
             opened_focused: focus,
             painting: false,
             on_screen: None,
@@ -307,6 +310,7 @@ impl FloatManager {
         for win in &mut self.windows {
             if let Some(snapshot) = win.buf.changed() {
                 win.cached_lines = snapshot.lines;
+                win.has_spinner = snapshot_has_spinner(&win.cached_lines);
                 win.bring_cursor_into_view();
                 dirty = Dirty::YES;
             }
@@ -374,10 +378,20 @@ impl FloatManager {
         dirty
     }
 
-    /// Float snapshots bake spinner spans at render time, so an open float has
-    /// to keep painting for plugin spinners to turn.
+    /// Visible spinner spans own the animation cadence. Static or hidden
+    /// windows still need periodic command/buffer draining, but not motion.
     pub fn cadence(&self) -> Cadence {
-        Cadence::when(self.is_open(), Cadence::SPINNER)
+        if !self.is_open() {
+            return Cadence::IDLE;
+        }
+        let moves = self.windows.iter().any(|win| {
+            win.visible && win.on_screen != Some(false) && win.has_spinner
+        });
+        if moves {
+            Cadence::SPINNER
+        } else {
+            Cadence::deadline(IDLE_POLL)
+        }
     }
 
     /// Whether a window on screen is waiting on the user. It checks `visible`
@@ -924,6 +938,15 @@ fn adjust_scroll(
         offset = cursor + 1 - vh;
     }
     offset
+}
+
+fn snapshot_has_spinner(lines: &[SnapshotLine]) -> bool {
+    lines.iter().any(|line| {
+        line.spans.iter().any(|span| {
+            matches!(&span.style, SpanStyle::Named(name)
+                if name == SPINNER_STYLE_NAME || name.starts_with(SPINNER_STYLE_PREFIX))
+        })
+    })
 }
 
 /// Same convention as tool snapshots: spinner-named spans bake to the live
@@ -2580,29 +2603,76 @@ mod tests {
         assert_eq!(mgr.tick(), Dirty::NO, "{QUIET}");
     }
 
-    /// A hidden window is not painted, and the cadence is what notices it
-    /// asking to come back: [`FloatManager::tick`] is the only thing that
-    /// drains the commands, so going idle over a hidden window would leave its
-    /// `SetVisible(true)` unread and the window hidden for good.
+    /// Hidden and static windows do not claim motion. The idle deadline still
+    /// wakes the loop so `tick` drains commands and buffer writes; input also
+    /// drains commands immediately.
     #[test]
-    fn cadence_spins_while_any_window_is_open_visible_or_not() {
+    fn static_or_hidden_float_keeps_idle_poll_without_spinner_motion() {
         let mut mgr = FloatManager::new();
         assert_eq!(mgr.cadence(), Cadence::IDLE);
 
         let (_event_rx, cmd_tx) = open_with_lines(&mut mgr, &["a"]);
+        let cadence = mgr.cadence();
+        assert!(!cadence.moves(), "a static float has no self-moving pixels");
+        assert_eq!(cadence.frame(), Some(IDLE_POLL));
+
+        cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
+        let _ = mgr.tick();
+        assert!(!mgr.windows[0].visible);
+        let cadence = mgr.cadence();
+        assert!(!cadence.moves());
+        assert_eq!(cadence.frame(), Some(IDLE_POLL));
+
+        mgr.close_all();
+        assert_eq!(mgr.cadence(), Cadence::IDLE);
+    }
+
+    #[test]
+    fn spinner_float_spins_only_for_visible_on_screen_content() {
+        let mut mgr = FloatManager::new();
+        let (event_tx, cmd_rx, _event_rx, cmd_tx) = make_channels();
+        let buf = Arc::new(SharedBuf::new());
+        buf.append(SnapshotLine {
+            spans: vec![SnapshotSpan {
+                text: "x".into(),
+                style: SpanStyle::Named(SPINNER_STYLE_NAME.into()),
+            }],
+        });
+        mgr.open(buf, make_config(), true, event_tx, cmd_rx);
+
+        assert_eq!(mgr.cadence(), Cadence::SPINNER);
+
+        mgr.windows[0].on_screen = Some(false);
+        assert!(!mgr.cadence().moves());
+        assert_eq!(mgr.cadence().frame(), Some(IDLE_POLL));
+
+        mgr.windows[0].on_screen = Some(true);
         assert_eq!(mgr.cadence(), Cadence::SPINNER);
 
         cmd_tx.send(WinCommand::SetVisible(false)).unwrap();
         let _ = mgr.tick();
         assert!(!mgr.windows[0].visible);
-        assert_eq!(
-            mgr.cadence(),
-            Cadence::SPINNER,
-            "an invisible window still counts as open, so the loop keeps draining it"
-        );
+        assert!(!mgr.cadence().moves());
 
         mgr.close_all();
         assert_eq!(mgr.cadence(), Cadence::IDLE);
+    }
+
+    #[test]
+    fn spinner_detection_updates_when_buffer_changes() {
+        let mut mgr = FloatManager::new();
+        let (_event_rx, _cmd_tx) = open_with_lines(&mut mgr, &["static"]);
+        assert!(!mgr.cadence().moves());
+
+        let buf = Arc::clone(mgr.windows[0].buf.buf());
+        buf.append(SnapshotLine {
+            spans: vec![SnapshotSpan {
+                text: "x".into(),
+                style: SpanStyle::Named(SPINNER_STYLE_NAME.into()),
+            }],
+        });
+        assert_eq!(mgr.tick(), Dirty::YES);
+        assert_eq!(mgr.cadence(), Cadence::SPINNER);
     }
 
     #[test]
@@ -2676,6 +2746,7 @@ mod tests {
             .changed()
             .map(|snapshot| snapshot.lines)
             .unwrap_or_default();
+        let has_spinner = snapshot_has_spinner(&cached_lines);
         FloatWindow {
             id: 0,
             buf,
@@ -2686,6 +2757,7 @@ mod tests {
             last_content: Rect::default(),
             cursor: 0,
             visible: true,
+            has_spinner,
             opened_focused: true,
             painting: false,
             on_screen: None,
