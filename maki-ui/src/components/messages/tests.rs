@@ -4552,3 +4552,33 @@ fn idle_elapsed_transcript_does_not_spin_between_seconds() {
         cadence.frame()
     );
 }
+
+/// Reflowing the margin above the viewport must not re-issue restores for
+/// tools that the release pass just dropped: otherwise a static transcript
+/// floods the agent channel with restore snapshots every frame.
+#[test]
+fn reflow_above_viewport_does_not_send_pending_restores() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let (tx, _rx) = unbounded_channel();
+    panel.set_restore_channel(Some(EventSender::new(tx, 0)));
+    for i in 0..12 {
+        let id = format!("t{i}");
+        panel.tool_start(start(&id, BASH_TOOL_NAME));
+        panel.tool_done(done(&id));
+        panel.tool_snapshot(&id, BufferSnapshot::plain_text("rendered".into()), None);
+    }
+    rebuild(&mut panel);
+
+    // Everything is a pending restore, as after a release pass.
+    panel.defer_restores();
+    assert!(panel.pending_restores.contains("t0"));
+
+    render(&mut panel, 80, 6);
+
+    // The tools that scrolled out of (and stayed above) the viewport must
+    // remain pending instead of being restored by the upward reflow pass.
+    assert!(
+        panel.pending_restores.contains("t0"),
+        "a tool above the viewport was restored by the upward reflow pass"
+    );
+}

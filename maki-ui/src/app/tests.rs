@@ -4459,11 +4459,27 @@ fn tick_forwards_the_file_picker_flash_to_the_status_bar() {
 /// Claiming `SMOOTH` here paints five identical frames for every visible one,
 /// for as long as the tool runs.
 #[test]
-fn waiting_tool_animates_at_the_spinner_rate() {
-    let mut app = app_without_splash();
-    app.update(agent_msg(tool_start("t1", "bash")));
+fn background_task_alone_does_not_pin_spinner_frame_rate() {
+    let (mut app, _buf) = app_with_moved_call();
+    app.status = Status::Idle;
+    assert!(app.running_background_tasks().next().is_some());
+    assert!(!app.runs_turn());
+    assert!(app.active_chat().has_background_badge(MOVED_ID), "no badge");
 
-    assert_eq!(app.cadence(), Cadence::SPINNER);
+    // Prime the transcript cache so the background badge's elapsed timer is live.
+    let _ = draw_sized(&mut app, 80, 24);
+
+    let cadence = app.cadence();
+    assert_ne!(
+        cadence,
+        Cadence::SPINNER,
+        "a background task must not pin the spinner repaint rate"
+    );
+    // A background-only frame must not owe a repaint on every tick.
+    let first = app.tick();
+    let second = app.tick();
+    assert_eq!(second, Dirty::NO, "background-only tick must settle: first={first:?} second={second:?}");
+
 }
 
 /// The bar spins for a whole streaming turn and while a restore is in

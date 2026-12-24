@@ -2599,6 +2599,22 @@ impl App {
         }
     }
 
+    fn status_motion_for_cadence(&self) -> Motion<'_> {
+        // Background tasks keep the spinner on screen, but they do not need the
+        // 80 ms repaint rate that a live turn does: their elapsed badge moves
+        // once a second, so the status bar borrows that clock instead of
+        // pinning the whole transcript at spinner speed.
+        Motion {
+            working: self.runs_turn()
+                || self.live_mailbox().is_some_and(|mailbox| {
+                    let backlog = mailbox.backlog();
+                    backlog.running || (backlog.wake && self.takes_wake())
+                }),
+            restoring: self.restoring.load(Ordering::Relaxed),
+            retry: self.retry_info.as_ref(),
+        }
+    }
+
     /// Background tasks of every open session. They all run in the one Lua
     /// host, which a quit or a reload ends.
     fn background_everywhere(&self) -> usize {
@@ -2985,7 +3001,7 @@ impl App {
     pub fn cadence(&self) -> Cadence {
         Cadence::any([
             Cadence::any(self.overlays().map(Overlay::cadence)),
-            self.status_bar.cadence(&self.status_motion()),
+            self.status_bar.cadence(&self.status_motion_for_cadence()),
             self.selection_state
                 .as_ref()
                 .map_or(Cadence::IDLE, SelectionState::cadence),

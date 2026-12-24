@@ -1444,14 +1444,19 @@ impl MessagesPanel {
         if self.restore_event_tx.is_none() {
             return;
         }
+        // Bucket the scan key so a few segments of scroll jitter (spinner/
+        // elapsed height churn) does not invalidate it every frame: otherwise
+        // the release pass re-runs each frame, re-dropping snapshots and
+        // re-arming restores in a tight loop.
+        let bucket = IMAGE_KEEP_MARGIN_SEGMENTS;
         let keep_start = self
             .scroll
             .seg
             .saturating_sub(IMAGE_KEEP_MARGIN_SEGMENTS);
         let keep_end = last_drawn.saturating_add(IMAGE_KEEP_MARGIN_SEGMENTS);
         let key = (
-            keep_start,
-            keep_end,
+            keep_start / bucket,
+            keep_end / bucket,
             self.cache.len(),
             self.theme_generation,
         );
@@ -2287,21 +2292,28 @@ impl MessagesPanel {
             .saturating_add(u32::from(self.scroll.row));
         let start = self.scroll.seg.min(self.cache.len().saturating_sub(1));
 
-        self.reflow_run(start..self.cache.len(), below, width);
+        self.reflow_run(start..self.cache.len(), below, width, true);
         if std::env::var_os("MAKI_NOMARGIN").is_some() {
             return;
         }
-        self.reflow_run((0..start).rev(), margin, width);
+        // The upward margin only re-lays out segments so a scroll up keeps
+        // its footing; restoring their snapshots there too re-issues a restore
+        // for every tool the release pass just dropped, which the next frame
+        // drops again, flooding the agent channel. Pending restores for those
+        // segments wait until they actually enter the downward (visible) pass.
+        self.reflow_run((0..start).rev(), margin, width, false);
     }
 
-    fn reflow_run(&mut self, indices: impl Iterator<Item = usize>, row_budget: u32, width: u16) {
+    fn reflow_run(&mut self, indices: impl Iterator<Item = usize>, row_budget: u32, width: u16, send_restores: bool) {
         let mut rows = 0;
         for i in indices {
             if rows >= row_budget {
                 return;
             }
             rows += self.reflowed_height(i, width);
-            self.send_pending_restore(i);
+            if send_restores {
+                self.send_pending_restore(i);
+            }
         }
     }
 
