@@ -15,12 +15,31 @@ pub struct RenderResult {
 
 static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(0);
 
+struct InflightGuard {
+    inflight: Arc<AtomicUsize>,
+    completed: bool,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.inflight.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl InflightGuard {
+    fn mark_sent(mut self) {
+        self.completed = true;
+    }
+}
+
 pub struct RenderWorker {
     result_tx: Sender<RenderResult>,
     result_rx: Receiver<RenderResult>,
     /// Submitted jobs that have not been received yet. Lets callers decide
     /// whether a chat can be skipped without polling the worker every frame.
-    inflight: AtomicUsize,
+    inflight: Arc<AtomicUsize>,
 }
 
 impl RenderWorker {
@@ -29,7 +48,7 @@ impl RenderWorker {
         Self {
             result_tx,
             result_rx,
-            inflight: AtomicUsize::new(0),
+            inflight: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -42,6 +61,10 @@ impl RenderWorker {
         let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
         self.inflight.fetch_add(1, Ordering::Relaxed);
         let result_tx = self.result_tx.clone();
+        let guard = InflightGuard {
+            inflight: Arc::clone(&self.inflight),
+            completed: false,
+        };
         maki_highlight::pool::spawn(move || {
             let content = code_view::render_tool_content(
                 tool_input.as_deref(),
@@ -49,10 +72,15 @@ impl RenderWorker {
                 true,
                 limits,
             );
-            let _ = result_tx.send(RenderResult {
-                id,
-                lines: content.lines,
-            });
+            if result_tx
+                .send(RenderResult {
+                    id,
+                    lines: content.lines,
+                })
+                .is_ok()
+            {
+                guard.mark_sent();
+            }
         });
         id
     }
@@ -76,7 +104,7 @@ impl RenderWorker {
 mod tests {
     use super::*;
 
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use crate::components::code_view::SectionFlags;
 
@@ -121,5 +149,51 @@ mod tests {
         // Both jobs have completed by now, so a stray result would already be queued.
         assert!(first.try_recv().is_none(), "{UNEXPECTED_RESULT}");
         assert!(second.try_recv().is_none(), "{UNEXPECTED_RESULT}");
+    }
+
+    #[test]
+    fn drained_results_clear_pending_state() {
+        let worker = RenderWorker::new();
+        let id = worker.send(None, None, limits());
+        let deadline = Instant::now() + RESULT_TIMEOUT;
+
+        loop {
+            if let Some(result) = worker.try_recv() {
+                assert_eq!(result.id, id);
+                break;
+            }
+            assert!(Instant::now() < deadline, "{NO_RESULT}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(!worker.has_pending());
+    }
+
+    #[test]
+    fn dropped_uncompleted_job_settles_inflight_once() {
+        let inflight = Arc::new(AtomicUsize::new(1));
+        let guard = InflightGuard {
+            inflight: Arc::clone(&inflight),
+            completed: false,
+        };
+
+        drop(guard);
+
+        assert_eq!(inflight.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn completed_job_leaves_inflight_for_result_drain() {
+        let inflight = Arc::new(AtomicUsize::new(1));
+        let guard = InflightGuard {
+            inflight: Arc::clone(&inflight),
+            completed: false,
+        };
+
+        guard.mark_sent();
+        assert_eq!(inflight.load(Ordering::Relaxed), 1);
+
+        inflight.fetch_sub(1, Ordering::Relaxed);
+        assert_eq!(inflight.load(Ordering::Relaxed), 0);
     }
 }
