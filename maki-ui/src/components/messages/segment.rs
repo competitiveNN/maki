@@ -243,6 +243,14 @@ impl Segment {
         self.cached_height.set(None);
     }
 
+    pub fn has_spinner(&self) -> bool {
+        self.gutter_spins || !self.spinner_lines.is_empty()
+    }
+
+    pub fn has_elapsed(&self) -> bool {
+        self.elapsed.is_some()
+    }
+
     pub fn update_spinners(&mut self, span: &Span<'static>) {
         if self.gutter_spins {
             self.gutter = Some(span.clone());

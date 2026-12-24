@@ -1533,12 +1533,11 @@ impl MessagesPanel {
         }
         self.rebuild_line_cache();
         let has_in_progress = self.has_in_progress();
-        let elapsed_due = if has_in_progress || self.has_elapsed() {
-            self.elapsed_due()
-        } else {
-            None
-        };
-        if has_in_progress || elapsed_due.is_some() {
+        // Elapsed tools only change once a second, so redrawing their spinners
+        // on every repaint of a large idle transcript is wasted work: only a
+        // live tool or a genuinely due clock owes it.
+        let elapsed_tick_due = self.next_elapsed.is_some_and(|t| t <= Instant::now());
+        if has_in_progress || elapsed_tick_due {
             self.update_spinners();
         }
 
@@ -2062,10 +2061,6 @@ impl MessagesPanel {
         true
     }
 
-    fn has_elapsed(&self) -> bool {
-        self.elapsed_count > 0
-    }
-
     /// Time until the earliest elapsed timer changes its displayed second.
     /// Reads the cached deadline; the cache is refreshed wherever segments
     /// are rebuilt or a timer advances, so an idle transcript with finished
@@ -2085,24 +2080,16 @@ impl MessagesPanel {
     }
 
     fn update_spinners(&mut self) {
-        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if let Ok(path) = std::env::var("MAKI_SCAN_COUNT_LOG") {
-            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n < 200000 {
-                use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                    let _ = writeln!(f, "scan segs={}", self.cache.len());
-                }
-            }
-        }
         let spinner_span = Span::styled(
             spinner_str(self.started_at.elapsed().as_millis()),
             theme::current().spinner,
         );
         let mut advanced = false;
         for seg in self.cache.segments_mut() {
-            seg.update_spinners(&spinner_span);
-            if seg.update_elapsed() {
+            if seg.has_spinner() {
+                seg.update_spinners(&spinner_span);
+            }
+            if seg.has_elapsed() && seg.update_elapsed() {
                 advanced = true;
             }
         }
