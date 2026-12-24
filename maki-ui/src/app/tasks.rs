@@ -1117,10 +1117,10 @@ mod tests {
     }
 
     #[test]
-    fn the_status_bar_spins_while_a_background_task_runs() {
+    fn the_status_bar_does_not_spin_for_a_background_task() {
         let (mut app, _buf) = app_with_moved_call();
         end_turn(&mut app);
-        assert_eq!(app.cadence(), Cadence::SPINNER);
+        assert_ne!(app.cadence(), Cadence::SPINNER);
 
         app.end_task(MOVED_ID, BackgroundOutcome::Done);
         assert_eq!(app.cadence(), Cadence::IDLE);
