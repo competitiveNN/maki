@@ -786,6 +786,62 @@ fn tick_drains_the_highlight_worker() {
     );
 }
 
+/// While the single highlight lane is saturated, a same-content rebuild must
+/// not enqueue a duplicate job. Each resubmit overwrites the pending id, so the
+/// in-flight result is orphaned (its id never matches) and the lane pegs a core
+/// re-highlighting identical content on every live/spinner rebuild. One
+/// in-flight job per identical segment/key/range is enough.
+#[test]
+fn pending_highlight_is_not_reenqueued_on_identical_rebuilds() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.tool_start(start("t1", "read"));
+    panel.tool_done(ToolDoneEvent {
+        call: None,
+        id: "t1".into(),
+        tool: "read".into(),
+        output: Arc::new(ToolOutput::ReadCode {
+            path: "file.rs".into(),
+            start_line: 1,
+            lines: vec![HIGHLIGHTED_CODE.into()],
+            total_lines: 1,
+            instructions: None,
+        }),
+        is_error: false,
+        annotation: None,
+        written_path: None,
+        backgrounded: false,
+    });
+    rebuild(&mut panel); // one render builds the segment and enqueues job 1; not drained
+
+    // Repeated same-content rebuilds while job 1 is still in flight (saturated
+    // lane / stuck live or spinner tool).
+    for _ in 0..4 {
+        panel.rebuild_tool_segment("t1");
+    }
+
+    // Count jobs the shared pool actually ran. Results are consumed without
+    // applying, so the segment keeps its pending id and the in-flight state
+    // holds across all rebuilds.
+    let mut results = 0usize;
+    let deadline = Instant::now() + HIGHLIGHT_DEADLINE;
+    let mut last_recv = Instant::now();
+    while Instant::now() < deadline {
+        if panel.hl_worker.try_recv().is_some() {
+            results += 1;
+            last_recv = Instant::now();
+        } else if results > 0 && last_recv.elapsed() > Duration::from_millis(800) {
+            break;
+        } else {
+            std::thread::yield_now();
+        }
+    }
+
+    assert!(
+        results <= 1,
+        "identical rebuilds re-enqueued {results} highlight jobs; expected at most 1 in flight"
+    );
+}
+
 #[test]
 fn new_tool_after_in_place_update() {
     let mut panel = panel_with_tools(&[("t1", "bash")]);

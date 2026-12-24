@@ -319,6 +319,28 @@ impl Segment {
 
     pub fn update_with_reuse(&mut self, mut tl: ToolLines, worker: &RenderWorker) {
         let key = HighlightKey::from_request(tl.highlight.as_ref());
+        // An identical highlight job is already queued/running on the single
+        // lane. Re-enqueuing would overwrite its pending id, orphaning the
+        // in-flight result (it can never match) and, under a rebuild storm,
+        // flood the lane with duplicate work. Refresh volatile state only and
+        // let the outstanding result apply. A changed theme or range falls
+        // through to `reuse_highlight`/`apply_highlight` as a fresh request.
+        if self.pending_highlight.is_some()
+            && self.highlight_key == key
+            && tl
+                .highlight
+                .as_ref()
+                .is_some_and(|req| Some(req.range) == self.highlight_range)
+        {
+            self.truncation = tl.truncation;
+            self.gutter = Some(tl.gutter);
+            self.gutter_spins = tl.gutter_spins;
+            self.set_lines(tl.lines);
+            self.spinner_lines = tl.spinner_lines;
+            self.elapsed = tl.elapsed;
+            self.snapshot_base = tl.snapshot_base;
+            return;
+        }
         let reused = tl.highlight.as_ref().and_then(|req| {
             let hl_lines = self.reuse_highlight(&key, req.range)?;
             let (s, _) = req.range;
