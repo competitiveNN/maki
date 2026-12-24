@@ -97,6 +97,8 @@ pub struct MessagesPanel {
     /// nothing to tick for elapsed time, so the per-frame scan can be
     /// skipped entirely.
     elapsed_count: usize,
+    #[cfg(test)]
+    spinner_scan_count: u64,
     /// Earliest instant any elapsed timer next changes, cached so
     /// `cadence` does not scan all segments every frame. Recomputed when
     /// the segment set changes or once a second when a timer advances.
@@ -180,6 +182,8 @@ impl MessagesPanel {
             messages: Vec::new(),
             in_progress: 0,
             elapsed_count: 0,
+            #[cfg(test)]
+            spinner_scan_count: 0,
             next_elapsed: None,
             elapsed_stale: true,
             has_images_any: false,
@@ -2104,6 +2108,10 @@ impl MessagesPanel {
     }
 
     fn update_spinners(&mut self) {
+        #[cfg(test)]
+        {
+            self.spinner_scan_count += 1;
+        }
         let spinner_span = Span::styled(
             spinner_str(self.started_at.elapsed().as_millis()),
             theme::current().spinner,

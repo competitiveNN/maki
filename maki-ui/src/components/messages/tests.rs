@@ -4500,3 +4500,55 @@ fn elapsed_deadline_advances_and_never_spins() {
         "elapsed deadline is stuck {past:?} in the past; the rolled-over second was never advanced"
     );
 }
+
+/// A focused idle transcript with elapsed tool rows must not keep repainting
+/// for spinner frames. Only an in-progress tool or a genuinely due elapsed
+/// second owes `update_spinners`; a pending (not-yet-due) elapsed deadline
+/// must leave cadence/paint idle.
+#[test]
+fn idle_elapsed_transcript_does_not_spin_between_seconds() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.tool_start(start("t0", BASH_TOOL_NAME));
+    panel.tool_done(ToolDoneEvent {
+        call: None,
+        id: "t0".into(),
+        tool: BASH_TOOL_NAME.into(),
+        output: Arc::new(ToolOutput::Plain("output".into())),
+        is_error: false,
+        annotation: None,
+        written_path: None,
+        backgrounded: true,
+    });
+    panel.set_tool_background(
+        "t0",
+        BackgroundBadge {
+            id: "t0".into(),
+            // Mid-second: next change is ~500ms away, not due now.
+            started_at: Instant::now().checked_sub(Duration::from_millis(1500)),
+            outcome: None,
+        },
+    );
+
+    // Prime layout/state.
+    let mut dirty = Dirty::YES;
+    dirty |= panel.tick();
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    dirty.take();
+
+    // A repaint while the deadline is not due must not run spinner scan.
+    let before = panel.spinner_scan_count;
+    dirty |= panel.tick();
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    dirty.take();
+    let cadence = panel.cadence();
+    assert_eq!(
+        panel.spinner_scan_count, before,
+        "idle elapsed transcript must not scan spinners between seconds"
+    );
+    assert!(
+        !cadence.moves() && cadence.frame().unwrap_or(Duration::from_secs(999)) >= Duration::from_millis(200),
+        "idle elapsed transcript must not request spinner repaint between seconds: moves={} frame={:?}",
+        cadence.moves(),
+        cadence.frame()
+    );
+}
