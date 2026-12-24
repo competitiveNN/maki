@@ -4139,3 +4139,64 @@ fn image_transcript_cadence_stays_idle() {
         let _ = panel.tick();
     }
 }
+
+/// Faithfully pumps the event-loop ordering (`tick` -> paint-if-dirty ->
+/// `cadence` -> sleep -> timeout owes `moves`) in real time for a finished
+/// transcript with a moved/elapsed tool. Guards both failure modes of the
+/// deadline state machine:
+/// - no zero-length frame (a pinned 0ms wake spins the loop);
+/// - the cached deadline keeps re-arming after each second boundary (a
+///   reached deadline that is never advanced freezes the elapsed clock and
+///   parks cadence permanently idle).
+#[test]
+fn elapsed_deadline_advances_and_never_spins() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.tool_start(start("t0", BASH_TOOL_NAME));
+    panel.tool_done(ToolDoneEvent {
+        call: None,
+        id: "t0".into(),
+        tool: BASH_TOOL_NAME.into(),
+        output: Arc::new(ToolOutput::Plain("output".into())),
+        is_error: false,
+        annotation: None,
+        written_path: None,
+        backgrounded: true,
+    });
+    panel.set_tool_background(
+        "t0",
+        BackgroundBadge {
+            id: "t0".into(),
+            started_at: Instant::now().checked_sub(Duration::from_secs(60)),
+            outcome: None,
+        },
+    );
+
+    let mut dirty = Dirty::YES;
+    let mut paints = 0u32;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(2200) {
+        dirty |= panel.tick();
+        if dirty.take() {
+            let _terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+            paints += 1;
+        }
+        let cadence = panel.cadence();
+        if let Some(frame) = cadence.frame() {
+            assert!(!frame.is_zero(), "cadence must never request a 0ms frame");
+            std::thread::sleep(frame);
+        } else {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        // `next_wake` timed out with no input: only clock motion owes a frame.
+        dirty |= Dirty::from(cadence.moves());
+    }
+
+    assert!(paints < 30, "deadline loop painted too often: {paints}");
+    assert_eq!(panel.elapsed_count, 1);
+    let next = panel.next_elapsed.expect("elapsed transcript keeps a deadline");
+    let past = Instant::now().saturating_duration_since(next);
+    assert!(
+        past < Duration::from_millis(300),
+        "elapsed deadline is stuck {past:?} in the past; the rolled-over second was never advanced"
+    );
+}

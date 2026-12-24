@@ -794,10 +794,12 @@ impl MessagesPanel {
             .count();
     }
 
-    /// Recompute the elapsed count and the earliest next-change instant in
-    /// a single pass. Called when the segment set or a timer changes, never
-    /// per frame, so an idle transcript stays cheap.
-    fn refresh_elapsed_state(&mut self) {
+    /// Recompute the elapsed count and earliest next-change instant in a
+    /// single pass, advancing any rolled-over second first. Returns whether a
+    /// displayed second changed, which owes a repaint. Called when the segment
+    /// set or a timer changes, never per frame; the cache is fresh afterwards,
+    /// so `elapsed_stale` is cleared unconditionally.
+    fn refresh_elapsed_state(&mut self) -> bool {
         // Advance any timer whose second already rolled over before the
         // deadline is computed. Otherwise a just-elapsed second yields
         // `due == ZERO`, and `elapsed_due` reading it back pins the loop in
@@ -807,9 +809,6 @@ impl MessagesPanel {
             if seg.update_elapsed() {
                 advanced = true;
             }
-        }
-        if advanced {
-            self.elapsed_stale = true;
         }
         let now = Instant::now();
         let mut count = 0usize;
@@ -826,9 +825,8 @@ impl MessagesPanel {
         }
         self.elapsed_count = count;
         self.next_elapsed = next.map(|d| now + d);
-        if !advanced {
-            self.elapsed_stale = false;
-        }
+        self.elapsed_stale = false;
+        advanced
     }
 
     /// Rebuild `has_images_any` from the whole cache. Only called on rebuild
@@ -838,12 +836,17 @@ impl MessagesPanel {
         self.has_images_any = self.cache.segments().iter().any(Segment::has_images);
     }
 
-    /// Refresh the cached elapsed deadline if anything may have changed it.
-    /// Cheap (a bool) when fresh, so the per-frame paths stay O(1).
-    fn refresh_elapsed_if_stale(&mut self) {
-        if self.elapsed_stale {
-            self.refresh_elapsed_state();
+    /// Refresh the cached elapsed deadline if segments were rebuilt, a timer
+    /// advanced, or the cached deadline has already been reached. Returns
+    /// whether a displayed second changed, which owes a repaint. Cheap (a
+    /// bool and an `Instant` compare) when nothing is due, so the per-tick
+    /// path stays O(1).
+    fn refresh_elapsed_if_needed(&mut self) -> Dirty {
+        let deadline_due = self.next_elapsed.is_some_and(|t| t <= Instant::now());
+        if !self.elapsed_stale && !deadline_due {
+            return Dirty::NO;
         }
+        Dirty::from(self.refresh_elapsed_state())
     }
 
     fn has_in_progress(&self) -> bool {
@@ -1292,8 +1295,10 @@ impl MessagesPanel {
     /// running tool had to claim it was animating: it was the only way to keep
     /// them fed.
     pub fn tick(&mut self) -> Dirty {
-        self.refresh_elapsed_if_stale();
-        let mut dirty = self.drain_highlights() | self.poll_live_bufs() | self.refresh_images();
+        let mut dirty = self.refresh_elapsed_if_needed()
+            | self.drain_highlights()
+            | self.poll_live_bufs()
+            | self.refresh_images();
         if self.show_idle_splash() {
             dirty |= self.idle_splash.poll_update(update::latest_version());
         }
@@ -1469,7 +1474,10 @@ impl MessagesPanel {
         lua_commands: &[LuaCommandInfo],
     ) {
         self.viewport_height = area.height;
-        self.refresh_elapsed_if_stale();
+        // The event loop already refreshes elapsed state in `tick`; this
+        // covers direct `view` callers (tests, alternate drivers). The frame
+        // is already being painted, so the returned Dirty needs no handling.
+        let _ = self.refresh_elapsed_if_needed();
         let width = area.width.saturating_sub(1);
         let theme_gen = theme::generation();
         let theme_changed = self.theme_generation != theme_gen;
@@ -2046,13 +2054,20 @@ impl MessagesPanel {
             spinner_str(self.started_at.elapsed().as_millis()),
             theme::current().spinner,
         );
+        let mut advanced = false;
         for seg in self.cache.segments_mut() {
             seg.update_spinners(&spinner_span);
-            seg.update_elapsed();
+            if seg.update_elapsed() {
+                advanced = true;
+            }
         }
-        // Timers may have advanced a second; re-arm so the next tick/view
-        // recomputes the cached deadline. The scan stays on the elapsed tick.
-        self.elapsed_stale = true;
+        // Only an elapsed second moving invalidates the deadline cache.
+        // Spinner glyphs change every frame but do not affect `next_elapsed`;
+        // arming stale on every spinner frame forced two full segment scans
+        // per frame while a tool ran.
+        if advanced {
+            self.elapsed_stale = true;
+        }
     }
 
     fn drain_highlights(&mut self) -> Dirty {
