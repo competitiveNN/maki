@@ -2210,6 +2210,33 @@ fn live_buf_streams_across_clean_polls() {
 }
 
 #[test]
+fn repeated_live_buf_registration_is_idempotent() {
+    let buf = Arc::new(maki_agent::SharedBuf::new());
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.tool_start(start("t1", BASH_TOOL_NAME));
+    panel.register_live_buf("t1".into(), Arc::clone(&buf));
+
+    buf.append(snap_line("first"));
+    assert_eq!(panel.poll_live_bufs(), Dirty::YES);
+    assert_eq!(panel.poll_live_bufs(), Dirty::NO, "{QUIET}");
+    panel.elapsed_stale = false;
+
+    // The runtime re-sends the same live buf on every part report. With no
+    // new write this must not replay the snapshot and rebuild the segment.
+    panel.register_live_buf("t1".into(), Arc::clone(&buf));
+    assert!(
+        !panel.elapsed_stale,
+        "re-registering the same live buf forced an unchanged rebuild"
+    );
+
+    // The retained watch still picks up later writes.
+    buf.append(snap_line("second"));
+    assert_eq!(panel.poll_live_bufs(), Dirty::YES);
+    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    assert_eq!(msg.render_snapshot.as_ref().unwrap().lines.len(), 2);
+}
+
+#[test]
 fn tool_done_without_live_buf_preserves_existing_snapshot() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
     panel.tool_start(start("t1", BASH_TOOL_NAME));

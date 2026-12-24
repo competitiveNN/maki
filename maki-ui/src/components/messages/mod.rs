@@ -1922,6 +1922,17 @@ impl MessagesPanel {
     /// see [`Self::sync_buf`]. A part's tab registers the same buf again on
     /// every report.
     pub fn register_live_buf(&mut self, id: String, body: Arc<SharedBuf>) {
+        // The runtime re-sends the same buf on every part report. Replacing
+        // its watch would replay the last snapshot (the shared `unseen` mark
+        // is never updated) and rebuild an unchanged segment. The existing
+        // watch already reports later writes on the next poll.
+        if self
+            .live_bufs
+            .get(&id)
+            .is_some_and(|watch| Arc::ptr_eq(watch.buf(), &body))
+        {
+            return;
+        }
         self.stop_watching(&id);
         self.live_bufs.insert(id.clone(), BufWatch::new(body));
         if self.find_tool_msg(&id).is_some() {
