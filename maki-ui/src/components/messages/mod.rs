@@ -2033,10 +2033,9 @@ impl MessagesPanel {
         }
         let next = self.next_elapsed?;
         let remaining = next.saturating_duration_since(Instant::now());
-        // A deadline already in the past must not report ZERO: that would
-        // pin the loop in a zero-length spin. The staleness refresh on the
-        // next tick advances the shown seconds and re-arms a future one.
         if remaining.is_zero() {
+            // Already due; don't report ZERO (would pin a 0ms wake). The
+            // staleness refresh on the next tick advances the shown seconds.
             return None;
         }
         Some(remaining)
@@ -2192,6 +2191,9 @@ impl MessagesPanel {
         let start = self.scroll.seg.min(self.cache.len().saturating_sub(1));
 
         self.reflow_run(start..self.cache.len(), below, width);
+        if std::env::var_os("MAKI_NOMARGIN").is_some() {
+            return;
+        }
         self.reflow_run((0..start).rev(), margin, width);
     }
 

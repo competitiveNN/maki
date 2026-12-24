@@ -4067,3 +4067,42 @@ fn near_viewport_tool_snapshots_are_kept() {
     assert!(msg.render_snapshot.is_some(), "a near snapshot was released");
     assert!(!panel.pending_restores.contains("near"));
 }
+
+/// A focused transcript with many elapsed tools must not ask for a zero-length
+/// frame (which would spin the loop). The cached deadline must advance past
+/// "now" so `cadence` owes at least one millisecond of sleep.
+#[test]
+fn large_transcript_with_elapsed_tools_never_asks_for_a_zero_frame() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    for i in 0..300 {
+        panel.tool_start(start(&format!("t{i}"), BASH_TOOL_NAME));
+        panel.tool_done(ToolDoneEvent {
+            call: None,
+            id: format!("t{i}"),
+            tool: BASH_TOOL_NAME.into(),
+            output: Arc::new(ToolOutput::Plain("output".into())),
+            is_error: false,
+            annotation: None,
+            written_path: None,
+            backgrounded: true,
+        });
+        panel.set_tool_background(
+            &format!("t{i}"),
+            BackgroundBadge {
+                id: format!("t{i}"),
+                started_at: Instant::now().checked_sub(Duration::from_secs(60)),
+                outcome: None,
+            },
+        );
+    }
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    for _ in 0..200 {
+        let frame = panel.cadence().frame();
+        if let Some(due) = frame {
+            assert!(
+                !due.is_zero(),
+                "cadence must not ask for a zero-length frame (would spin)"
+            );
+        }
+    }
+}
