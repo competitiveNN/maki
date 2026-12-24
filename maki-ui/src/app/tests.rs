@@ -4491,18 +4491,25 @@ fn status_bar_motion_reaches_app_cadence(
 }
 
 #[test]
-fn retry_countdown_wakes_once_a_second_without_spinning() {
+fn retry_countdown_does_not_pin_spinner_or_zero_frame() {
     let mut app = app_without_splash();
+    // A real main-chat retry leaves the turn streaming while the backoff runs.
+    app.status = Status::Streaming;
     app.retry_info = Some(RetryInfo {
         attempt: 1,
         message: RETRY_MESSAGE.into(),
-        // Due inside a few hundred ms, so the loop arms a wake for the next
-        // whole-second boundary; far enough that the idle poll alone would not.
-        deadline: Instant::now() + Duration::from_millis(900),
+        deadline: Instant::now() + Duration::from_secs(10),
     });
     let cadence = app.cadence();
     assert_ne!(cadence, Cadence::SPINNER, "a countdown must not pin the spinner");
-    assert!(cadence.frame().is_some(), "the next second has to be looked at");
+    assert_ne!(cadence.frame(), Some(Duration::ZERO));
+    assert!(!cadence.moves(), "a far-off countdown waits for the idle poll");
+
+    app.retry_info.as_mut().unwrap().deadline = Instant::now() - Duration::from_secs(1);
+    let cadence = app.cadence();
+    assert_ne!(cadence, Cadence::SPINNER);
+    assert_eq!(cadence.frame(), None, "an expired banner stands until the next event");
+    assert!(!cadence.moves());
 }
 
 /// `App::cadence` asks `overlays()` as a group, so a moving overlay only

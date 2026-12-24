@@ -192,7 +192,9 @@ impl StatusBar {
     /// countdown changes once per second. Neither needs a continuous spinner
     /// repaint rate when idle.
     pub fn cadence(&self, motion: &Motion) -> Cadence {
-        if motion.working || motion.restoring {
+        // During retry backoff the countdown is the only self-moving text;
+        // let its clock own cadence instead of pinning spinner frames.
+        if motion.retry.is_none() && (motion.working || motion.restoring) {
             return Cadence::SPINNER;
         }
         let mut next = Cadence::IDLE;
@@ -207,13 +209,20 @@ impl StatusBar {
                 .deadline
                 .saturating_duration_since(Instant::now());
             let secs = remaining.as_secs();
-            let due = if secs == 0 {
-                Duration::ZERO
+            let retry_cadence = if remaining.is_zero() {
+                // The banner stands until the next attempt/event clears it.
+                Cadence::IDLE
+            } else if secs == 0 {
+                // Under one second, arm the final expiry paint near the
+                // deadline, but never a zero frame while the same unexpired
+                // deadline keeps `secs` at zero.
+                Cadence::clock(remaining)
             } else {
-                // Wake at the next whole-second boundary so the countdown ticks once/sec.
-                remaining.saturating_sub(Duration::from_secs(secs - 1))
+                // Time until the displayed floor-second decreases.
+                let due = remaining.saturating_sub(Duration::from_secs(secs));
+                Cadence::clock(due)
             };
-            next = Cadence::any([next, Cadence::clock(due)]);
+            next = Cadence::any([next, retry_cadence]);
         }
         next
     }
@@ -1204,6 +1213,43 @@ mod tests {
         let ticking = bar.cadence(&ctx.motion) == Cadence::SPINNER;
         let moving = working || restoring;
         assert_eq!((drawn, ticking), (moving, moving));
+    }
+
+    #[test]
+    fn retry_countdown_owns_a_working_spinner_cadence() {
+        let bar = StatusBar::new(FLASH_TTL);
+        let retry = RetryInfo {
+            attempt: RETRY_ATTEMPT,
+            message: RETRY_MESSAGE.into(),
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        let motion = Motion {
+            working: true,
+            restoring: false,
+            retry: Some(&retry),
+        };
+        let cadence = bar.cadence(&motion);
+        assert_ne!(cadence, Cadence::SPINNER);
+        assert!(!cadence.moves(), "a far-off countdown has no moving frame yet");
+    }
+
+    #[test]
+    fn expired_retry_stands_without_a_zero_duration_spin() {
+        let bar = StatusBar::new(FLASH_TTL);
+        let retry = RetryInfo {
+            attempt: RETRY_ATTEMPT,
+            message: RETRY_MESSAGE.into(),
+            deadline: Instant::now() - Duration::from_secs(1),
+        };
+        let motion = Motion {
+            working: true,
+            restoring: false,
+            retry: Some(&retry),
+        };
+        let cadence = bar.cadence(&motion);
+        assert_ne!(cadence, Cadence::SPINNER);
+        assert_eq!(cadence.frame(), None);
+        assert!(!cadence.moves());
     }
 
     #[test]
