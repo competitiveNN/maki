@@ -4212,6 +4212,35 @@ fn cold_tool_snapshots_are_released_and_pending_for_restore() {
     assert!(!panel.pending_restores.contains("t3"));
 }
 
+#[test]
+fn snapshot_release_window_is_cached_and_invalidated_by_rebuild() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let (tx, _rx) = unbounded_channel();
+    panel.set_restore_channel(Some(EventSender::new(tx, 0)));
+    panel.tool_start(start("t1", BASH_TOOL_NAME));
+    panel.tool_done(done("t1"));
+    panel.tool_snapshot("t1", BufferSnapshot::plain_text("rendered".into()), None);
+    rebuild(&mut panel);
+
+    panel.scroll.seg = 100;
+    panel.release_snapshots_outside(100);
+    let key = panel
+        .release_scan_key
+        .expect("the processed release window is cached");
+    panel.release_snapshots_outside(100);
+    assert_eq!(
+        panel.release_scan_key,
+        Some(key),
+        "an unchanged keep window must not scan the transcript again"
+    );
+
+    panel.rebuild_tool_segment("t1");
+    assert_eq!(
+        panel.release_scan_key, None,
+        "a content/status rebuild invalidates the cached release window"
+    );
+}
+
 /// Snapshots inside the drawn range plus margin stay: releasing at the exact
 /// viewport edge would make a one-row scroll thrash restores.
 #[test]

@@ -166,6 +166,7 @@ pub struct MessagesPanel {
     /// Where the streaming segments start. `view` drops and rebuilds them
     /// every frame, so they always sit at the end of the cache.
     live_start: usize,
+    release_scan_key: Option<(usize, usize, usize, u64)>,
 }
 
 impl MessagesPanel {
@@ -224,11 +225,13 @@ impl MessagesPanel {
             session_id: None,
             task_id: None,
             live_start: 0,
+            release_scan_key: None,
         }
     }
 
     pub fn set_restore_channel(&mut self, event_tx: Option<EventSender>) {
         self.restore_event_tx = event_tx;
+        self.release_scan_key = None;
     }
 
     pub(crate) fn set_chat(&mut self, session_id: MakiId, task_id: Option<Arc<str>>) {
@@ -304,12 +307,14 @@ impl MessagesPanel {
         };
         *slot = msg;
         self.cache.clear();
+        self.release_scan_key = None;
     }
 
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
         self.messages = msgs;
         self.recompute_in_progress();
         self.cache.clear();
+        self.release_scan_key = None;
         self.refresh_elapsed_state();
         self.expanded_tools.clear();
         self.lua_clicks.clear();
@@ -1397,27 +1402,23 @@ impl MessagesPanel {
         if self.restore_event_tx.is_none() {
             return;
         }
-        let keep = self.scroll.seg.saturating_sub(IMAGE_KEEP_MARGIN_SEGMENTS)
-            ..=last_drawn.saturating_add(IMAGE_KEEP_MARGIN_SEGMENTS);
-        // A transcript that is entirely inside the viewport keeps all its
-        // snapshots, so skip the scan instead of building and dropping an
-        // empty list. Everything else is decided in one pass so a large
-        // finished transcript is not scanned twice per frame.
-        let has_outside_tool = self
-            .cache
-            .segments()
-            .iter()
-            .enumerate()
-            .any(|(i, seg)| !keep.contains(&i) && seg.tool_id.is_some());
-        if !has_outside_tool {
+        let keep_start = self
+            .scroll
+            .seg
+            .saturating_sub(IMAGE_KEEP_MARGIN_SEGMENTS);
+        let keep_end = last_drawn.saturating_add(IMAGE_KEEP_MARGIN_SEGMENTS);
+        let key = (
+            keep_start,
+            keep_end,
+            self.cache.len(),
+            self.theme_generation,
+        );
+        if self.release_scan_key == Some(key) {
             return;
         }
-        // Only consider tools not already pending restore; after the first
-        // release pass the steady state is "already pending or not droppable",
-        // so this avoids allocating and re-checking the whole transcript each
-        // frame. Candidates are collected in one segment pass, then resolved in
-        // one message pass: the old per-candidate `rfind` made this
-        // O(segments x messages) on a large scrolled-away transcript.
+        self.release_scan_key = Some(key);
+
+        let keep = keep_start..=keep_end;
         let mut candidates: HashSet<String> = HashSet::new();
         let mut has_outside_tool = false;
         for (i, seg) in self.cache.segments().iter().enumerate() {
@@ -1435,12 +1436,10 @@ impl MessagesPanel {
                 candidates.insert(id.to_owned());
             }
         }
-        if !has_outside_tool {
+        if !has_outside_tool || candidates.is_empty() {
             return;
         }
-        if candidates.is_empty() {
-            return;
-        }
+
         let mut cold: Vec<String> = Vec::new();
         for msg in &self.messages {
             let DisplayRole::Tool(t) = &msg.role else {
@@ -2109,6 +2108,7 @@ impl MessagesPanel {
 
     fn rebuild_tool_segment(&mut self, tool_id: &str) {
         self.elapsed_stale = true;
+        self.release_scan_key = None;
         let Some(msg) = self
             .messages
             .iter()
@@ -2155,6 +2155,7 @@ impl MessagesPanel {
             return;
         }
         self.elapsed_stale = true;
+        self.release_scan_key = None;
         for i in self.cache.msg_count()..self.messages.len() {
             let msg = &self.messages[i];
 
