@@ -14,12 +14,14 @@ use std::mem;
 use std::ops::Range;
 use std::time::Duration;
 
+/// One second of displayed elapsed time, the granularity of the countdown.
+const ELAPSED_STEP: Duration = Duration::from_secs(1);
+
 pub(crate) const GUTTER_COLS: u16 = 2;
 
 #[cfg(test)]
 use serial_test::serial;
 const INST_SUFFIX: &str = "__inst";
-const ELAPSED_STEP: Duration = Duration::from_secs(1);
 
 /// On a pane no wider than the gutter the body would get no room, so there
 /// the gutter steps aside. Everything that wraps, draws, copies or clicks asks
@@ -278,10 +280,6 @@ impl Segment {
         }
         self.invalidate_height();
         true
-    }
-
-    pub fn has_elapsed(&self) -> bool {
-        self.elapsed.is_some()
     }
 
     pub fn has_images(&self) -> bool {

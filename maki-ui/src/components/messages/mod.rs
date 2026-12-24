@@ -97,6 +97,13 @@ pub struct MessagesPanel {
     /// nothing to tick for elapsed time, so the per-frame scan can be
     /// skipped entirely.
     elapsed_count: usize,
+    /// Earliest instant any elapsed timer next changes, cached so
+    /// `cadence` does not scan all segments every frame. Recomputed when
+    /// the segment set changes or once a second when a timer advances.
+    next_elapsed: Option<Instant>,
+    /// True when `next_elapsed` is out of date; `tick`/`view` refresh it
+    /// before use so `cadence` never reads a past deadline and spins.
+    elapsed_stale: bool,
     streaming_thinking: StreamingContent,
     streaming_text: StreamingContent,
     started_at: Instant,
@@ -165,6 +172,8 @@ impl MessagesPanel {
             messages: Vec::new(),
             in_progress: 0,
             elapsed_count: 0,
+            next_elapsed: None,
+            elapsed_stale: true,
             streaming_thinking: StreamingContent::new(
                 thinking.label,
                 thinking.text_style,
@@ -295,7 +304,7 @@ impl MessagesPanel {
         self.messages = msgs;
         self.recompute_in_progress();
         self.cache.clear();
-        self.elapsed_count = 0;
+        self.refresh_elapsed_state();
         self.expanded_tools.clear();
         self.lua_clicks.clear();
         self.click_order.clear();
@@ -645,6 +654,7 @@ impl MessagesPanel {
         if blocks.is_empty() {
             return;
         }
+        self.elapsed_stale = true;
         let inst_id = segment::instruction_id(parent_id);
         let Some(seg_idx) = self.cache.find_by_tool_id(&inst_id) else {
             return;
@@ -777,8 +787,34 @@ impl MessagesPanel {
             .count();
     }
 
-    fn recompute_elapsed(&self) -> usize {
-        self.cache.segments().iter().filter(|seg| seg.has_elapsed()).count()
+    /// Recompute the elapsed count and the earliest next-change instant in
+    /// a single pass. Called when the segment set or a timer changes, never
+    /// per frame, so an idle transcript stays cheap.
+    fn refresh_elapsed_state(&mut self) {
+        let now = Instant::now();
+        let mut count = 0usize;
+        let mut next: Option<Duration> = None;
+        for seg in self.cache.segments() {
+            let Some(due) = seg.elapsed_due() else {
+                continue;
+            };
+            count += 1;
+            next = Some(match next {
+                Some(n) => n.min(due),
+                None => due,
+            });
+        }
+        self.elapsed_count = count;
+        self.next_elapsed = next.map(|d| now + d);
+        self.elapsed_stale = false;
+    }
+
+    /// Refresh the cached elapsed deadline if anything may have changed it.
+    /// Cheap (a bool) when fresh, so the per-frame paths stay O(1).
+    fn refresh_elapsed_if_stale(&mut self) {
+        if self.elapsed_stale {
+            self.refresh_elapsed_state();
+        }
     }
 
     fn has_in_progress(&self) -> bool {
@@ -1227,6 +1263,7 @@ impl MessagesPanel {
     /// running tool had to claim it was animating: it was the only way to keep
     /// them fed.
     pub fn tick(&mut self) -> Dirty {
+        self.refresh_elapsed_if_stale();
         let mut dirty = self.drain_highlights() | self.poll_live_bufs() | self.refresh_images();
         if self.show_idle_splash() {
             dirty |= self.idle_splash.poll_update(update::latest_version());
@@ -1385,6 +1422,7 @@ impl MessagesPanel {
         lua_commands: &[LuaCommandInfo],
     ) {
         self.viewport_height = area.height;
+        self.refresh_elapsed_if_stale();
         let width = area.width.saturating_sub(1);
         let theme_gen = theme::generation();
         let theme_changed = self.theme_generation != theme_gen;
@@ -1518,6 +1556,8 @@ impl MessagesPanel {
     /// Same order and spacers as `rebuild_line_cache` builds once they flush,
     /// so a [`ScrollPos`] still points at the same text after the flush.
     fn rebuild_live_segments(&mut self, width: u16) {
+        // Live text/thinking segments carry no elapsed and truncation only
+        // drops those, so this must not re-arm a per-frame refresh.
         self.live_start = self.cache.len();
         if !self.streaming_thinking.is_empty() {
             let collapsed = thinking::collapsed_view(
@@ -1936,15 +1976,16 @@ impl MessagesPanel {
         self.elapsed_count > 0
     }
 
+    /// Time until the earliest elapsed timer changes its displayed second.
+    /// Reads the cached deadline; the cache is refreshed wherever segments
+    /// are rebuilt or a timer advances, so an idle transcript with finished
+    /// elapsed tools does not re-scan segments every frame.
     fn elapsed_due(&self) -> Option<Duration> {
         if self.elapsed_count == 0 {
             return None;
         }
-        self.cache
-            .segments()
-            .iter()
-            .filter_map(Segment::elapsed_due)
-            .min()
+        let next = self.next_elapsed?;
+        Some(next.saturating_duration_since(Instant::now()))
     }
 
     fn update_spinners(&mut self) {
@@ -1956,6 +1997,9 @@ impl MessagesPanel {
             seg.update_spinners(&spinner_span);
             seg.update_elapsed();
         }
+        // Timers may have advanced a second; re-arm so the next tick/view
+        // recomputes the cached deadline. The scan stays on the elapsed tick.
+        self.elapsed_stale = true;
     }
 
     fn drain_highlights(&mut self) -> Dirty {
@@ -1975,6 +2019,7 @@ impl MessagesPanel {
     }
 
     fn rebuild_tool_segment(&mut self, tool_id: &str) {
+        self.elapsed_stale = true;
         let Some(msg) = self
             .messages
             .iter()
@@ -2008,7 +2053,7 @@ impl MessagesPanel {
             seg.update_with_reuse(tl, &self.hl_worker);
             seg.set_images(message_images(msg));
         }
-        self.elapsed_count = self.recompute_elapsed();
+        self.refresh_elapsed_state();
 
         if let Some(blocks) = instructions {
             self.upsert_instruction_segment(tool_id, &blocks);
@@ -2019,6 +2064,7 @@ impl MessagesPanel {
         if !self.cache.needs_rebuild(self.messages.len()) {
             return;
         }
+        self.elapsed_stale = true;
         for i in self.cache.msg_count()..self.messages.len() {
             let msg = &self.messages[i];
 
@@ -2052,7 +2098,7 @@ impl MessagesPanel {
             }
         }
         self.cache.mark_built(self.messages.len());
-        self.elapsed_count = self.recompute_elapsed();
+        self.refresh_elapsed_state();
     }
 
     /// Clamps the scroll position against the document end and applies the

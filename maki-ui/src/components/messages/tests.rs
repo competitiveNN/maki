@@ -636,6 +636,67 @@ fn cadence_while_a_tool_is_in_progress(text_streaming: bool) -> Cadence {
     panel.cadence()
 }
 
+/// A finished/moved tool keeps its elapsed timer on the row. The cached
+/// deadline must still ask for about one frame a second (so the countdown
+/// turns over) and must not collapse to "now" and spin: that would pin the
+/// loop while an idle transcript with elapsed tools sits on screen.
+#[test]
+fn finished_elapsed_tool_deadline_is_a_positive_clock_not_a_spin() {
+    let mut panel = movable_panel(true);
+    panel.set_tool_background(
+        MOVABLE_ID,
+        BackgroundBadge {
+            id: MOVABLE_ID.into(),
+            started_at: Instant::now().checked_sub(Duration::from_secs(ELAPSED_SECS)),
+            outcome: None,
+        },
+    );
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    // render() built the segments and refreshed the cached deadline.
+
+    let mut saw_clock = false;
+    for _ in 0..50 {
+        let cadence = panel.cadence();
+        if let Some(frame) = cadence.frame() {
+            let ms = frame.as_millis();
+            assert!(
+                ms > 0,
+                "elapsed deadline must not be due-now (would spin): {ms}ms"
+            );
+            assert!(
+                ms <= 1_100,
+                "elapsed deadline should be about one second, got {ms}ms"
+            );
+            saw_clock = true;
+        }
+    }
+    assert!(saw_clock, "a finished elapsed tool owes a frame");
+}
+
+/// `rebuild_line_cache` is a no-op when nothing changed and must not re-arm
+/// a refresh or scan; the cached deadline stays stable across calls.
+#[test]
+fn elapsed_deadline_survives_repeated_cadence_calls() {
+    let mut panel = movable_panel(true);
+    panel.set_tool_background(
+        MOVABLE_ID,
+        BackgroundBadge {
+            id: MOVABLE_ID.into(),
+            started_at: Instant::now().checked_sub(Duration::from_secs(ELAPSED_SECS)),
+            outcome: None,
+        },
+    );
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let first = panel.cadence().frame();
+    for _ in 0..100 {
+        assert_eq!(
+            panel.cadence().frame(),
+            first,
+            "deadline must be stable without rescanning"
+        );
+    }
+}
+
 /// Without the `show_idle_splash` gate the splash keeps asking for smooth
 /// frames for the rest of the session, long after the first message pushed it
 /// off screen.
