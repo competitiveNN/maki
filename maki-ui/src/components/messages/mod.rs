@@ -90,6 +90,13 @@ pub struct PromptProgress {
 
 pub struct MessagesPanel {
     messages: Vec<DisplayMessage>,
+    /// Number of tool messages still running. Maintained instead of scanned
+    /// per frame so an idle chat with a long transcript stays cheap.
+    in_progress: usize,
+    /// Number of segments showing an elapsed timer. Zero means there is
+    /// nothing to tick for elapsed time, so the per-frame scan can be
+    /// skipped entirely.
+    elapsed_count: usize,
     streaming_thinking: StreamingContent,
     streaming_text: StreamingContent,
     started_at: Instant,
@@ -156,6 +163,8 @@ impl MessagesPanel {
         let ms = ui_config.typewriter_ms_per_char;
         Self {
             messages: Vec::new(),
+            in_progress: 0,
+            elapsed_count: 0,
             streaming_thinking: StreamingContent::new(
                 thinking.label,
                 thinking.text_style,
@@ -284,7 +293,9 @@ impl MessagesPanel {
 
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
         self.messages = msgs;
+        self.recompute_in_progress();
         self.cache.clear();
+        self.elapsed_count = 0;
         self.expanded_tools.clear();
         self.lua_clicks.clear();
         self.click_order.clear();
@@ -322,6 +333,7 @@ impl MessagesPanel {
         let mut msg = DisplayMessage::new(role, String::new());
         msg.timestamp = Some(format_timestamp_now(self.clock_format));
         self.messages.push(msg);
+        self.in_progress += 1;
     }
 
     pub fn tool_start(&mut self, event: ToolStartEvent) {
@@ -354,6 +366,7 @@ impl MessagesPanel {
         msg.render_header = event.render_header;
         msg.timestamp = Some(format_timestamp_now(self.clock_format));
         self.messages.push(msg);
+        self.in_progress += 1;
     }
 
     pub fn tool_output(&mut self, tool_id: &str, content: String) {
@@ -377,14 +390,24 @@ impl MessagesPanel {
     }
 
     pub fn tool_done(&mut self, event: ToolDoneEvent) {
-        if let Some(msg) = self.find_tool_msg_mut(&event.id) {
-            if let DisplayRole::Tool(t) = &mut msg.role {
-                t.status = if event.is_error {
-                    ToolStatus::Error
-                } else {
-                    ToolStatus::Success
-                };
+        let status = if event.is_error {
+            ToolStatus::Error
+        } else {
+            ToolStatus::Success
+        };
+        let msg_idx = self
+            .messages
+            .iter()
+            .rposition(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == event.id));
+        if let Some(msg_idx) = msg_idx {
+            let was_in_progress = matches!(&self.messages[msg_idx].role, DisplayRole::Tool(t) if t.status == ToolStatus::InProgress);
+            if let DisplayRole::Tool(t) = &mut self.messages[msg_idx].role {
+                t.status = status;
             }
+            if was_in_progress {
+                self.in_progress = self.in_progress.saturating_sub(1);
+            }
+            let msg = &mut self.messages[msg_idx];
             msg.movable = false;
             if event.backgrounded && msg.background.is_none() {
                 msg.background = Some(BackgroundBadge::moved(&event));
@@ -437,11 +460,8 @@ impl MessagesPanel {
 
     /// Ends a row that no `ToolDone` will reach.
     pub fn settle_tool(&mut self, tool_id: &str, status: ToolStatus) {
-        self.update_tool(tool_id, |msg| {
-            if let DisplayRole::Tool(tool) = &mut msg.role {
-                tool.status = status;
-            }
-        });
+        self.set_tool_status(tool_id, status);
+        self.rebuild_tool_segment(tool_id);
         self.sync_buf(tool_id);
     }
 
@@ -698,12 +718,11 @@ impl MessagesPanel {
     pub fn cancel_in_progress(&mut self) {
         let affected_ids: Vec<String> = self
             .messages
-            .iter_mut()
+            .iter()
             .filter_map(|msg| {
-                if let DisplayRole::Tool(t) = &mut msg.role
+                if let DisplayRole::Tool(t) = &msg.role
                     && t.status == ToolStatus::InProgress
                 {
-                    t.status = ToolStatus::Error;
                     Some(t.id.clone())
                 } else {
                     None
@@ -712,6 +731,7 @@ impl MessagesPanel {
             .collect();
 
         for id in &affected_ids {
+            self.set_tool_status(id, ToolStatus::Error);
             // The stale-run_id filter drops these tools' ToolDone events,
             // so their bufs settle here.
             self.sync_buf(id);
@@ -720,12 +740,49 @@ impl MessagesPanel {
     }
 
     pub fn in_progress_count(&self) -> usize {
-        self.messages
+        self.in_progress
+    }
+
+    /// Set a tool's status, keeping [`Self::in_progress`] in sync. Callers
+    /// must rebuild the segment (or reload) when the status changes so the
+    /// spinner/rendering follows.
+    fn set_tool_status(&mut self, tool_id: &str, status: ToolStatus) {
+        let Some(msg) = self
+            .messages
+            .iter_mut()
+            .find(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
+        else {
+            return;
+        };
+        let DisplayRole::Tool(tool) = &mut msg.role else {
+            return;
+        };
+        if tool.status == status {
+            return;
+        }
+        if tool.status == ToolStatus::InProgress {
+            self.in_progress = self.in_progress.saturating_sub(1);
+        }
+        if status == ToolStatus::InProgress {
+            self.in_progress += 1;
+        }
+        tool.status = status;
+    }
+
+    fn recompute_in_progress(&mut self) {
+        self.in_progress = self
+            .messages
             .iter()
-            .filter(
-                |m| matches!(&m.role, DisplayRole::Tool(t) if t.status == ToolStatus::InProgress),
-            )
-            .count()
+            .filter(|m| matches!(&m.role, DisplayRole::Tool(t) if t.status == ToolStatus::InProgress))
+            .count();
+    }
+
+    fn recompute_elapsed(&self) -> usize {
+        self.cache.segments().iter().filter(|seg| seg.has_elapsed()).count()
+    }
+
+    fn has_in_progress(&self) -> bool {
+        self.in_progress_count() > 0
     }
 
     #[cfg(test)]
@@ -1177,6 +1234,20 @@ impl MessagesPanel {
         dirty
     }
 
+    /// Whether a non-visible chat still needs `tick`. The visible chat always
+    /// ticks; this gates background chats so a large finished transcript is
+    /// not scanned every frame.
+    pub fn needs_background_tick(&self) -> bool {
+        self.has_in_progress()
+            || self.streaming_text.is_animating()
+            || self.streaming_thinking.is_animating()
+            || !self.live_bufs.is_empty()
+            || !self.watched_bufs.is_empty()
+            || self.hl_worker.has_pending()
+            || self.accent.is_animating()
+            || self.show_idle_splash()
+    }
+
     pub fn cadence(&self) -> Cadence {
         let smooth = self.streaming_text.is_animating()
             || self.accent.is_animating()
@@ -1185,7 +1256,7 @@ impl MessagesPanel {
         Cadence::any([
             // A running tool draws a spinner. Its output arriving is data, and
             // `tick` reports that separately.
-            Cadence::when(self.in_progress_count() > 0, Cadence::SPINNER),
+            Cadence::when(self.has_in_progress(), Cadence::SPINNER),
             // A moved row's elapsed time only changes once a second, and it
             // may tick for hours.
             self.elapsed_due().map_or(Cadence::IDLE, Cadence::clock),
@@ -1206,10 +1277,16 @@ impl MessagesPanel {
     fn refresh_images(&mut self) -> Dirty {
         let generation = terminal_image::generation();
         if generation == self.image_generation {
+            // Most transcripts have no inline images; avoid an O(segments)
+            // scan every tick unless at least one segment holds an image.
+            if !self.cache.segments().iter().any(Segment::has_images) {
+                return Dirty::NO;
+            }
             return Dirty::any(
                 self.cache
                     .segments_mut()
                     .iter_mut()
+                    .filter(|seg| seg.has_images())
                     .map(Segment::poll_images),
             );
         }
@@ -1228,7 +1305,7 @@ impl MessagesPanel {
         let keep = self.scroll.seg.saturating_sub(IMAGE_KEEP_MARGIN_SEGMENTS)
             ..=last_drawn.saturating_add(IMAGE_KEEP_MARGIN_SEGMENTS);
         for (i, seg) in self.cache.segments_mut().iter_mut().enumerate() {
-            if !keep.contains(&i) {
+            if !keep.contains(&i) && seg.has_images() {
                 seg.release_images();
             }
         }
@@ -1243,6 +1320,19 @@ impl MessagesPanel {
     fn release_snapshots_outside(&mut self, last_drawn: usize) {
         let keep = self.scroll.seg.saturating_sub(IMAGE_KEEP_MARGIN_SEGMENTS)
             ..=last_drawn.saturating_add(IMAGE_KEEP_MARGIN_SEGMENTS);
+        // A transcript that is entirely inside the viewport keeps all its
+        // snapshots, so skip the scan instead of building and dropping an
+        // empty list. Everything else is decided in one pass so a large
+        // finished transcript is not scanned twice per frame.
+        let has_outside_tool = self
+            .cache
+            .segments()
+            .iter()
+            .enumerate()
+            .any(|(i, seg)| !keep.contains(&i) && seg.tool_id.is_some());
+        if !has_outside_tool {
+            return;
+        }
         let dropped: Vec<String> = self
             .cache
             .segments()
@@ -1333,7 +1423,13 @@ impl MessagesPanel {
             );
         }
         self.rebuild_line_cache();
-        if self.in_progress_count() > 0 || self.elapsed_due().is_some() {
+        let has_in_progress = self.has_in_progress();
+        let elapsed_due = if has_in_progress || self.has_elapsed() {
+            self.elapsed_due()
+        } else {
+            None
+        };
+        if has_in_progress || elapsed_due.is_some() {
             self.update_spinners();
         }
 
@@ -1836,7 +1932,14 @@ impl MessagesPanel {
         true
     }
 
+    fn has_elapsed(&self) -> bool {
+        self.elapsed_count > 0
+    }
+
     fn elapsed_due(&self) -> Option<Duration> {
+        if self.elapsed_count == 0 {
+            return None;
+        }
         self.cache
             .segments()
             .iter()
@@ -1900,9 +2003,12 @@ impl MessagesPanel {
             .as_deref()
             .and_then(|o| o.owned_instructions());
 
-        let seg = self.cache.get_mut(seg_idx).unwrap();
-        seg.update_with_reuse(tl, &self.hl_worker);
-        seg.set_images(message_images(msg));
+        {
+            let seg = self.cache.get_mut(seg_idx).unwrap();
+            seg.update_with_reuse(tl, &self.hl_worker);
+            seg.set_images(message_images(msg));
+        }
+        self.elapsed_count = self.recompute_elapsed();
 
         if let Some(blocks) = instructions {
             self.upsert_instruction_segment(tool_id, &blocks);
@@ -1946,6 +2052,7 @@ impl MessagesPanel {
             }
         }
         self.cache.mark_built(self.messages.len());
+        self.elapsed_count = self.recompute_elapsed();
     }
 
     /// Clamps the scroll position against the document end and applies the

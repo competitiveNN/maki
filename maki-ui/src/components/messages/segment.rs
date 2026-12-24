@@ -264,19 +264,28 @@ impl Segment {
 
     /// Rewrites the elapsed time once per second. The text can change width,
     /// so the cached height goes with it.
-    pub fn update_elapsed(&mut self) {
+    pub fn update_elapsed(&mut self) -> bool {
         let Some(elapsed) = &mut self.elapsed else {
-            return;
+            return false;
         };
         let secs = elapsed.since.elapsed().as_secs();
         if secs == elapsed.shown_secs {
-            return;
+            return false;
         }
         elapsed.shown_secs = secs;
         if let Some(header) = self.lines.first_mut() {
             elapsed.refit(header, secs);
         }
         self.invalidate_height();
+        true
+    }
+
+    pub fn has_elapsed(&self) -> bool {
+        self.elapsed.is_some()
+    }
+
+    pub fn has_images(&self) -> bool {
+        !self.images.is_empty()
     }
 
     fn reuse_highlight(

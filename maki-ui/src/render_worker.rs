@@ -1,7 +1,7 @@
 //! Queues tool-content rendering and lets callers discard stale results by ID.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::components::code_view::{self, RenderLimits};
@@ -18,6 +18,9 @@ static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(0);
 pub struct RenderWorker {
     result_tx: Sender<RenderResult>,
     result_rx: Receiver<RenderResult>,
+    /// Submitted jobs that have not been received yet. Lets callers decide
+    /// whether a chat can be skipped without polling the worker every frame.
+    inflight: AtomicUsize,
 }
 
 impl RenderWorker {
@@ -26,6 +29,7 @@ impl RenderWorker {
         Self {
             result_tx,
             result_rx,
+            inflight: AtomicUsize::new(0),
         }
     }
 
@@ -36,6 +40,7 @@ impl RenderWorker {
         limits: RenderLimits,
     ) -> u64 {
         let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
+        self.inflight.fetch_add(1, Ordering::Relaxed);
         let result_tx = self.result_tx.clone();
         maki_highlight::pool::spawn(move || {
             let content = code_view::render_tool_content(
@@ -53,7 +58,17 @@ impl RenderWorker {
     }
 
     pub fn try_recv(&self) -> Option<RenderResult> {
-        self.result_rx.try_recv().ok()
+        let result = self.result_rx.try_recv().ok();
+        if result.is_some() {
+            self.inflight.fetch_sub(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// Jobs submitted but not yet received. Approximate under concurrent
+    /// senders, but only used to decide whether a tick is worthwhile.
+    pub fn has_pending(&self) -> bool {
+        self.inflight.load(Ordering::Relaxed) > 0
     }
 }
 

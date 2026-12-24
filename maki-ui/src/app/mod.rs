@@ -2908,7 +2908,16 @@ impl App {
             | self.tick_file_picker()
             | self.tick_input_changed()
             | self.tick_background_moves()
-            | Dirty::any(self.chats.iter_mut().map(Chat::tick))
+            | Dirty::any(self.chats.iter_mut().enumerate().map(|(i, chat)| {
+                // Only the visible chat is drawn. Background chats still need
+                // ticks while they have live output, running tools or motion;
+                // an idle finished chat has nothing to poll.
+                if i == self.active_chat || chat.needs_background_tick() {
+                    chat.tick()
+                } else {
+                    Dirty::NO
+                }
+            }))
     }
 
     pub(crate) fn open_alert(&mut self, message: String) {
