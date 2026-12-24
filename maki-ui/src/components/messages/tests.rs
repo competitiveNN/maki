@@ -4106,3 +4106,36 @@ fn large_transcript_with_elapsed_tools_never_asks_for_a_zero_frame() {
         }
     }
 }
+
+/// A transcript carrying images has a `pending_restores` entry and a per-tick
+/// image poll. Both must stay on the idle cadence (up to `IDLE_POLL`, no 0ms
+/// frame) rather than pinning a fast loop.
+#[test]
+fn image_transcript_cadence_stays_idle() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    for i in 0..100 {
+        panel.tool_start(start(&format!("t{i}"), BASH_TOOL_NAME));
+        panel.tool_done(done(&format!("t{i}")));
+    }
+    let source = ImageSource::new(ImageMediaType::Png, Arc::from(UNDECODABLE_IMAGE));
+    panel.push(DisplayMessage::with_images(
+        DisplayRole::User,
+        "look".into(),
+        vec![source],
+    ));
+    rebuild(&mut panel);
+    assert!(panel.has_images_any);
+    assert!(
+        panel.cadence().frame().is_none_or(|due| !due.is_zero()),
+        "before the first frame a new transcript owes its first paint"
+    );
+    // Let any first-paint frame elapse, then the loop must be idle.
+    for _ in 0..50 {
+        let frame = panel.cadence().frame();
+        assert!(
+            frame.is_none_or(|due| !due.is_zero() && due <= Duration::from_millis(250)),
+            "cadence must idle at the poll rate, not pin a fast loop: {frame:?}"
+        );
+        let _ = panel.tick();
+    }
+}
