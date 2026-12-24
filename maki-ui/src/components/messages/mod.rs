@@ -104,6 +104,11 @@ pub struct MessagesPanel {
     /// True when `next_elapsed` is out of date; `tick`/`view` refresh it
     /// before use so `cadence` never reads a past deadline and spins.
     elapsed_stale: bool,
+    /// Whether any cached segment holds an inline image. Images only arrive
+    /// with a rebuild (`set_images`), never with a poll, so this is refreshed
+    /// there and lets `refresh_images` skip its per-tick scan of a transcript
+    /// that has no images.
+    has_images_any: bool,
     streaming_thinking: StreamingContent,
     streaming_text: StreamingContent,
     started_at: Instant,
@@ -174,6 +179,7 @@ impl MessagesPanel {
             elapsed_count: 0,
             next_elapsed: None,
             elapsed_stale: true,
+            has_images_any: false,
             streaming_thinking: StreamingContent::new(
                 thinking.label,
                 thinking.text_style,
@@ -315,6 +321,7 @@ impl MessagesPanel {
         self.pending_restores.clear();
         self.highlight_segment = None;
         self.live_thinking_expanded = false;
+        self.has_images_any = false;
     }
 
     pub fn thinking_delta(&mut self, text: &str) {
@@ -807,6 +814,13 @@ impl MessagesPanel {
         self.elapsed_count = count;
         self.next_elapsed = next.map(|d| now + d);
         self.elapsed_stale = false;
+    }
+
+    /// Rebuild `has_images_any` from the whole cache. Only called on rebuild
+    /// paths (data arrival, resize), never per tick, so a large transcript
+    /// keeps paying this only when its content actually changes.
+    fn refresh_images_flag(&mut self) {
+        self.has_images_any = self.cache.segments().iter().any(Segment::has_images);
     }
 
     /// Refresh the cached elapsed deadline if anything may have changed it.
@@ -1316,7 +1330,9 @@ impl MessagesPanel {
         if generation == self.image_generation {
             // Most transcripts have no inline images; avoid an O(segments)
             // scan every tick unless at least one segment holds an image.
-            if !self.cache.segments().iter().any(Segment::has_images) {
+            // `has_images_any` is refreshed on every rebuild, and images only
+            // arrive with a rebuild, never with a poll.
+            if !self.has_images_any {
                 return Dirty::NO;
             }
             return Dirty::any(
@@ -2054,6 +2070,7 @@ impl MessagesPanel {
             seg.set_images(message_images(msg));
         }
         self.refresh_elapsed_state();
+        self.refresh_images_flag();
 
         if let Some(blocks) = instructions {
             self.upsert_instruction_segment(tool_id, &blocks);
@@ -2099,6 +2116,7 @@ impl MessagesPanel {
         }
         self.cache.mark_built(self.messages.len());
         self.refresh_elapsed_state();
+        self.refresh_images_flag();
     }
 
     /// Clamps the scroll position against the document end and applies the

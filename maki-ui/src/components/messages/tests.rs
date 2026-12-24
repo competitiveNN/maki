@@ -101,6 +101,36 @@ fn pasted_image_falls_back_to_text() {
     );
 }
 
+#[test]
+fn no_image_transcript_does_not_report_images() {
+    // A large transcript with no inline images must keep the flag false, so
+    // `refresh_images` skips its per-tick scan instead of walking every
+    // segment on each idle tick.
+    let mut panel = panel_with_tools(&[]);
+    for i in 0..200 {
+        panel.push(DisplayMessage::new(
+            DisplayRole::Assistant,
+            format!("line {i} of a long transcript"),
+        ));
+    }
+    rebuild(&mut panel);
+    assert!(!panel.has_images_any, "flag should be false with no images");
+}
+
+#[test]
+fn image_transcript_reports_images() {
+    let source = ImageSource::new(ImageMediaType::Png, Arc::from(UNDECODABLE_IMAGE));
+    let mut panel = panel_with_tools(&[]);
+    panel.image_picker = None;
+    panel.push(DisplayMessage::with_images(
+        DisplayRole::User,
+        "look".into(),
+        vec![source],
+    ));
+    rebuild(&mut panel);
+    assert!(panel.has_images_any, "flag should be true with an image");
+}
+
 /// Rows the image adds on top of the text, and whether the `[image]` line made
 /// it to the screen. The same fallback feeds both, so they have to agree. The
 /// panel lays text out one column short of the terminal, the scrollbar owns it.
