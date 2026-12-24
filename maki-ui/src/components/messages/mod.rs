@@ -1614,9 +1614,9 @@ impl MessagesPanel {
         // decides whether anything is drawn from them.
         if scrollbar::is_enabled() {
             let layout = self.layout();
-            let total_rows = layout.total_rows();
+            let (doc_row, total_rows) = layout.doc_row_and_total(self.scroll);
             if total_rows > u32::from(area.height) {
-                render_vertical_scrollbar(frame, area, total_rows, layout.doc_row(self.scroll));
+                render_vertical_scrollbar(frame, area, total_rows, doc_row);
             }
         }
     }

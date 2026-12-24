@@ -111,6 +111,23 @@ impl<'a> Layout<'a> {
         self.doc_row(self.end())
     }
 
+    /// `(doc_row(pos), total_rows())` from one height walk. The scrollbar and
+    /// winsaveview need both; separate walks sum the prefix twice.
+    pub fn doc_row_and_total(&self, pos: ScrollPos) -> (u32, u32) {
+        let len = self.len();
+        let prefix_end = pos.seg.min(len);
+        let mut doc = u32::from(pos.row);
+        let mut total = 0u32;
+        for i in 0..len {
+            let height = u32::from(self.height(i));
+            total = total.saturating_add(height);
+            if i < prefix_end {
+                doc = doc.saturating_add(height);
+            }
+        }
+        (doc, total)
+    }
+
     /// The inverse of [`Self::doc_row`], needed only by `winrestview`.
     pub fn at_row(&self, doc_row: u32) -> ScrollPos {
         self.advance(ScrollPos::default(), doc_row)
@@ -166,6 +183,24 @@ mod tests {
         assert_eq!(layout.at_row(4), pos(2, 0));
         assert_eq!(layout.doc_row(pos(2, 3)), 7);
         assert_eq!(layout.bottom(2), pos(2, 2));
+    }
+
+    #[test]
+    fn doc_row_and_total_match_separate_walks() {
+        let cache = cache(&[3, 1, 4]);
+        let layout = Layout::new(&cache, WIDTH);
+        for pos in [
+            pos(0, 0),
+            pos(0, 2),
+            pos(1, 0),
+            pos(2, 3),
+            pos(3, 0),
+            pos(99, 5),
+        ] {
+            let (doc, total) = layout.doc_row_and_total(pos);
+            assert_eq!(doc, layout.doc_row(pos), "doc row for {pos:?}");
+            assert_eq!(total, layout.total_rows(), "total for {pos:?}");
+        }
     }
 
     #[test_case(pos(0, 2), pos(1, 1), 2 ; "counts_rows_between")]
