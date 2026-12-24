@@ -167,6 +167,7 @@ pub struct MessagesPanel {
     /// every frame, so they always sit at the end of the cache.
     live_start: usize,
     release_scan_key: Option<(usize, usize, usize, u64)>,
+    image_release_scan_key: Option<(usize, usize, usize)>,
 }
 
 impl MessagesPanel {
@@ -226,6 +227,7 @@ impl MessagesPanel {
             task_id: None,
             live_start: 0,
             release_scan_key: None,
+            image_release_scan_key: None,
         }
     }
 
@@ -308,6 +310,7 @@ impl MessagesPanel {
         *slot = msg;
         self.cache.clear();
         self.release_scan_key = None;
+        self.image_release_scan_key = None;
     }
 
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
@@ -315,6 +318,7 @@ impl MessagesPanel {
         self.recompute_in_progress();
         self.cache.clear();
         self.release_scan_key = None;
+        self.image_release_scan_key = None;
         self.refresh_elapsed_state();
         self.expanded_tools.clear();
         self.lua_clicks.clear();
@@ -1383,8 +1387,18 @@ impl MessagesPanel {
         if !self.has_images_any {
             return;
         }
-        let keep = self.scroll.seg.saturating_sub(IMAGE_KEEP_MARGIN_SEGMENTS)
-            ..=last_drawn.saturating_add(IMAGE_KEEP_MARGIN_SEGMENTS);
+        let keep_start = self
+            .scroll
+            .seg
+            .saturating_sub(IMAGE_KEEP_MARGIN_SEGMENTS);
+        let keep_end = last_drawn.saturating_add(IMAGE_KEEP_MARGIN_SEGMENTS);
+        let key = (keep_start, keep_end, self.cache.len());
+        if self.image_release_scan_key == Some(key) {
+            return;
+        }
+        self.image_release_scan_key = Some(key);
+
+        let keep = keep_start..=keep_end;
         for (i, seg) in self.cache.segments_mut().iter_mut().enumerate() {
             if !keep.contains(&i) && seg.has_images() {
                 seg.release_images();
@@ -2109,6 +2123,7 @@ impl MessagesPanel {
     fn rebuild_tool_segment(&mut self, tool_id: &str) {
         self.elapsed_stale = true;
         self.release_scan_key = None;
+        self.image_release_scan_key = None;
         let Some(msg) = self
             .messages
             .iter()
@@ -2136,14 +2151,26 @@ impl MessagesPanel {
             .tool_output
             .as_deref()
             .and_then(|o| o.owned_instructions());
+        let had_images = self
+            .cache
+            .get(seg_idx)
+            .is_some_and(Segment::has_images);
 
         {
             let seg = self.cache.get_mut(seg_idx).unwrap();
             seg.update_with_reuse(tl, &self.hl_worker);
             seg.set_images(message_images(msg));
         }
-        self.refresh_elapsed_state();
-        self.refresh_images_flag();
+
+        let has_images = self
+            .cache
+            .get(seg_idx)
+            .is_some_and(Segment::has_images);
+        if has_images {
+            self.has_images_any = true;
+        } else if had_images && self.has_images_any {
+            self.refresh_images_flag();
+        }
 
         if let Some(blocks) = instructions {
             self.upsert_instruction_segment(tool_id, &blocks);
@@ -2156,6 +2183,7 @@ impl MessagesPanel {
         }
         self.elapsed_stale = true;
         self.release_scan_key = None;
+        self.image_release_scan_key = None;
         for i in self.cache.msg_count()..self.messages.len() {
             let msg = &self.messages[i];
 

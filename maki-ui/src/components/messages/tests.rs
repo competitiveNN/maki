@@ -4241,6 +4241,41 @@ fn snapshot_release_window_is_cached_and_invalidated_by_rebuild() {
     );
 }
 
+#[test]
+fn image_release_window_is_cached_and_invalidated_by_rebuild() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    for id in ["t0", "t1"] {
+        panel.tool_start(start(id, BASH_TOOL_NAME));
+        panel.tool_done(done(id));
+    }
+    let source = ImageSource::new(ImageMediaType::Png, Arc::from(UNDECODABLE_IMAGE));
+    panel.push(DisplayMessage::with_images(
+        DisplayRole::User,
+        "look".into(),
+        vec![source],
+    ));
+    rebuild(&mut panel);
+    assert!(panel.has_images_any);
+
+    panel.scroll.seg = 100;
+    panel.release_images_outside(100);
+    let key = panel
+        .image_release_scan_key
+        .expect("the processed image release window is cached");
+    panel.release_images_outside(100);
+    assert_eq!(
+        panel.image_release_scan_key,
+        Some(key),
+        "an unchanged image keep window must not scan the transcript again"
+    );
+
+    panel.rebuild_tool_segment("t0");
+    assert_eq!(
+        panel.image_release_scan_key, None,
+        "a content/status rebuild invalidates the cached image release window"
+    );
+}
+
 /// Snapshots inside the drawn range plus margin stay: releasing at the exact
 /// viewport edge would make a one-row scroll thrash restores.
 #[test]
