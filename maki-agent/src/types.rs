@@ -1293,6 +1293,11 @@ impl BufWatch {
         &self.buf
     }
 
+    /// Non-consuming peek for [`Self::changed`].
+    pub fn has_changed(&self) -> bool {
+        self.rx.has_changed().unwrap_or(false)
+    }
+
     /// The buf's lines, if they changed since this watch last looked.
     pub fn changed(&mut self) -> Option<BufferSnapshot> {
         self.rx.has_changed().unwrap_or(false).then(|| {
@@ -2387,6 +2392,20 @@ mod tests {
             assert_eq!(watch.changed().unwrap().text(), "a\nb");
             assert!(watch.changed().is_none());
         }
+    }
+
+    #[test]
+    fn has_changed_peeks_without_consuming() {
+        let buf = Arc::new(SharedBuf::new());
+        let mut watch = BufWatch::new(Arc::clone(&buf));
+        assert!(!watch.has_changed());
+
+        buf.append(line("a"));
+        assert!(watch.has_changed());
+        assert!(watch.has_changed(), "peeking must not consume the revision");
+
+        assert_eq!(watch.changed().unwrap().text(), "a");
+        assert!(!watch.has_changed());
     }
 
     #[test]

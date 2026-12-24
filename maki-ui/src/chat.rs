@@ -431,9 +431,10 @@ impl Chat {
     }
 
     /// Background (non-visible) chats only need polling while something in
-    /// them is still live: streaming text/thinking, a running tool, watched
-    /// live buffers, or an active animation/cadence. This keeps a finished
-    /// background chat with a large transcript out of the per-tick scan.
+    /// them is still live: streaming text/thinking, a running tool, an unseen
+    /// watched buffer revision, or an active animation/cadence. This keeps a
+    /// finished background chat with a large transcript out of the per-tick
+    /// scan.
     pub fn needs_background_tick(&self) -> bool {
         self.messages_panel.needs_background_tick()
     }

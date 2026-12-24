@@ -2027,6 +2027,41 @@ fn tool_done_moves_live_buf_to_watched_polled_but_not_animating() {
 }
 
 #[test]
+fn consumed_watched_buf_does_not_keep_background_tick_eligible() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    let buf = finish_with_live_buf(&mut panel, "t1", "before", false);
+    assert!(panel.watching("t1"));
+
+    let deadline = Instant::now() + HIGHLIGHT_DEADLINE;
+    while panel.hl_worker.has_pending() {
+        let _ = panel.tick();
+        assert!(Instant::now() < deadline, "highlight job did not settle");
+        std::thread::yield_now();
+    }
+    assert_eq!(panel.poll_live_bufs(), Dirty::NO, "{QUIET}");
+    assert!(!panel.needs_background_tick(), "{QUIET}");
+
+    buf.set_lines(vec![snap_line("late")]);
+    assert!(panel.needs_background_tick(), "{OWED}");
+
+    assert_eq!(panel.poll_live_bufs(), Dirty::YES, "{OWED}");
+    let msg = panel.find_tool_msg("t1").unwrap();
+    assert_eq!(
+        msg.render_snapshot.as_ref().unwrap().first_line_text(),
+        "late"
+    );
+
+    let deadline = Instant::now() + HIGHLIGHT_DEADLINE;
+    while panel.hl_worker.has_pending() {
+        let _ = panel.tick();
+        assert!(Instant::now() < deadline, "highlight job did not settle");
+        std::thread::yield_now();
+    }
+    assert_eq!(panel.poll_live_bufs(), Dirty::NO, "{QUIET}");
+    assert!(!panel.needs_background_tick(), "{QUIET}");
+}
+
+#[test]
 fn watched_fifo_evicts_oldest_which_stops_polling_and_restores_with_recorded_clicks() {
     let (eh, probe) = maki_lua::test_support::probed_event_handle();
     let (tx, _rx) = unbounded_channel();

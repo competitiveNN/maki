@@ -1316,13 +1316,16 @@ impl MessagesPanel {
 
     /// Whether a non-visible chat still needs `tick`. The visible chat always
     /// ticks; this gates background chats so a large finished transcript is
-    /// not scanned every frame.
+    /// not scanned every frame. A consumed warm buf is idle until a new write.
     pub fn needs_background_tick(&self) -> bool {
         self.has_in_progress()
             || self.streaming_text.is_animating()
             || self.streaming_thinking.is_animating()
             || !self.live_bufs.is_empty()
-            || !self.watched_bufs.is_empty()
+            || self
+                .watched_bufs
+                .iter()
+                .any(|(_, watch)| watch.has_changed())
             || self.hl_worker.has_pending()
             || self.accent.is_animating()
             || self.show_idle_splash()
@@ -2082,6 +2085,16 @@ impl MessagesPanel {
     }
 
     fn update_spinners(&mut self) {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if let Ok(path) = std::env::var("MAKI_SCAN_COUNT_LOG") {
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 200000 {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                    let _ = writeln!(f, "scan segs={}", self.cache.len());
+                }
+            }
+        }
         let spinner_span = Span::styled(
             spinner_str(self.started_at.elapsed().as_millis()),
             theme::current().spinner,
