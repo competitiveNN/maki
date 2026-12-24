@@ -2092,14 +2092,16 @@ impl MessagesPanel {
     fn drain_highlights(&mut self) -> Dirty {
         let mut dirty = Dirty::NO;
         while let Some(result) = self.hl_worker.try_recv() {
+            let id = result.id;
+            let cancelled = result.cancelled;
+            let lines = result.lines;
             if let Some(seg) = self
                 .cache
                 .segments_mut()
                 .iter_mut()
-                .find(|s| s.matches_pending_highlight(result.id))
+                .find(|s| s.matches_pending_highlight(id))
             {
-                seg.apply_highlight_result(result.lines);
-                dirty = Dirty::YES;
+                dirty |= seg.settle_highlight_result(id, lines, cancelled, &self.hl_worker);
             }
         }
         dirty

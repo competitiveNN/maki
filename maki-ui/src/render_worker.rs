@@ -11,18 +11,29 @@ use ratatui::text::Line;
 pub struct RenderResult {
     pub id: u64,
     pub lines: Vec<Line<'static>>,
+    pub cancelled: bool,
 }
 
 static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(0);
 
 struct InflightGuard {
     inflight: Arc<AtomicUsize>,
+    result_tx: Sender<RenderResult>,
+    id: u64,
     completed: bool,
 }
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        if !self.completed {
+        if self.completed {
+            return;
+        }
+        let cancelled = RenderResult {
+            id: self.id,
+            lines: Vec::new(),
+            cancelled: true,
+        };
+        if self.result_tx.send(cancelled).is_err() {
             self.inflight.fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -60,9 +71,10 @@ impl RenderWorker {
     ) -> u64 {
         let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
         self.inflight.fetch_add(1, Ordering::Relaxed);
-        let result_tx = self.result_tx.clone();
         let guard = InflightGuard {
             inflight: Arc::clone(&self.inflight),
+            result_tx: self.result_tx.clone(),
+            id,
             completed: false,
         };
         maki_highlight::pool::spawn(move || {
@@ -72,10 +84,12 @@ impl RenderWorker {
                 true,
                 limits,
             );
-            if result_tx
+            if guard
+                .result_tx
                 .send(RenderResult {
                     id,
                     lines: content.lines,
+                    cancelled: false,
                 })
                 .is_ok()
             {
@@ -170,10 +184,14 @@ mod tests {
     }
 
     #[test]
-    fn dropped_uncompleted_job_settles_inflight_once() {
+    fn dropped_guard_without_receiver_decrements_inflight() {
         let inflight = Arc::new(AtomicUsize::new(1));
+        let (result_tx, result_rx) = channel::<RenderResult>();
+        drop(result_rx);
         let guard = InflightGuard {
             inflight: Arc::clone(&inflight),
+            result_tx,
+            id: 1,
             completed: false,
         };
 
@@ -183,10 +201,38 @@ mod tests {
     }
 
     #[test]
+    fn dropped_guard_queues_cancellation_until_drain() {
+        let worker = RenderWorker::new();
+        worker.inflight.fetch_add(1, Ordering::Relaxed);
+        let guard = InflightGuard {
+            inflight: Arc::clone(&worker.inflight),
+            result_tx: worker.result_tx.clone(),
+            id: 4242,
+            completed: false,
+        };
+
+        drop(guard);
+
+        assert_eq!(
+            worker.inflight.load(Ordering::Relaxed),
+            1,
+            "queued cancellation owns the decrement until try_recv drains it"
+        );
+        let result = worker.try_recv().expect("cancellation result");
+        assert_eq!(result.id, 4242);
+        assert!(result.cancelled);
+        assert_eq!(worker.inflight.load(Ordering::Relaxed), 0);
+        assert!(worker.try_recv().is_none());
+    }
+
+    #[test]
     fn completed_job_leaves_inflight_for_result_drain() {
         let inflight = Arc::new(AtomicUsize::new(1));
+        let (result_tx, _result_rx) = channel::<RenderResult>();
         let guard = InflightGuard {
             inflight: Arc::clone(&inflight),
+            result_tx,
+            id: 1,
             completed: false,
         };
 

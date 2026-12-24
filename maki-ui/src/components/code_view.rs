@@ -424,7 +424,7 @@ impl SectionFlags {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RenderLimits {
     pub script: usize,
     pub output: usize,

@@ -843,6 +843,45 @@ fn pending_highlight_is_not_reenqueued_on_identical_rebuilds() {
 }
 
 #[test]
+fn settled_idle_highlight_panel_owes_no_frames_or_jobs() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.tool_start(start("t1", "read"));
+    panel.tool_done(ToolDoneEvent {
+        call: None,
+        id: "t1".into(),
+        tool: "read".into(),
+        output: Arc::new(ToolOutput::ReadCode {
+            path: "file.rs".into(),
+            start_line: 1,
+            lines: vec![HIGHLIGHTED_CODE.into()],
+            total_lines: 1,
+            instructions: None,
+        }),
+        is_error: false,
+        annotation: None,
+        written_path: None,
+        backgrounded: false,
+    });
+    rebuild(&mut panel);
+
+    let deadline = Instant::now() + HIGHLIGHT_DEADLINE;
+    while panel.hl_worker.has_pending() {
+        let _ = panel.tick();
+        assert!(Instant::now() < deadline, "highlight job did not settle");
+        std::thread::yield_now();
+    }
+
+    for _ in 0..100 {
+        assert_eq!(
+            panel.tick(),
+            Dirty::NO,
+            "settled idle panel requested another frame"
+        );
+    }
+    assert!(!panel.hl_worker.has_pending());
+}
+
+#[test]
 fn new_tool_after_in_place_update() {
     let mut panel = panel_with_tools(&[("t1", "bash")]);
     rebuild(&mut panel);

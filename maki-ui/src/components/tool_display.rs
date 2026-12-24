@@ -24,8 +24,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use crate::render_worker::RenderWorker;
-
 #[cfg(test)]
 use serial_test::serial;
 
@@ -171,6 +169,7 @@ impl ElapsedSpan {
     }
 }
 
+#[derive(Clone)]
 pub struct HighlightRequest {
     pub range: (usize, usize),
     pub input: Option<Arc<ToolInput>>,
@@ -178,7 +177,22 @@ pub struct HighlightRequest {
     pub limits: RenderLimits,
 }
 
+fn same_arc_option<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 impl HighlightRequest {
+    pub(crate) fn same_render(&self, other: &Self) -> bool {
+        self.range == other.range
+            && same_arc_option(&self.input, &other.input)
+            && same_arc_option(&self.output, &other.output)
+            && self.limits == other.limits
+    }
+
     fn new(
         range: (usize, usize),
         input: Option<Arc<ToolInput>>,
@@ -210,13 +224,6 @@ impl HighlightRequest {
             output,
             limits,
         })
-    }
-}
-
-impl ToolLines {
-    pub fn send_highlight(&self, worker: &RenderWorker) -> Option<u64> {
-        let hl = self.highlight.as_ref()?;
-        Some(worker.send(hl.input.clone(), hl.output.clone(), hl.limits))
     }
 }
 

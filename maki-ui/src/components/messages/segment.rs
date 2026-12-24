@@ -89,6 +89,9 @@ pub(super) struct Segment {
     pub truncation: SectionFlags,
     cached_height: Cell<Option<CachedHeight>>,
     pending_highlight: Option<u64>,
+    pending_request: Option<HighlightRequest>,
+    deferred_highlight: Option<Option<HighlightRequest>>,
+    applied_request: Option<HighlightRequest>,
     highlight_range: Option<(usize, usize)>,
     highlight_key: HighlightKey,
     pub spinner_lines: Vec<(usize, usize)>,
@@ -289,75 +292,98 @@ impl Segment {
     fn reuse_highlight(
         &self,
         key: &HighlightKey,
-        new_range: (usize, usize),
+        req: &HighlightRequest,
     ) -> Option<Vec<Line<'static>>> {
         if self.pending_highlight.is_some() || self.highlight_key != *key {
+            return None;
+        }
+        let applied = self.applied_request.as_ref()?;
+        if !applied.same_render(req) {
             return None;
         }
         let (s, e) = self.highlight_range?;
         if s > e || e > self.lines.len() {
             return None;
         }
-        if (e - s) != (new_range.1 - new_range.0) {
+        if (e - s) != (req.range.1 - req.range.0) {
             return None;
         }
         Some(self.lines[s..e].to_vec())
     }
 
-    pub fn apply_highlight(&mut self, tl: ToolLines, worker: &RenderWorker) {
-        self.pending_highlight = tl.send_highlight(worker);
-        self.highlight_range = tl.highlight.as_ref().map(|h| h.range);
-        self.highlight_key = HighlightKey::from_request(tl.highlight.as_ref());
-        self.spinner_lines = tl.spinner_lines;
+    fn apply_volatile(&mut self, tl: ToolLines) {
+        self.truncation = tl.truncation;
         self.gutter = Some(tl.gutter);
         self.gutter_spins = tl.gutter_spins;
+        self.set_lines(tl.lines);
+        self.spinner_lines = tl.spinner_lines;
         self.elapsed = tl.elapsed;
         self.snapshot_base = tl.snapshot_base;
-        self.truncation = tl.truncation;
-        self.set_lines(tl.lines);
+    }
+
+    fn begin_highlight(&mut self, req: HighlightRequest, worker: &RenderWorker) {
+        let id = worker.send(req.input.clone(), req.output.clone(), req.limits);
+        self.highlight_range = Some(req.range);
+        self.highlight_key = HighlightKey::from_request(Some(&req));
+        self.pending_highlight = Some(id);
+        self.pending_request = Some(req);
+        self.deferred_highlight = None;
+        self.applied_request = None;
+    }
+
+    pub fn apply_highlight(&mut self, tl: ToolLines, worker: &RenderWorker) {
+        let req = tl.highlight.clone();
+        self.deferred_highlight = None;
+        self.applied_request = None;
+        match req {
+            Some(req) => self.begin_highlight(req, worker),
+            None => {
+                self.pending_highlight = None;
+                self.pending_request = None;
+                self.highlight_range = None;
+                self.highlight_key = HighlightKey::from_request(None);
+            }
+        }
+        self.apply_volatile(tl);
     }
 
     pub fn update_with_reuse(&mut self, mut tl: ToolLines, worker: &RenderWorker) {
         let key = HighlightKey::from_request(tl.highlight.as_ref());
-        // An identical highlight job is already queued/running on the single
-        // lane. Re-enqueuing would overwrite its pending id, orphaning the
-        // in-flight result (it can never match) and, under a rebuild storm,
-        // flood the lane with duplicate work. Refresh volatile state only and
-        // let the outstanding result apply. A changed theme or range falls
-        // through to `reuse_highlight`/`apply_highlight` as a fresh request.
-        if self.pending_highlight.is_some()
-            && self.highlight_key == key
-            && tl
-                .highlight
-                .as_ref()
-                .is_some_and(|req| Some(req.range) == self.highlight_range)
-        {
-            self.truncation = tl.truncation;
-            self.gutter = Some(tl.gutter);
-            self.gutter_spins = tl.gutter_spins;
-            self.set_lines(tl.lines);
-            self.spinner_lines = tl.spinner_lines;
-            self.elapsed = tl.elapsed;
-            self.snapshot_base = tl.snapshot_base;
+        let incoming = tl.highlight.clone();
+
+        if self.pending_highlight.is_some() {
+            let same_inflight = self.highlight_key == key
+                && incoming.as_ref().is_some_and(|req| {
+                    self.pending_request
+                        .as_ref()
+                        .is_some_and(|pending| pending.same_render(req))
+                });
+            if same_inflight {
+                self.deferred_highlight = None;
+            } else {
+                // One running job plus at most one latest request. An outer
+                // Some(None) means the newest content wants no highlight.
+                self.deferred_highlight = Some(incoming);
+            }
+            self.apply_volatile(tl);
             return;
         }
-        let reused = tl.highlight.as_ref().and_then(|req| {
-            let hl_lines = self.reuse_highlight(&key, req.range)?;
+
+        let reused = incoming.as_ref().and_then(|req| {
+            let hl_lines = self.reuse_highlight(&key, req)?;
             let (s, _) = req.range;
             let new_end = s + hl_lines.len();
             tl.lines.splice(s..req.range.1, hl_lines);
             Some((s, new_end))
         });
-        self.truncation = tl.truncation;
+
         if let Some((s, e)) = reused {
-            self.gutter = Some(tl.gutter);
-            self.gutter_spins = tl.gutter_spins;
-            self.set_lines(tl.lines);
+            self.apply_volatile(tl);
             self.highlight_range = Some((s, e));
             self.pending_highlight = None;
-            self.spinner_lines = tl.spinner_lines;
-            self.elapsed = tl.elapsed;
-            self.snapshot_base = tl.snapshot_base;
+            self.pending_request = None;
+            self.deferred_highlight = None;
+            self.applied_request = incoming;
         } else {
             self.apply_highlight(tl, worker);
         }
@@ -376,6 +402,49 @@ impl Segment {
             self.invalidate_height();
         }
         self.pending_highlight = None;
+    }
+
+    pub fn settle_highlight_result(
+        &mut self,
+        id: u64,
+        lines: Vec<Line<'static>>,
+        cancelled: bool,
+        worker: &RenderWorker,
+    ) -> Dirty {
+        if self.pending_highlight != Some(id) {
+            return Dirty::NO;
+        }
+
+        let deferred = self.deferred_highlight.take();
+        let Some(latest) = deferred else {
+            self.pending_highlight = None;
+            let req = self.pending_request.take();
+            if cancelled {
+                self.applied_request = None;
+                self.highlight_range = None;
+                self.highlight_key = HighlightKey::from_request(None);
+                return Dirty::NO;
+            }
+            self.apply_highlight_result(lines);
+            self.applied_request = req;
+            return Dirty::YES;
+        };
+
+        // The running job was superseded or cancelled before its result was
+        // applied. Its old lines must not splice into newer content.
+        self.pending_highlight = None;
+        self.pending_request = None;
+        self.applied_request = None;
+        self.highlight_range = None;
+        self.highlight_key = HighlightKey::from_request(None);
+
+        match latest {
+            None => Dirty::NO,
+            Some(req) => {
+                self.begin_highlight(req, worker);
+                Dirty::NO
+            }
+        }
     }
 
     /// Keeps recorded line positions (spinners, buffer base) in step when
@@ -550,6 +619,7 @@ impl SegmentCache {
 mod tests {
     use super::super::super::tool_display::append_right_info;
     use super::*;
+    use maki_agent::ToolOutput;
     use std::time::{Duration, Instant};
     use test_case::test_case;
     use unicode_width::UnicodeWidthStr;
@@ -593,7 +663,6 @@ mod tests {
     #[serial]
     fn reuse_highlight_keys_on_theme_not_width() {
         use crate::components::code_view::RenderLimits;
-        use maki_agent::ToolOutput;
         use std::sync::Arc;
 
         let output = Arc::new(ToolOutput::ReadCode {
@@ -603,20 +672,20 @@ mod tests {
             total_lines: 1,
             instructions: None,
         });
-        let key = || {
-            HighlightKey::from_request(Some(&HighlightRequest {
-                range: (1, 3),
-                input: None,
-                output: Some(Arc::clone(&output)),
-                limits: RenderLimits {
-                    script: 0,
-                    output: 0,
-                },
-            }))
+        let req = HighlightRequest {
+            range: (1, 3),
+            input: None,
+            output: Some(Arc::clone(&output)),
+            limits: RenderLimits {
+                script: 0,
+                output: 0,
+            },
         };
+        let key = || HighlightKey::from_request(Some(&req));
         let seg = Segment {
             highlight_key: key(),
             highlight_range: Some((1, 3)),
+            applied_request: Some(req.clone()),
             lines: vec![
                 Line::raw("h"),
                 Line::raw("a"),
@@ -629,16 +698,121 @@ mod tests {
         // Highlighted lines are source lines, not wrapped rows (the worker
         // job carries no width), so the key deliberately omits width.
         assert!(
-            seg.reuse_highlight(&key(), (1, 3)).is_some(),
+            seg.reuse_highlight(&key(), &req).is_some(),
             "reuse must fire across a width change; highlight lines are width-independent"
         );
 
         theme::set(theme::load_by_name(OTHER_THEME).unwrap());
         assert!(
-            seg.reuse_highlight(&key(), (1, 3)).is_none(),
+            seg.reuse_highlight(&key(), &req).is_none(),
             "theme mismatch must force a fresh highlight, not splice old-palette lines"
         );
         theme::reset_to_default();
+    }
+
+    fn read_output(text: &str) -> Arc<ToolOutput> {
+        Arc::new(ToolOutput::ReadCode {
+            path: "f.rs".into(),
+            start_line: 1,
+            lines: vec![text.into()],
+            total_lines: 1,
+            instructions: None,
+        })
+    }
+
+    fn highlight_req(output: Arc<ToolOutput>) -> HighlightRequest {
+        HighlightRequest {
+            range: (0, 1),
+            input: None,
+            output: Some(output),
+            limits: crate::components::code_view::RenderLimits {
+                script: 64,
+                output: 64,
+            },
+        }
+    }
+
+    fn pending_highlight_seg(req: &HighlightRequest) -> Segment {
+        let mut seg = Segment::with_tool("t".into());
+        seg.lines = vec![Line::raw("old")];
+        seg.pending_highlight = Some(100);
+        seg.pending_request = Some(req.clone());
+        seg.highlight_range = Some(req.range);
+        seg.highlight_key = HighlightKey::from_request(Some(req));
+        seg
+    }
+
+    #[test]
+    fn changed_pending_highlight_defers_latest_request() {
+        let worker = RenderWorker::new();
+        let req1 = highlight_req(read_output("one"));
+        let req2 = highlight_req(read_output("two"));
+        let mut seg = pending_highlight_seg(&req1);
+
+        let mut tl = tool_lines(Span::raw("g"), false);
+        tl.lines = vec![Line::raw("new")];
+        tl.highlight = Some(req2.clone());
+        seg.update_with_reuse(tl, &worker);
+
+        assert_eq!(seg.pending_highlight, Some(100));
+        let deferred = seg.deferred_highlight.as_ref().expect("deferred");
+        let deferred_req = deferred.as_ref().expect("latest request");
+        assert!(Arc::ptr_eq(
+            deferred_req.output.as_ref().unwrap(),
+            req2.output.as_ref().unwrap()
+        ));
+        assert!(!worker.has_pending(), "deferred request waits for settle");
+
+        let dirty = seg.settle_highlight_result(100, vec![Line::raw("stale")], false, &worker);
+        assert_eq!(dirty, Dirty::NO);
+        assert!(seg.pending_highlight.is_some());
+        assert!(seg.deferred_highlight.is_none());
+        assert_eq!(seg.lines[0].spans[0].content.as_ref(), "new");
+        let pending = seg.pending_request.as_ref().expect("pending request");
+        assert!(Arc::ptr_eq(
+            pending.output.as_ref().unwrap(),
+            req2.output.as_ref().unwrap()
+        ));
+        assert!(worker.has_pending(), "latest deferred request was sent");
+    }
+
+    #[test]
+    fn none_highlight_while_pending_defers_clear_and_discards_result() {
+        let worker = RenderWorker::new();
+        let req1 = highlight_req(read_output("one"));
+        let mut seg = pending_highlight_seg(&req1);
+
+        let mut tl = tool_lines(Span::raw("g"), false);
+        tl.lines = vec![Line::raw("plain")];
+        tl.highlight = None;
+        seg.update_with_reuse(tl, &worker);
+
+        assert_eq!(seg.pending_highlight, Some(100));
+        assert!(matches!(seg.deferred_highlight, Some(None)));
+
+        let dirty = seg.settle_highlight_result(100, vec![Line::raw("old")], false, &worker);
+        assert_eq!(dirty, Dirty::NO);
+        assert_eq!(seg.pending_highlight, None);
+        assert!(seg.pending_request.is_none());
+        assert!(seg.deferred_highlight.is_none());
+        assert_eq!(seg.lines[0].spans[0].content.as_ref(), "plain");
+        assert!(!worker.has_pending());
+    }
+
+    #[test]
+    fn cancelled_highlight_clears_pending_state() {
+        let worker = RenderWorker::new();
+        let req1 = highlight_req(read_output("one"));
+        let mut seg = pending_highlight_seg(&req1);
+
+        let dirty = seg.settle_highlight_result(100, Vec::new(), true, &worker);
+        assert_eq!(dirty, Dirty::NO);
+        assert_eq!(seg.pending_highlight, None);
+        assert!(seg.pending_request.is_none());
+        assert!(seg.deferred_highlight.is_none());
+        assert_eq!(seg.highlight_range, None);
+        assert!(seg.applied_request.is_none());
+        assert!(!worker.has_pending());
     }
 
     fn ticking_since(ago: Duration, shown_secs: u64) -> Segment {
