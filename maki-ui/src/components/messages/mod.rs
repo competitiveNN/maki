@@ -798,6 +798,19 @@ impl MessagesPanel {
     /// a single pass. Called when the segment set or a timer changes, never
     /// per frame, so an idle transcript stays cheap.
     fn refresh_elapsed_state(&mut self) {
+        // Advance any timer whose second already rolled over before the
+        // deadline is computed. Otherwise a just-elapsed second yields
+        // `due == ZERO`, and `elapsed_due` reading it back pins the loop in
+        // a zero-length spin.
+        let mut advanced = false;
+        for seg in self.cache.segments_mut() {
+            if seg.update_elapsed() {
+                advanced = true;
+            }
+        }
+        if advanced {
+            self.elapsed_stale = true;
+        }
         let now = Instant::now();
         let mut count = 0usize;
         let mut next: Option<Duration> = None;
@@ -813,7 +826,9 @@ impl MessagesPanel {
         }
         self.elapsed_count = count;
         self.next_elapsed = next.map(|d| now + d);
-        self.elapsed_stale = false;
+        if !advanced {
+            self.elapsed_stale = false;
+        }
     }
 
     /// Rebuild `has_images_any` from the whole cache. Only called on rebuild
@@ -1355,6 +1370,9 @@ impl MessagesPanel {
     /// retransmit of megabytes. Releasing exactly at the viewport edge would
     /// make a one row scroll thrash, so segments just outside keep theirs.
     fn release_images_outside(&mut self, last_drawn: usize) {
+        if !self.has_images_any {
+            return;
+        }
         let keep = self.scroll.seg.saturating_sub(IMAGE_KEEP_MARGIN_SEGMENTS)
             ..=last_drawn.saturating_add(IMAGE_KEEP_MARGIN_SEGMENTS);
         for (i, seg) in self.cache.segments_mut().iter_mut().enumerate() {
@@ -1371,6 +1389,9 @@ impl MessagesPanel {
     /// segment's drawn lines stay until the reply lands, so nothing on
     /// screen changes.
     fn release_snapshots_outside(&mut self, last_drawn: usize) {
+        if self.restore_event_tx.is_none() {
+            return;
+        }
         let keep = self.scroll.seg.saturating_sub(IMAGE_KEEP_MARGIN_SEGMENTS)
             ..=last_drawn.saturating_add(IMAGE_KEEP_MARGIN_SEGMENTS);
         // A transcript that is entirely inside the viewport keeps all its
@@ -1386,15 +1407,25 @@ impl MessagesPanel {
         if !has_outside_tool {
             return;
         }
-        let dropped: Vec<String> = self
-            .cache
-            .segments()
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !keep.contains(i))
-            .filter_map(|(_, seg)| seg.tool_id.clone())
-            .filter(|id| self.cold_snapshot_tool(id))
-            .collect();
+        // Only consider tools not already pending restore; after the first
+        // release pass the steady state is "already pending or not droppable",
+        // so this avoids allocating and re-checking the whole transcript each
+        // frame.
+        let mut dropped: Vec<String> = Vec::new();
+        for (i, seg) in self.cache.segments().iter().enumerate() {
+            if keep.contains(&i) {
+                continue;
+            }
+            let Some(id) = seg.tool_id.as_deref() else {
+                continue;
+            };
+            if self.pending_restores.contains(id) {
+                continue;
+            }
+            if self.cold_snapshot_tool(id) {
+                dropped.push(id.to_owned());
+            }
+        }
         for id in dropped {
             if let Some(msg) = self.find_tool_msg_mut(&id) {
                 msg.render_snapshot = None;
@@ -2001,7 +2032,14 @@ impl MessagesPanel {
             return None;
         }
         let next = self.next_elapsed?;
-        Some(next.saturating_duration_since(Instant::now()))
+        let remaining = next.saturating_duration_since(Instant::now());
+        // A deadline already in the past must not report ZERO: that would
+        // pin the loop in a zero-length spin. The staleness refresh on the
+        // next tick advances the shown seconds and re-arms a future one.
+        if remaining.is_zero() {
+            return None;
+        }
+        Some(remaining)
     }
 
     fn update_spinners(&mut self) {
