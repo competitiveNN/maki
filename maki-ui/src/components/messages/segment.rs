@@ -179,8 +179,20 @@ impl Segment {
             .collect();
     }
 
-    pub fn poll_images(&mut self) -> Dirty {
-        Dirty::any(self.images.iter_mut().map(InlineImage::poll))
+    pub fn poll_images(&mut self) -> (Dirty, bool) {
+        let mut dirty = Dirty::NO;
+        let mut pending = false;
+        for image in &mut self.images {
+            dirty |= image.poll();
+            if image.is_pending() {
+                pending = true;
+            }
+        }
+        (dirty, pending)
+    }
+
+    pub fn has_pending_images(&self) -> bool {
+        self.images.iter().any(InlineImage::is_pending)
     }
 
     pub fn release_images(&mut self) {

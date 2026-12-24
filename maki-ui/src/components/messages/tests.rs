@@ -125,10 +125,44 @@ fn image_transcript_reports_images() {
     panel.push(DisplayMessage::with_images(
         DisplayRole::User,
         "look".into(),
-        vec![source],
+        vec![source.clone()],
     ));
     rebuild(&mut panel);
     assert!(panel.has_images_any, "flag should be true with an image");
+}
+
+#[test]
+fn settled_images_skip_polling_until_a_decode_is_pending() {
+    let source = ImageSource::new(ImageMediaType::Png, Arc::from(UNDECODABLE_IMAGE));
+    let mut panel = panel_with_tools(&[]);
+    panel.image_picker = None;
+    panel.push(DisplayMessage::with_images(
+        DisplayRole::User,
+        "look".into(),
+        vec![source.clone()],
+    ));
+    rebuild(&mut panel);
+    panel.image_generation = crate::terminal_image::generation();
+
+    let segment = panel
+        .cache
+        .segments_mut()
+        .iter_mut()
+        .find(|seg| seg.has_images())
+        .expect("image segment");
+    let (pending, decode_tx) = crate::terminal_image::InlineImage::new_pending(source, None);
+    segment.images = vec![pending];
+    panel.has_images_any = true;
+    panel.image_pending = true;
+
+    assert_eq!(panel.refresh_images(), Dirty::NO);
+    assert!(panel.image_pending);
+
+    drop(decode_tx);
+    assert_eq!(panel.refresh_images(), Dirty::YES);
+    assert!(!panel.image_pending);
+
+    assert_eq!(panel.refresh_images(), Dirty::NO);
 }
 
 /// Rows the image adds on top of the text, and whether the `[image]` line made

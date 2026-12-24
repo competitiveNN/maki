@@ -109,6 +109,7 @@ pub struct MessagesPanel {
     /// there and lets `refresh_images` skip its per-tick scan of a transcript
     /// that has no images.
     has_images_any: bool,
+    image_pending: bool,
     streaming_thinking: StreamingContent,
     streaming_text: StreamingContent,
     started_at: Instant,
@@ -182,6 +183,7 @@ impl MessagesPanel {
             next_elapsed: None,
             elapsed_stale: true,
             has_images_any: false,
+            image_pending: false,
             streaming_thinking: StreamingContent::new(
                 thinking.label,
                 thinking.text_style,
@@ -331,6 +333,7 @@ impl MessagesPanel {
         self.highlight_segment = None;
         self.live_thinking_expanded = false;
         self.has_images_any = false;
+        self.image_pending = false;
     }
 
     pub fn thinking_delta(&mut self, text: &str) {
@@ -842,7 +845,18 @@ impl MessagesPanel {
     /// paths (data arrival, resize), never per tick, so a large transcript
     /// keeps paying this only when its content actually changes.
     fn refresh_images_flag(&mut self) {
-        self.has_images_any = self.cache.segments().iter().any(Segment::has_images);
+        let mut has_images = false;
+        let mut image_pending = false;
+        for seg in self.cache.segments() {
+            if seg.has_images() {
+                has_images = true;
+                if seg.has_pending_images() {
+                    image_pending = true;
+                }
+            }
+        }
+        self.has_images_any = has_images;
+        self.image_pending = image_pending;
     }
 
     /// Refresh the cached elapsed deadline if segments were rebuilt, a timer
@@ -1360,26 +1374,33 @@ impl MessagesPanel {
     fn refresh_images(&mut self) -> Dirty {
         let generation = terminal_image::generation();
         if generation == self.image_generation {
-            // Most transcripts have no inline images; avoid an O(segments)
-            // scan every tick unless at least one segment holds an image.
-            // `has_images_any` is refreshed on every rebuild, and images only
-            // arrive with a rebuild, never with a poll.
-            if !self.has_images_any {
+            // Images arrive on rebuild; poll only outstanding decode receivers.
+            if !self.has_images_any || !self.image_pending {
                 return Dirty::NO;
             }
-            return Dirty::any(
-                self.cache
-                    .segments_mut()
-                    .iter_mut()
-                    .filter(|seg| seg.has_images())
-                    .map(Segment::poll_images),
-            );
+            let mut dirty = Dirty::NO;
+            let mut pending = false;
+            for seg in self
+                .cache
+                .segments_mut()
+                .iter_mut()
+                .filter(|seg| seg.has_images())
+            {
+                let (seg_dirty, seg_pending) = seg.poll_images();
+                dirty |= seg_dirty;
+                if seg_pending {
+                    pending = true;
+                }
+            }
+            self.image_pending = pending;
+            return dirty;
         }
         self.image_generation = generation;
         self.image_picker = terminal_image::picker(self.inline_images);
         for seg in self.cache.segments_mut() {
             seg.release_images();
         }
+        self.image_pending = false;
         Dirty::YES
     }
 
@@ -1579,6 +1600,9 @@ impl MessagesPanel {
             cursor.render_segment(seg, style, highlight, frame);
             for image in &mut seg.images {
                 cursor.render_image(image, self.image_picker.as_ref(), images_visible, frame);
+                if image.is_pending() {
+                    self.image_pending = true;
+                }
             }
             last_drawn = i;
         }

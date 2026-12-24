@@ -95,8 +95,30 @@ impl InlineImage {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_pending(
+        source: ImageSource,
+        fallback: Option<&'static str>,
+    ) -> (Self, oneshot::Sender<Result<SlicedProtocol>>) {
+        let (tx, result) = oneshot::channel();
+        let image = Self {
+            source: Some(source),
+            state: ImageState::Pending {
+                width: 10,
+                height: 1,
+                result,
+            },
+            fallback,
+        };
+        (image, tx)
+    }
+
     pub fn source(&self) -> Option<&ImageSource> {
         self.source.as_ref()
+    }
+
+    pub fn is_pending(&self) -> bool {
+        matches!(self.state, ImageState::Pending { .. })
     }
 
     pub fn adopt_source(&mut self, source: ImageSource) {
