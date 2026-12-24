@@ -1215,7 +1215,10 @@ impl<'t> EventLoop<'t> {
                 // Any event can change the screen, so paint after handling it
                 // rather than asking every handler to prove it did.
                 Some(wake) => {
-                    dirty = Dirty::YES;
+                    let poll_only = matches!(&wake, Wake::PluginWindow | Wake::Decor);
+                    if !poll_only {
+                        dirty = Dirty::YES;
+                    }
                     if let Err(e) = self.handle_wake(wake) {
                         break Err(e);
                     }
@@ -1406,14 +1409,23 @@ impl<'t> EventLoop<'t> {
     async fn drain_channels(&mut self) -> Result<Dirty> {
         let mut dirty = Dirty::NO;
         // Leftovers beyond the budget are picked up right after the next draw.
+        let mut poll_only_wake = false;
         for _ in 0..DRAIN_BUDGET {
             match self.pending_wake().await {
                 Some(wake) => {
+                    let poll_only = matches!(&wake, Wake::PluginWindow | Wake::Decor);
                     self.handle_wake(wake)?;
-                    dirty = Dirty::YES;
+                    if poll_only {
+                        poll_only_wake = true;
+                    } else {
+                        dirty = Dirty::YES;
+                    }
                 }
                 None => break,
             }
+        }
+        if poll_only_wake {
+            dirty |= self.tick();
         }
 
         // Only an announcer for Lua, not a second authority. Diffing is the
