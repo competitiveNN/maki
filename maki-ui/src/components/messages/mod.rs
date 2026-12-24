@@ -1410,8 +1410,11 @@ impl MessagesPanel {
         // Only consider tools not already pending restore; after the first
         // release pass the steady state is "already pending or not droppable",
         // so this avoids allocating and re-checking the whole transcript each
-        // frame.
-        let mut dropped: Vec<String> = Vec::new();
+        // frame. Candidates are collected in one segment pass, then resolved in
+        // one message pass: the old per-candidate `rfind` made this
+        // O(segments x messages) on a large scrolled-away transcript.
+        let mut candidates: HashSet<String> = HashSet::new();
+        let mut has_outside_tool = false;
         for (i, seg) in self.cache.segments().iter().enumerate() {
             if keep.contains(&i) {
                 continue;
@@ -1419,45 +1422,42 @@ impl MessagesPanel {
             let Some(id) = seg.tool_id.as_deref() else {
                 continue;
             };
-            if self.pending_restores.contains(id) {
-                continue;
-            }
-            if self.cold_snapshot_tool(id) {
-                dropped.push(id.to_owned());
+            has_outside_tool = true;
+            if !self.pending_restores.contains(id)
+                && !self.lua_clicks.contains_key(id)
+                && !self.watching(id)
+            {
+                candidates.insert(id.to_owned());
             }
         }
-        for id in dropped {
+        if !has_outside_tool {
+            return;
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let mut cold: Vec<String> = Vec::new();
+        for msg in &self.messages {
+            let DisplayRole::Tool(t) = &msg.role else {
+                continue;
+            };
+            if !candidates.contains(&t.id) {
+                continue;
+            }
+            if msg.background.is_none()
+                && t.status != ToolStatus::InProgress
+                && (msg.render_snapshot.is_some() || msg.render_header.is_some())
+            {
+                cold.push(t.id.clone());
+            }
+        }
+        for id in cold {
             if let Some(msg) = self.find_tool_msg_mut(&id) {
                 msg.render_snapshot = None;
                 msg.render_header = None;
             }
             self.pending_restores.insert(id);
         }
-    }
-
-    /// Whether a tool's snapshots can be dropped. Only what a restore can
-    /// bring back: a channel must exist, or dropping is pure loss. Tools the
-    /// reader clicked or that are still watched stay warm (bounded by
-    /// [`TOOL_STATE_CAP`]), their snapshots are what a click, a theme rebake
-    /// or a session restore replays against.
-    fn cold_snapshot_tool(&self, tool_id: &str) -> bool {
-        if self.restore_event_tx.is_none()
-            || self.lua_clicks.contains_key(tool_id)
-            || self.watching(tool_id)
-        {
-            return false;
-        }
-        let Some(msg) = self
-            .messages
-            .iter()
-            .find(|m| matches!(&m.role, DisplayRole::Tool(t) if t.id == tool_id))
-        else {
-            return false;
-        };
-        msg.background.is_none()
-            && matches!(&msg.role, DisplayRole::Tool(t) if t.status != ToolStatus::InProgress)
-            && !self.pending_restores.contains(tool_id)
-            && (msg.render_snapshot.is_some() || msg.render_header.is_some())
     }
 
     pub fn view(
