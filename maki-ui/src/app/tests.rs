@@ -14564,20 +14564,21 @@ fn early_finals_and_tool_parts_are_bounded() {
 /// insert while the deque itself grew unbounded.
 #[test]
 fn reinserted_keys_stay_newest_and_order_stays_bounded() {
+    let cap = super::WARM_TOOL_CAP;
     let mut map: BoundedMap<String, usize> = BoundedMap::new();
-    for i in 0..8 {
+    for i in 0..cap {
         map.insert(format!("call-{i}"), i);
     }
     // Update call-0 repeatedly, far past the cap.
     for round in 0..64 {
         map.insert("call-0".to_string(), 1000 + round);
     }
-    assert_eq!(map.len(), 8);
+    assert_eq!(map.len(), cap);
     assert_eq!(map.get("call-0"), Some(&(1000 + 63)));
     // Push one new key: eviction must drop the least recently inserted key
     // (call-1), not call-0 whose fresh value must survive.
     map.insert("call-new".to_string(), 99);
-    assert_eq!(map.len(), 8);
+    assert_eq!(map.len(), cap);
     assert_eq!(map.get("call-0"), Some(&(1000 + 63)));
     assert_eq!(map.get("call-1"), None);
     assert_eq!(map.get("call-new"), Some(&99));
