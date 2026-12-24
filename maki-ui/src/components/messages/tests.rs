@@ -2237,6 +2237,51 @@ fn repeated_live_buf_registration_is_idempotent() {
 }
 
 #[test]
+fn repeated_watched_buf_registration_is_idempotent() {
+    let buf = Arc::new(maki_agent::SharedBuf::new());
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.tool_start(start("t1", BASH_TOOL_NAME));
+    panel.register_live_buf("t1".into(), Arc::clone(&buf));
+
+    buf.append(snap_line("first"));
+    assert_eq!(panel.poll_live_bufs(), Dirty::YES);
+    assert_eq!(panel.poll_live_bufs(), Dirty::NO, "{QUIET}");
+
+    panel.tool_done(ToolDoneEvent {
+        call: None,
+        id: "t1".into(),
+        tool: BASH_TOOL_NAME.into(),
+        output: Arc::new(ToolOutput::Plain("output".into())),
+        is_error: false,
+        annotation: None,
+        written_path: None,
+        backgrounded: false,
+    });
+    assert!(
+        panel.watching("t1"),
+        "finished foreground buf should demote to the watched set"
+    );
+    assert_eq!(panel.poll_live_bufs(), Dirty::NO, "{QUIET}");
+    panel.elapsed_stale = false;
+
+    // Runtime part reports re-send the same buf after it is warm. Reusing the
+    // existing watched watch must not clone the never-seen `unseen` receiver
+    // and replay the old snapshot.
+    panel.register_live_buf("t1".into(), Arc::clone(&buf));
+    assert!(
+        !panel.elapsed_stale,
+        "re-registering the same watched buf forced an unchanged rebuild"
+    );
+    assert!(panel.watching("t1"));
+
+    // The retained watch still reports a late write.
+    buf.append(snap_line("late"));
+    assert_eq!(panel.poll_live_bufs(), Dirty::YES);
+    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    assert_eq!(msg.render_snapshot.as_ref().unwrap().lines.len(), 2);
+}
+
+#[test]
 fn tool_done_without_live_buf_preserves_existing_snapshot() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
     panel.tool_start(start("t1", BASH_TOOL_NAME));

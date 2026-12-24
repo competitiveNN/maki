@@ -1933,6 +1933,14 @@ impl MessagesPanel {
         {
             return;
         }
+        if self.watched_bufs.iter().any(|(wid, watch)| {
+            wid.as_str() == id.as_str() && Arc::ptr_eq(watch.buf(), &body)
+        }) {
+            // Reuse the warm watch too: sync_buf polls and reclassifies it
+            // without cloning the never-seen `unseen` receiver.
+            self.sync_buf(&id);
+            return;
+        }
         self.stop_watching(&id);
         self.live_bufs.insert(id.clone(), BufWatch::new(body));
         if self.find_tool_msg(&id).is_some() {
