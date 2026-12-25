@@ -1598,13 +1598,10 @@ impl MessagesPanel {
         let mut cursor = RenderCursor::new(self.scroll.row, viewport);
 
         let mut last_drawn = self.scroll.seg;
-        for (i, seg) in self
-            .cache
-            .segments_mut()
-            .iter_mut()
-            .enumerate()
-            .skip(self.scroll.seg)
-        {
+        let segments = self.cache.segments_mut();
+        let start = self.scroll.seg.min(segments.len());
+        for (offset, seg) in segments[start..].iter_mut().enumerate() {
+            let i = start + offset;
             if cursor.past_bottom() {
                 break;
             }
