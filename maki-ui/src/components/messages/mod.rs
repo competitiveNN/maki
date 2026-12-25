@@ -844,23 +844,23 @@ impl MessagesPanel {
         // so a scan is owed only while some clock's own second can roll
         // over; walking every segment each refresh is unnecessary work.
         let mut advanced = false;
+        let now = Instant::now();
+        let mut count = 0usize;
+        let mut next: Option<Duration> = None;
+        // Advance and count in one pass: `update_elapsed_if_due` mutates the
+        // segment, then `elapsed_due` reads the advanced state, so a single
+        // walk replaces two O(transcript) scans.
         for seg in self.cache.segments_mut() {
             if seg.has_elapsed() && seg.update_elapsed_if_due() {
                 advanced = true;
             }
-        }
-        let now = Instant::now();
-        let mut count = 0usize;
-        let mut next: Option<Duration> = None;
-        for seg in self.cache.segments() {
-            let Some(due) = seg.elapsed_due() else {
-                continue;
-            };
-            count += 1;
-            next = Some(match next {
-                Some(n) => n.min(due),
-                None => due,
-            });
+            if let Some(due) = seg.elapsed_due() {
+                count += 1;
+                next = Some(match next {
+                    Some(n) => n.min(due),
+                    None => due,
+                });
+            }
         }
         self.elapsed_count = count;
         self.next_elapsed = next.map(|d| now + d);
