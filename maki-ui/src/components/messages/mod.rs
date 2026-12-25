@@ -88,6 +88,19 @@ pub struct PromptProgress {
     pub cache: u32,
 }
 
+#[derive(Clone, Copy)]
+struct ScrollMetricsCache {
+    width: u16,
+    theme_generation: u64,
+    revision: u64,
+    height_generation: u64,
+    cache_len: usize,
+    msg_count: usize,
+    scroll: ScrollPos,
+    doc_row: u32,
+    total_rows: u32,
+}
+
 pub struct MessagesPanel {
     messages: Vec<DisplayMessage>,
     /// Number of tool messages still running. Maintained instead of scanned
@@ -171,6 +184,9 @@ pub struct MessagesPanel {
     live_start: usize,
     release_scan_key: Option<(usize, usize, usize, u64)>,
     image_release_scan_key: Option<(usize, usize, usize)>,
+    scroll_metrics: Option<ScrollMetricsCache>,
+    #[cfg(test)]
+    scroll_metric_scan_count: u64,
 }
 
 impl MessagesPanel {
@@ -234,6 +250,9 @@ impl MessagesPanel {
             live_start: 0,
             release_scan_key: None,
             image_release_scan_key: None,
+            scroll_metrics: None,
+            #[cfg(test)]
+            scroll_metric_scan_count: 0,
         }
     }
 
@@ -1644,12 +1663,45 @@ impl MessagesPanel {
             );
         }
 
-        // Both walks are O(transcript) and a resize makes each one re-wrap
-        // every segment it touches, so they stay behind the toggle that
-        // decides whether anything is drawn from them.
+        // The row walk is O(transcript); reuse it across unchanged spinner
+        // frames and recompute only after structure, height, width, theme or
+        // scroll position changes.
         if scrollbar::is_enabled() {
-            let layout = self.layout();
-            let (doc_row, total_rows) = layout.doc_row_and_total(self.scroll);
+            let cached = self.scroll_metrics;
+            let valid = cached.is_some_and(|m| {
+                m.width == self.viewport_width
+                    && m.theme_generation == self.theme_generation
+                    && m.revision == self.cache.revision()
+                    && m.height_generation == segment::height_generation()
+                    && m.cache_len == self.cache.len()
+                    && m.msg_count == self.cache.msg_count()
+                    && m.scroll == self.scroll
+            });
+            let (doc_row, total_rows) = if valid {
+                let m = cached.unwrap();
+                (m.doc_row, m.total_rows)
+            } else {
+                let metrics = {
+                    let layout = self.layout();
+                    layout.doc_row_and_total(self.scroll)
+                };
+                self.scroll_metrics = Some(ScrollMetricsCache {
+                    width: self.viewport_width,
+                    theme_generation: self.theme_generation,
+                    revision: self.cache.revision(),
+                    height_generation: segment::height_generation(),
+                    cache_len: self.cache.len(),
+                    msg_count: self.cache.msg_count(),
+                    scroll: self.scroll,
+                    doc_row: metrics.0,
+                    total_rows: metrics.1,
+                });
+                #[cfg(test)]
+                {
+                    self.scroll_metric_scan_count += 1;
+                }
+                metrics
+            };
             if total_rows > u32::from(area.height) {
                 render_vertical_scrollbar(frame, area, total_rows, doc_row);
             }

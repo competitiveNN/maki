@@ -4,6 +4,7 @@ use crate::terminal_image::InlineImage;
 use crate::theme;
 use crate::wrap;
 use maki_providers::ImageSource;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::super::code_view::SectionFlags;
@@ -16,6 +17,12 @@ use std::time::Duration;
 
 /// One second of displayed elapsed time, the granularity of the countdown.
 const ELAPSED_STEP: Duration = Duration::from_secs(1);
+
+static HEIGHT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn height_generation() -> u64 {
+    HEIGHT_GENERATION.load(Ordering::Relaxed)
+}
 
 pub(crate) const GUTTER_COLS: u16 = 2;
 
@@ -177,6 +184,7 @@ impl Segment {
                 InlineImage::new(source, fallback)
             })
             .collect();
+        self.invalidate_height();
     }
 
     pub fn poll_images(&mut self) -> (Dirty, bool) {
@@ -188,6 +196,9 @@ impl Segment {
                 pending = true;
             }
         }
+        if dirty == Dirty::YES {
+            self.invalidate_height();
+        }
         (dirty, pending)
     }
 
@@ -196,8 +207,12 @@ impl Segment {
     }
 
     pub fn release_images(&mut self) {
+        let had_images = !self.images.is_empty();
         for image in &mut self.images {
             image.release();
+        }
+        if had_images {
+            self.invalidate_height();
         }
     }
 
@@ -253,6 +268,7 @@ impl Segment {
 
     fn invalidate_height(&self) {
         self.cached_height.set(None);
+        HEIGHT_GENERATION.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn has_spinner(&self) -> bool {
@@ -541,6 +557,7 @@ impl<'a> RowWalk<'a> {
 pub(super) struct SegmentCache {
     segments: Vec<Segment>,
     msg_count: usize,
+    revision: u64,
 }
 
 impl SegmentCache {
@@ -548,20 +565,35 @@ impl SegmentCache {
         Self {
             segments: Vec::new(),
             msg_count: 0,
+            revision: 0,
         }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn clear(&mut self) {
         self.segments.clear();
         self.msg_count = 0;
+        self.bump_revision();
     }
 
     pub fn push(&mut self, seg: Segment) {
         self.segments.push(seg);
+        self.bump_revision();
     }
 
     pub fn truncate(&mut self, len: usize) {
+        let before = self.segments.len();
         self.segments.truncate(len);
+        if self.segments.len() != before {
+            self.bump_revision();
+        }
     }
 
     /// Books the spacer and instruction slots a tool fills in later, when its
@@ -571,9 +603,8 @@ impl SegmentCache {
     /// restores, the anchors of a live selection. Empty segments take no rows,
     /// so a pair nobody fills stays invisible.
     pub fn reserve_instructions(&mut self, tool_id: &str) {
-        self.segments.push(Segment::default());
-        self.segments
-            .push(Segment::with_tool(instruction_id(tool_id)));
+        self.push(Segment::default());
+        self.push(Segment::with_tool(instruction_id(tool_id)));
     }
 
     pub fn needs_rebuild(&self, msg_len: usize) -> bool {
@@ -624,7 +655,7 @@ impl SegmentCache {
 
     pub fn push_spacer_if_needed(&mut self) {
         if !self.segments.is_empty() {
-            self.segments.push(Segment::spacer());
+            self.push(Segment::spacer());
         }
     }
 

@@ -4553,6 +4553,57 @@ fn idle_elapsed_transcript_does_not_spin_between_seconds() {
     );
 }
 
+#[test]
+#[serial]
+fn scrollbar_metrics_cache_reuses_and_invalidates_on_scroll_height_and_structure() {
+    crate::components::scrollbar::set_enabled(true);
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    for i in 0..80 {
+        panel.push(DisplayMessage::new(
+            DisplayRole::User,
+            format!("message {i} with enough text to lay out several rows"),
+        ));
+    }
+
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let first = panel.scroll_metric_scan_count;
+    assert!(first >= 1, "long transcript computes scrollbar metrics");
+
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(
+        panel.scroll_metric_scan_count, first,
+        "unchanged frame reuses cached doc/total rows"
+    );
+
+    panel.scroll_to_segment(5);
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(
+        panel.scroll_metric_scan_count,
+        first + 1,
+        "scrolling invalidates cached doc/total rows"
+    );
+
+    panel
+        .cache
+        .get_mut(0)
+        .expect("message segment")
+        .set_lines(vec![ratatui::text::Line::raw("changed cached height")]);
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(
+        panel.scroll_metric_scan_count,
+        first + 2,
+        "height invalidation recomputes scrollbar metrics"
+    );
+
+    panel.push(DisplayMessage::new(DisplayRole::User, "new tail".into()));
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(
+        panel.scroll_metric_scan_count,
+        first + 3,
+        "a structural cache revision recomputes scrollbar metrics"
+    );
+}
+
 /// Reflowing the margin above the viewport must not re-issue restores for
 /// tools that the release pass just dropped: otherwise a static transcript
 /// floods the agent channel with restore snapshots every frame.
