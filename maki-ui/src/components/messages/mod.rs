@@ -2186,6 +2186,8 @@ impl MessagesPanel {
             Vec::new()
         };
         let spinner_idx: Vec<usize> = self.cache.spinner_indices().to_vec();
+        // One spinner pass: the elapsed pass only refits a header span's
+        // text and never changes line count or spinner line positions.
         for i in &spinner_idx {
             if let Some(seg) = self.cache.get_mut(*i) {
                 seg.update_spinners(&spinner_span);
@@ -2199,11 +2201,6 @@ impl MessagesPanel {
                 {
                     advanced = true;
                 }
-            }
-        }
-        for i in spinner_idx {
-            if let Some(seg) = self.cache.get_mut(i) {
-                seg.update_spinners(&spinner_span);
             }
         }
         if advanced {
