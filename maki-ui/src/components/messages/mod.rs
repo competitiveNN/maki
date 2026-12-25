@@ -2183,14 +2183,14 @@ impl MessagesPanel {
         // where no clock can roll over before its own deadline.
         let mut advanced = false;
         let deadline_due = self.next_elapsed.is_some_and(|t| t <= Instant::now());
-        if self.elapsed_count != 0 && (self.elapsed_stale || deadline_due) {
-            for seg in self.cache.segments_mut() {
-                if seg.has_elapsed() && seg.update_elapsed_if_due() {
-                    advanced = true;
-                }
-            }
-        }
+        let run_elapsed = self.elapsed_count != 0 && (self.elapsed_stale || deadline_due);
+        // One pass over the cache: the elapsed work is gated, the spinner
+        // work is not, and doing both in the same loop avoids a second
+        // O(transcript) walk on the frames where clocks do roll over.
         for seg in self.cache.segments_mut() {
+            if run_elapsed && seg.has_elapsed() && seg.update_elapsed_if_due() {
+                advanced = true;
+            }
             if seg.has_spinner() {
                 seg.update_spinners(&spinner_span);
             }
