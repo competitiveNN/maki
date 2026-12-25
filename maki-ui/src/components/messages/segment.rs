@@ -303,9 +303,13 @@ impl Segment {
         Some(ELAPSED_STEP.saturating_sub(Duration::from_nanos(u64::from(since.subsec_nanos()))))
     }
 
-    /// Rewrites the elapsed time once per second. The text can change width,
-    /// so the cached height goes with it.
-    pub fn update_elapsed(&mut self) -> bool {
+    /// Whether this segment's elapsed second has rolled over since it was
+    /// last written. A mid-second timer has a fixed deadline and needs no
+    /// work; only a timer that can now show a new second is rewritten, so a
+    /// long idle transcript costs one field read per segment per refresh
+    /// instead of a second elapsed pass plus a height invalidation per
+    /// refresh.
+    pub fn update_elapsed_if_due(&mut self) -> bool {
         let Some(elapsed) = &mut self.elapsed else {
             return false;
         };
@@ -320,6 +324,7 @@ impl Segment {
         self.invalidate_height();
         true
     }
+
 
     pub fn has_images(&self) -> bool {
         !self.images.is_empty()
@@ -878,6 +883,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn update_elapsed_scans_only_rolled_over_seconds() {
+        // A mid-second clock has nothing to do: the refresh must not
+        // rewrite the header or invalidate the cached height.
+        let mut fresh = ticking_since(Duration::from_secs(3) + Duration::from_millis(400), 3);
+        fresh.invalidate_height();
+        assert!(fresh.cached_height.get().is_none(), "height cache starts empty");
+        assert!(
+            !fresh.update_elapsed_if_due(),
+            "mid-second clock is not due"
+        );
+        assert!(
+            fresh.cached_height.get().is_none(),
+            "a not-due refresh must not touch the height cache"
+        );
+        assert_eq!(fresh.elapsed.as_ref().map(|e| e.shown_secs), Some(3));
+
+        // A clock that already rolled over rewrites the text and the height.
+        let mut old = ticking_since(Duration::from_secs(3), 0);
+        old.invalidate_height();
+        assert!(old.cached_height.get().is_none());
+        assert!(old.update_elapsed_if_due());
+        assert!(
+            old.cached_height.get().is_none(),
+            "an advanced clock invalidates the cached height"
+        );
+        assert_eq!(old.elapsed.as_ref().map(|e| e.shown_secs), Some(3));
+        // The plain path stays a thin wrapper over the same logic.
+        assert!(!old.update_elapsed_if_due());
+        assert!(!old.update_elapsed_if_due(), "already-written second is not due");
+    }
+
     /// A moved row's clock changes once a second, so it is due at the next
     /// second boundary, or at once when the text already lags.
     #[test]
@@ -931,7 +968,7 @@ mod tests {
         expect_timestamp: bool,
     ) {
         let (mut seg, width) = ticking_header(usage, slack);
-        seg.update_elapsed();
+        seg.update_elapsed_if_due();
 
         let header = &seg.lines[0];
         let text: String = header.spans.iter().map(|s| s.content.as_ref()).collect();

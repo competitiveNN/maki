@@ -839,9 +839,13 @@ impl MessagesPanel {
         // deadline is computed. Otherwise a just-elapsed second yields
         // `due == ZERO`, and `elapsed_due` reading it back pins the loop in
         // a zero-length spin.
+        //
+        // `elapsed_count` is the number of segments with an elapsed timer,
+        // so a scan is owed only while some clock's own second can roll
+        // over; walking every segment each refresh is unnecessary work.
         let mut advanced = false;
         for seg in self.cache.segments_mut() {
-            if seg.update_elapsed() {
+            if seg.has_elapsed() && seg.update_elapsed_if_due() {
                 advanced = true;
             }
         }
@@ -2173,13 +2177,22 @@ impl MessagesPanel {
             spinner_str(self.started_at.elapsed().as_millis()),
             theme::current().spinner,
         );
+        // Only elapsed segments owe a second tick; the rest is spinner-only
+        // work below. The scan is skipped while `elapsed_stale` is clear and
+        // the cached deadline is in the future, which is exactly the case
+        // where no clock can roll over before its own deadline.
         let mut advanced = false;
+        let deadline_due = self.next_elapsed.is_some_and(|t| t <= Instant::now());
+        if self.elapsed_count != 0 && (self.elapsed_stale || deadline_due) {
+            for seg in self.cache.segments_mut() {
+                if seg.has_elapsed() && seg.update_elapsed_if_due() {
+                    advanced = true;
+                }
+            }
+        }
         for seg in self.cache.segments_mut() {
             if seg.has_spinner() {
                 seg.update_spinners(&spinner_span);
-            }
-            if seg.has_elapsed() && seg.update_elapsed() {
-                advanced = true;
             }
         }
         // Only an elapsed second moving invalidates the deadline cache.

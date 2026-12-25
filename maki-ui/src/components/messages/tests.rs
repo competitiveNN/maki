@@ -4553,6 +4553,72 @@ fn idle_elapsed_transcript_does_not_spin_between_seconds() {
     );
 }
 
+/// A transcript of finished elapsed tools must not advance the deadline
+/// cache during spinner frames: every clock is mid-second, so `update_spinners`
+/// can skip the elapsed pass entirely. It still repaints the running spinner
+/// if one exists, which it does not here.
+#[test]
+fn spinner_frames_skip_elapsed_pass_when_no_second_rolls_over() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    for i in 0..40 {
+        panel.tool_start(start(&format!("t{i}"), BASH_TOOL_NAME));
+        panel.tool_done(done(&format!("t{i}")));
+        panel.set_tool_background(
+            &format!("t{i}"),
+            BackgroundBadge {
+                id: format!("t{i}"),
+                started_at: Instant::now().checked_sub(Duration::from_secs(30)),
+                outcome: None,
+            },
+        );
+    }
+    // Prime layout through `view` so `live_start` is set; a bare
+    // `rebuild_line_cache` would leave `live_start == 0` and the first
+    // `view` would truncate the cache to empty.
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    // Every clock is mid-second, and `next_elapsed` is the min deadline over
+    // all of them; a not-due cache must make the spinner pass skip the
+    // elapsed walk while still taking the spinner walk.
+    // The fast path keys off the cached deadline: a rebuild that dropped the
+    // count or missed a clock would leave every frame re-scanning, so prove
+    // both are live before trusting the skip.
+    assert!(panel.elapsed_count > 0, "test setup: finished clocks are elapsed");
+    let before = panel.spinner_scan_count;
+    let before_deadline = panel.next_elapsed;
+    assert!(
+        before_deadline.is_some_and(|t| t > Instant::now()),
+        "test setup: clocks should have a pending deadline"
+    );
+    // A full elapsed scan re-arms `next_elapsed` from scratch each tick; the
+    // fast path leaves both the deadline and the scan count untouched while
+    // idle, and still refreshes the spinner glyphs on the second pass.
+    let _ = panel.tick();
+    let _ = panel.tick();
+    assert_eq!(panel.next_elapsed, before_deadline, "elapsed pass re-ran");
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(panel.next_elapsed, before_deadline);
+    assert_eq!(panel.spinner_scan_count, before, "spinner scan must not run");
+
+    // Once the deadline is stale, the elapsed pass must run again and advance
+    // a real clock, so the fast path cannot mask a live timer. Prime through
+    // `render` first so the cache and `live_start` stay consistent.
+    panel.elapsed_stale = true;
+    let _ = panel.tick();
+    let _ = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    assert!(
+        panel.next_elapsed.is_some_and(|t| t > Instant::now()),
+        "due deadline must be re-armed by the elapsed pass: {:?}",
+        panel.next_elapsed
+    );
+    // The elapsed pass ran (deadline recomputed, not stale) even though no
+    // clock rolled over and the spinner pass correctly skipped.
+    assert!(!panel.elapsed_stale, "elapsed pass must clear the stale flag");
+    assert!(
+        panel.next_elapsed.is_some_and(|t| t > Instant::now()),
+        "deadline must be in the future after the pass"
+    );
+}
+
 #[test]
 #[serial]
 fn scrollbar_metrics_cache_reuses_and_invalidates_on_scroll_height_and_structure() {
