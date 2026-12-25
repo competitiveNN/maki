@@ -829,28 +829,19 @@ impl MessagesPanel {
             .count();
     }
 
-    /// Recompute the elapsed count and earliest next-change instant in a
-    /// single pass, advancing any rolled-over second first. Returns whether a
-    /// displayed second changed, which owes a repaint. Called when the segment
-    /// set or a timer changes, never per frame; the cache is fresh afterwards,
-    /// so `elapsed_stale` is cleared unconditionally.
+/// Recompute the elapsed count and earliest next-change instant in a
+/// single pass, advancing any rolled-over second first. Returns whether a
+/// displayed second changed, which owes a repaint. Called when the segment
+/// set or a timer changes, never per frame; the cache is fresh afterwards,
+/// so `elapsed_stale` is cleared unconditionally.
     fn refresh_elapsed_state(&mut self) -> bool {
-        // Advance any timer whose second already rolled over before the
-        // deadline is computed. Otherwise a just-elapsed second yields
-        // `due == ZERO`, and `elapsed_due` reading it back pins the loop in
-        // a zero-length spin.
-        //
-        // `elapsed_count` is the number of segments with an elapsed timer,
-        // so a scan is owed only while some clock's own second can roll
-        // over; walking every segment each refresh is unnecessary work.
-        let mut advanced = false;
-        let now = Instant::now();
-        let mut count = 0usize;
-        let mut next: Option<Duration> = None;
-        // Advance and count in one pass: `update_elapsed_if_due` mutates the
-        // segment, then `elapsed_due` reads the advanced state, so a single
-        // walk replaces two O(transcript) scans.
-        for seg in self.cache.segments_mut() {
+    let mut advanced = false;
+    let now = Instant::now();
+    let mut count = 0usize;
+    let mut next: Option<Duration> = None;
+    let idx: Vec<usize> = self.cache.elapsed_indices().to_vec();
+    for i in idx {
+        if let Some(seg) = self.cache.get_mut(i) {
             if seg.has_elapsed() && seg.update_elapsed_if_due() {
                 advanced = true;
             }
@@ -862,11 +853,12 @@ impl MessagesPanel {
                 });
             }
         }
-        self.elapsed_count = count;
-        self.next_elapsed = next.map(|d| now + d);
-        self.elapsed_stale = false;
-        advanced
     }
+    self.elapsed_count = count;
+    self.next_elapsed = next.map(|d| now + d);
+    self.elapsed_stale = false;
+    advanced
+}
 
     /// Rebuild `has_images_any` from the whole cache. Only called on rebuild
     /// paths (data arrival, resize), never per tick, so a large transcript
@@ -2177,30 +2169,32 @@ impl MessagesPanel {
             spinner_str(self.started_at.elapsed().as_millis()),
             theme::current().spinner,
         );
-        // Only elapsed segments owe a second tick; the rest is spinner-only
-        // work below. The scan is skipped while `elapsed_stale` is clear and
-        // the cached deadline is in the future, which is exactly the case
-        // where no clock can roll over before its own deadline.
         let mut advanced = false;
         let deadline_due = self.next_elapsed.is_some_and(|t| t <= Instant::now());
         let run_elapsed = self.elapsed_count != 0 && (self.elapsed_stale || deadline_due);
-        // One pass over the cache: the elapsed work is gated, the spinner
-        // work is not, and doing both in the same loop avoids a second
-        // O(transcript) walk on the frames where clocks do roll over.
-        for seg in self.cache.segments_mut() {
-            if run_elapsed && seg.has_elapsed() && seg.update_elapsed_if_due() {
-                advanced = true;
+        let elapsed_idx: Vec<usize> = if run_elapsed {
+            self.cache.elapsed_indices().to_vec()
+        } else {
+            Vec::new()
+        };
+        let spinner_idx: Vec<usize> = self.cache.spinner_indices().to_vec();
+        if run_elapsed {
+            for i in elapsed_idx {
+                if let Some(seg) = self.cache.get_mut(i)
+                    && seg.has_elapsed()
+                    && seg.update_elapsed_if_due()
+                {
+                    advanced = true;
+                }
             }
-            if seg.has_spinner() {
+        }
+        for i in spinner_idx {
+            if let Some(seg) = self.cache.get_mut(i) {
                 seg.update_spinners(&spinner_span);
             }
         }
-        // Only an elapsed second moving invalidates the deadline cache.
-        // Spinner glyphs change every frame but do not affect `next_elapsed`;
-        // arming stale on every spinner frame forced two full segment scans
-        // per frame while a tool ran.
         if advanced {
-            self.elapsed_stale = true;
+                    self.elapsed_stale = true;
         }
     }
 
@@ -2226,6 +2220,7 @@ impl MessagesPanel {
         self.elapsed_stale = true;
         self.release_scan_key = None;
         self.image_release_scan_key = None;
+        self.cache.invalidate_indices();
         let Some(msg) = self
             .messages
             .iter()

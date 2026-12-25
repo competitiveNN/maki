@@ -563,6 +563,11 @@ pub(super) struct SegmentCache {
     segments: Vec<Segment>,
     msg_count: usize,
     revision: u64,
+    /// Cached indices of segments with a spinner, rebuilt lazily when the
+    /// segment set changes in place. `None` means "needs rebuild".
+    spinner_indices: Option<Vec<usize>>,
+    /// Cached indices of segments with an elapsed timer.
+    elapsed_indices: Option<Vec<usize>>,
 }
 
 impl SegmentCache {
@@ -571,6 +576,8 @@ impl SegmentCache {
             segments: Vec::new(),
             msg_count: 0,
             revision: 0,
+            spinner_indices: Some(Vec::new()),
+            elapsed_indices: Some(Vec::new()),
         }
     }
 
@@ -585,11 +592,26 @@ impl SegmentCache {
     pub fn clear(&mut self) {
         self.segments.clear();
         self.msg_count = 0;
+        self.spinner_indices = Some(Vec::new());
+        self.elapsed_indices = Some(Vec::new());
         self.bump_revision();
     }
 
     pub fn push(&mut self, seg: Segment) {
+        let idx = self.segments.len();
+        let has_spinner = seg.has_spinner();
+        let has_elapsed = seg.has_elapsed();
         self.segments.push(seg);
+        if let Some(v) = &mut self.spinner_indices
+            && has_spinner
+        {
+            v.push(idx);
+        }
+        if let Some(v) = &mut self.elapsed_indices
+            && has_elapsed
+        {
+            v.push(idx);
+        }
         self.bump_revision();
     }
 
@@ -597,6 +619,12 @@ impl SegmentCache {
         let before = self.segments.len();
         self.segments.truncate(len);
         if self.segments.len() != before {
+            if let Some(v) = &mut self.spinner_indices {
+                v.retain(|&i| i < len);
+            }
+            if let Some(v) = &mut self.elapsed_indices {
+                v.retain(|&i| i < len);
+            }
             self.bump_revision();
         }
     }
@@ -630,6 +658,40 @@ impl SegmentCache {
 
     pub fn segments_mut(&mut self) -> &mut [Segment] {
         &mut self.segments
+    }
+
+    /// Lazily rebuilt index of segments with a spinner. Invalidate with
+    /// [`Self::invalidate_indices`] when a segment's spinner state changes
+    /// in place (e.g. tool rebuild).
+    pub fn spinner_indices(&mut self) -> &[usize] {
+        if self.spinner_indices.is_none() {
+            let v: Vec<usize> = self
+                .segments
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| s.has_spinner().then_some(i))
+                .collect();
+            self.spinner_indices = Some(v);
+        }
+        self.spinner_indices.as_deref().unwrap()
+    }
+
+    pub fn elapsed_indices(&mut self) -> &[usize] {
+        if self.elapsed_indices.is_none() {
+            let v: Vec<usize> = self
+                .segments
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| s.has_elapsed().then_some(i))
+                .collect();
+            self.elapsed_indices = Some(v);
+        }
+        self.elapsed_indices.as_deref().unwrap()
+    }
+
+    pub fn invalidate_indices(&mut self) {
+        self.spinner_indices = None;
+        self.elapsed_indices = None;
     }
 
     pub fn get(&self, idx: usize) -> Option<&Segment> {
