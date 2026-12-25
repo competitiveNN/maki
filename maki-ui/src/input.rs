@@ -34,7 +34,24 @@ impl InputReader {
 
     /// The next event, or `None` once terminal input ends or fails. Never
     /// ready while paused.
+    ///
+    /// A revoked controlling terminal makes crossterm's reader spin on a
+    /// zero-timeout `poll` that keeps reporting `POLLIN|POLLHUP`, so it
+    /// would pin a core even though no byte can ever arrive. Bail out from
+    /// here instead: the loop's own `terminal_gone()` check would also catch
+    /// it, but only after the reader task has already been polling, and
+    /// dropping the stream is what actually stops that thread.
     pub(crate) async fn next(&mut self) -> Option<Event> {
+        // Check the terminal before touching the stream: borrowing the
+        // stream first would conflict with the (non-consuming) tty check, and
+        // dropping it below is what stops the spinning crossterm thread.
+        if self.terminal_gone() {
+            // Drop the spinning stream so its reader thread stops, and make
+            // the next poll resume only after a fresh terminal exists. Without
+            // this the crossterm thread keeps reading a dead tty forever.
+            self.stream = None;
+            return None;
+        }
         let Some(stream) = self.stream.as_mut() else {
             return pending().await;
         };
@@ -135,5 +152,54 @@ mod tests {
         assert!(!fd_is_hung_up(&slave));
         drop(master);
         assert!(fd_is_hung_up(&slave));
+    }
+
+    /// Regression: a revoked controlling terminal must make `InputReader::next()`
+    /// return `None` promptly instead of letting crossterm's reader spin on
+    /// `POLLIN|POLLHUP`. The short-circuit is checked without constructing a
+    /// second `EventStream` (crossterm keeps its reader in a process-wide
+    /// static), so this drives the same fields `next()` inspects.
+    #[tokio::test]
+    async fn next_short_circuits_on_revoked_pty() {
+        use super::InputReader;
+
+        let (master_raw, slave_raw) = unsafe {
+            let mut m = -1;
+            let mut s = -1;
+            let rc = libc::openpty(
+                &mut m,
+                &mut s,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
+            (m, s)
+        };
+        let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
+        let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+
+        // Before revocation the tty is healthy.
+        assert!(!fd_is_hung_up(&slave));
+
+        // Revoke the master; the slave now reports HUP/ERR.
+        drop(master);
+        assert!(fd_is_hung_up(&slave));
+
+        // A reader whose stream is absent and whose tty is gone must resolve
+        // to `None` immediately, exactly as `next()` does before touching the
+        // crossterm stream. This is the guard that stops the spin.
+        let mut reader = InputReader {
+            stream: None,
+            tty: Some(slave),
+        };
+        assert!(reader.terminal_gone());
+
+        let start = std::time::Instant::now();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(1), reader.next())
+            .await
+            .expect("next() must not block on a gone terminal");
+        assert!(got.is_none());
+        assert!(start.elapsed() < std::time::Duration::from_millis(200));
     }
 }
