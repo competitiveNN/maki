@@ -103,6 +103,11 @@ pub(super) struct Segment {
     highlight_key: HighlightKey,
     pub spinner_lines: Vec<(usize, usize)>,
     elapsed: Option<ElapsedSpan>,
+    /// Set when a refresh wrote a clock's second inside the current second.
+    /// A clock displayed in the same second cannot change again until the
+    /// next second boundary, so a scan of such clocks can be skipped on
+    /// ordinary frames.
+    elapsed_refresh_in_same_second: Cell<bool>,
     snapshot_base: Option<usize>,
     /// The lines were built for another width or theme, so code blocks and
     /// tables are still wrapped to the old width and spans carry the old
@@ -303,20 +308,35 @@ impl Segment {
         Some(ELAPSED_STEP.saturating_sub(Duration::from_nanos(u64::from(since.subsec_nanos()))))
     }
 
-    /// Whether this segment's elapsed second has rolled over since it was
-    /// last written. A mid-second timer has a fixed deadline and needs no
-    /// work; only a timer that can now show a new second is rewritten, so a
-    /// long idle transcript costs one field read per segment per refresh
-    /// instead of a second elapsed pass plus a height invalidation per
-    /// refresh.
+    /// Whether this segment's elapsed second could change on its own.
+    /// False for a clock that already shows the current second and whose
+    /// last refresh happened inside that same second: it cannot change before
+    /// the next second boundary, so callers can skip a full sweep of clocks
+    /// on ordinary spinner frames.
+    pub(crate) fn elapsed_can_change(&self) -> bool {
+        let Some(elapsed) = &self.elapsed else {
+            return false;
+        };
+        let since = elapsed.since.elapsed();
+        if since.as_secs() != elapsed.shown_secs {
+            return true;
+        }
+        // Same second already displayed and last written during it: the next
+        // change is at the next second boundary, so a sweep here would only
+        // re-read a clock that cannot move yet.
+        !self.elapsed_refresh_in_same_second.get()
+    }
+
     pub fn update_elapsed_if_due(&mut self) -> bool {
         let Some(elapsed) = &mut self.elapsed else {
             return false;
         };
         let secs = elapsed.since.elapsed().as_secs();
         if secs == elapsed.shown_secs {
+            self.elapsed_refresh_in_same_second.set(true);
             return false;
         }
+        self.elapsed_refresh_in_same_second.set(false);
         elapsed.shown_secs = secs;
         if let Some(header) = self.lines.first_mut() {
             elapsed.refit(header, secs);
@@ -975,6 +995,30 @@ mod tests {
         // The plain path stays a thin wrapper over the same logic.
         assert!(!old.update_elapsed_if_due());
         assert!(!old.update_elapsed_if_due(), "already-written second is not due");
+    }
+
+    /// A clock that already shows the current second and whose last refresh
+    /// happened inside that second cannot change before the next second
+    /// boundary, so a sweep can skip it. A clock that rolled over, or that
+    /// has not been refreshed in this second, still owes work.
+    #[test]
+    fn elapsed_can_change_skips_clocks_still_in_the_same_second() {
+        // Fresh in the same second, never refreshed: the clock could change
+        // any moment, so it cannot be skipped.
+        let fresh = ticking_since(Duration::from_secs(3) + Duration::from_millis(400), 3);
+        assert!(fresh.elapsed_can_change());
+
+        // Refreshed while the second was still current: it owes nothing
+        // until the next boundary.
+        let mut updated = ticking_since(Duration::from_secs(3) + Duration::from_millis(400), 3);
+        assert!(!updated.update_elapsed_if_due());
+        assert!(!updated.elapsed_can_change());
+
+        // A clock whose second already rolled over still owes work.
+        let mut stale = ticking_since(Duration::from_secs(3) + Duration::from_millis(400), 0);
+        assert!(stale.elapsed_can_change());
+        assert!(stale.update_elapsed_if_due());
+        assert!(stale.elapsed_can_change(), "second just advanced");
     }
 
     /// A moved row's clock changes once a second, so it is due at the next

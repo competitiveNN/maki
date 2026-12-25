@@ -835,18 +835,17 @@ impl MessagesPanel {
 /// set or a timer changes, never per frame; the cache is fresh afterwards,
 /// so `elapsed_stale` is cleared unconditionally.
     fn refresh_elapsed_state(&mut self) -> bool {
-    let mut advanced = false;
+        let mut advanced = false;
     let now = Instant::now();
-    let mut count = 0usize;
     let mut next: Option<Duration> = None;
     let idx: Vec<usize> = self.cache.elapsed_indices().to_vec();
-    for i in idx {
-        if let Some(seg) = self.cache.get_mut(i) {
-            if seg.has_elapsed() && seg.update_elapsed_if_due() {
+    let count = idx.len();
+    for i in &idx {
+        if let Some(seg) = self.cache.get_mut(*i) {
+            if seg.elapsed_can_change() && seg.update_elapsed_if_due() {
                 advanced = true;
             }
             if let Some(due) = seg.elapsed_due() {
-                count += 1;
                 next = Some(match next {
                     Some(n) => n.min(due),
                     None => due,
@@ -2142,10 +2141,19 @@ impl MessagesPanel {
         true
     }
 
-    /// Time until the earliest elapsed timer changes its displayed second.
-    /// Reads the cached deadline; the cache is refreshed wherever segments
-    /// are rebuilt or a timer advances, so an idle transcript with finished
-    /// elapsed tools does not re-scan segments every frame.
+    /// Whether the spinner pass owes an elapsed advance: a cached deadline
+    /// that has passed, or a pending refresh. Cheap O(1) so a large idle
+    /// transcript does not rescan its timers just to decide whether the
+    /// spinner pass owes an elapsed pass.
+    fn needs_elapsed_advance(&self, now: Instant) -> bool {
+        self.elapsed_count != 0
+            && (self.elapsed_stale || self.next_elapsed.is_some_and(|next| next <= now))
+    }
+
+    /// Time until the earliest cached elapsed timer changes its displayed
+    /// second, or `None` when no timer is live or one is already due. Reads
+    /// the cached deadline, so an idle transcript does not rescan segments
+    /// every frame to answer it.
     fn elapsed_due(&self) -> Option<Duration> {
         if self.elapsed_count == 0 {
             return None;
@@ -2169,15 +2177,20 @@ impl MessagesPanel {
             spinner_str(self.started_at.elapsed().as_millis()),
             theme::current().spinner,
         );
+        let now = Instant::now();
         let mut advanced = false;
-        let deadline_due = self.next_elapsed.is_some_and(|t| t <= Instant::now());
-        let run_elapsed = self.elapsed_count != 0 && (self.elapsed_stale || deadline_due);
+        let run_elapsed = self.needs_elapsed_advance(now);
         let elapsed_idx: Vec<usize> = if run_elapsed {
             self.cache.elapsed_indices().to_vec()
         } else {
             Vec::new()
         };
         let spinner_idx: Vec<usize> = self.cache.spinner_indices().to_vec();
+        for i in &spinner_idx {
+            if let Some(seg) = self.cache.get_mut(*i) {
+                seg.update_spinners(&spinner_span);
+            }
+        }
         if run_elapsed {
             for i in elapsed_idx {
                 if let Some(seg) = self.cache.get_mut(i)
@@ -2194,7 +2207,7 @@ impl MessagesPanel {
             }
         }
         if advanced {
-                    self.elapsed_stale = true;
+            self.elapsed_stale = true;
         }
     }
 
