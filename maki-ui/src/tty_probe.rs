@@ -13,23 +13,33 @@ const TIMEOUT: Duration = Duration::from_millis(500);
 #[cfg(unix)]
 const DA1: &[u8] = b"\x1b[c";
 
+/// The controlling terminal crossterm reads: a clone of stdin when it is a
+/// tty, otherwise `/dev/tty`.
+#[cfg(unix)]
+pub(crate) fn controlling_tty() -> Option<std::os::fd::OwnedFd> {
+    use std::fs::File;
+    use std::io::{IsTerminal, stdin};
+    use std::os::fd::AsFd;
+
+    if stdin().is_terminal() {
+        stdin().as_fd().try_clone_to_owned().ok()
+    } else {
+        File::open("/dev/tty").ok().map(Into::into)
+    }
+}
+
 /// Returns what the terminal sent back, up to its DA1 reply. `None` when
 /// there is no tty to ask.
 #[cfg(unix)]
 pub(crate) fn query(query: &[u8]) -> Option<Vec<u8>> {
-    use std::fs::File;
-    use std::io::{IsTerminal, Write, stdin, stdout};
-    use std::os::fd::{AsFd, OwnedFd};
+    use std::io::{Write, stdout};
+    use std::os::fd::AsFd;
     use std::time::Instant;
 
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::io::read;
 
-    let tty: OwnedFd = if stdin().is_terminal() {
-        stdin().as_fd().try_clone_to_owned().ok()?
-    } else {
-        File::open("/dev/tty").ok()?.into()
-    };
+    let tty = controlling_tty()?;
     let fd = tty.as_fd();
     let mut out = stdout().lock();
     out.write_all(&[query, DA1].concat()).ok()?;

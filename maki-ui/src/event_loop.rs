@@ -1174,6 +1174,9 @@ impl<'t> EventLoop<'t> {
         let mut dirty = Dirty::YES;
         let result = loop {
             dirty |= self.tick();
+            if self.input.terminal_gone() {
+                break Err(eyre!("terminal input reader stopped"));
+            }
             match self.drain_channels().await {
                 Ok(d) => dirty |= d,
                 Err(e) => break Err(e),
